@@ -1,101 +1,117 @@
-<div align="center">
+<p align="center">
+  <img src="src-tauri/icons/icon.png" width="128" alt="VaneLock logo">
+</p>
 
-# VaneLock
+<h1 align="center">VaneLock</h1>
 
-**盯紧你的代理出口，出意外前先把安全带系上。**
+<p align="center">
+  <strong>给本地代理系上的系统级安全带</strong><br>
+  基于 Tauri v2 + Rust 打造的开源本地代理健康监控与防裸连工具（macOS &amp; Windows）。<br>
+  100% 只读 Clash / Mihomo，不改一行配置；系统内核级防裸连、内置 3 步实弹自检演习、多目标四级出口证据、多浏览器防漏审计与独立 IP 风险画像。
+</p>
 
-开源本地代理健康监控与底层防裸连工具（Proxy Health & Kill-Switch）
+<p align="center">
+  <a href="https://github.com/icesword0760/VaneLock/actions/workflows/release.yml"><img alt="Release Build" src="https://github.com/icesword0760/VaneLock/actions/workflows/release.yml/badge.svg"></a>
+  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-059669"></a>
+  <img alt="Stack: Tauri v2 + Rust + pf + WFP" src="https://img.shields.io/badge/stack-Tauri%20v2%20%7C%20Rust%20%7C%20pf%20%7C%20WFP-101c36">
+  <img alt="Platforms: macOS and Windows" src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows-2563eb">
+  <a href="https://github.com/icesword0760/VaneLock/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/icesword0760/VaneLock?color=059669"></a>
+</p>
 
-[English](README.md) · **简体中文** · [下载安装包](https://github.com/icesword0760/VaneLock/releases) · [反馈问题](https://github.com/icesword0760/VaneLock/issues)
+<p align="center">
+  <a href="#为什么需要-vanelock">为什么需要它</a> ·
+  <a href="#系统级防裸连不动你的原有防火墙">底层防裸连</a> ·
+  <a href="#内置-3-步消防演习真假自己验">3 步演习</a> ·
+  <a href="#多目标四级出口证据与-ip-风险画像">多目标与画像</a> ·
+  <a href="#下载安装">下载安装</a> ·
+  <a href="#从源码构建">从源码构建</a> ·
+  <a href="#常见问题">常见问题</a> ·
+  <a href="README.md">English</a>
+</p>
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-059669.svg)](LICENSE)
-[![Platform](https://img.shields.io/badge/Platform-macOS%20%7C%20Windows-101c36.svg)](#下载与安装)
-[![Tauri v2](https://img.shields.io/badge/Built%20with-Tauri%20v2%20%2B%20Rust-101c36.svg)](#从源码构建)
+<br>
 
-</div>
+VaneLock 是一款面向出海开发者、AI 编程重度用户、跨境工作流与固定出口任务的轻量开源桌面伴侣（单包仅 3–5 MB，支持 macOS 与 Windows）。它不替代你的 Clash / Mihomo，也不改动你任何一份订阅配置，只做三件最容易被忽略但最关键的事：**上锁前替你把出口、路由和防漏查清楚；锁定后盯着出口不漂移；万一代理闪退或 TUN 断开，在内核层把外网死死拦住**。
 
----
-
-## 为什么做这个工具？
-
-用代理跑 AI 编程工具、出海业务、跨境后台或固定出口任务时，**最让人担心的从来不是“代理连不上”，而是“你以为它还连着”**：
-
-- Clash 自动更新重启、意外闪退，或者电脑合盖休眠再唤醒的那几秒，TUN 虚拟网卡悄悄掉了，后台客户端顺手直接回退到本机真实 IP；
-- 同时开着好几个客户端做分流，以为都走对了出口，其实某一个关联域名或子进程正悄悄走着 `DIRECT`；
-- 代理规则本身配对了，但浏览器开着 WebRTC / QUIC / DoH，顺着 UDP 绕开代理把真实出口漏了出去；
-- 想换一个新节点，却得自己翻好几个网站查是不是机房 IP、有没有代理标记、DNS 和 IPv6 漏没漏。
-
-**VaneLock** 把这些“平时看不见、出事才发现”的排查项和系统级防裸连兜底，做成了一个轻量的本地开源桌面工具。你可以把它理解成**给代理系上的安全带**——平时放在菜单栏/托盘里完全无感，只在真出意外那一瞬间替你兜住底。
-
----
-
-## 你可以放心用它的 5 个理由
-
-### 1. 100% 只读 Clash / Mihomo，绝不碰你的配置
-自动发现本机运行中的 Mihomo 控制接口（支持 Clash Verge Rev Service Mode 的 Unix Socket 与常规 Loopback HTTP），**不修改你一行 YAML/JS 订阅文件，也不索要任何代理密码**。
-
-### 2. 系统内核级防裸连（Kill-Switch），且零入侵原有规则
-- **macOS**：写入独立 `pf` 锚点（`com.vanelock`），精确绑定当前生效的 Clash 虚拟网卡（如 `utun4`），仅放行该虚拟网卡与局域网；一旦 Clash 崩溃或 TUN 断开，系统内核立即阻断其余所有 IPv4/IPv6 出站流量。
-- **Windows**：基于官方 **WFP（Windows Filtering Platform）** 独立 Provider / Sublayer 实现，**绝不批量修改或禁用你系统原有的防火墙规则**，关闭保护即可零残留恢复。
-
-### 3. 防火墙真假不用猜，内置 3 步“消防演习”
-很多防裸连开关点完心里还是没底——VaneLock 直接内置了一套引导式自检演习：
-1. **核验系统内核实装规则**（回读系统真实生效的防火墙规则，绝不自说自话）；
-2. **模拟断网防漏实测**（你亲自关掉 Clash TUN，软件向公网发 IPv4 / IPv6 / DNS 测试包，亲眼确认全被拦死）；
-3. **一键撤防并复查零残留**（同时自带离线急救恢复命令，任何情况下都不会把电脑锁死）。
-
-### 4. 诚实的四级出口证据，测不到绝不瞎编
-严格区分「目标端实测回显 IP（A 级）」「实时活跃连接代理链确认（B 级，适合不回显 IP 的纯路由应用）」「规则静态推断（C 级）」——**绝不拿静态规则猜测冒充真实出口 IP**。
-- 内置常用开发目标预设（Claude、OpenAI / Codex、Google / Antigravity），并支持自由添加任意自定义业务域名；
-- 每个目标都能按需切换检测标准：**「严格住宅」**（要求本土宽带 ASN 且无代理/机房特征）或 **「地区合规」**（只要在支持地区、0 直连不漂移即可）；
-- 如果你只想纯防裸连、不想盯具体业务，把目标全关即可进入 **纯防裸连模式**。
-
-### 5. 多浏览器防漏 + 独立 IP 画像 + 托盘常驻
-- 自动审计当前运行中或你勾选常驻守卫的浏览器（Chrome / Edge / Brave / Arc / Vivaldi / Chromium / Firefox / Safari）的 WebRTC、QUIC、DoH 策略，并联合检查 Clash 的 UDP 封堵规则；
-- 内置独立 **「IP 画像」** 工具，综合多源 HTTPS 情报（`ipquery.io`、`ipwho.is`、RDAP、RIPEstat）快速排查任意 IP 的住宅/机房与代理风险；
-- 顶部菜单栏 / Windows 系统托盘常驻，一眼看清当前锁定与防裸连状态。
+> **项目状态**：持续迭代中，最新双端安装包见 [Releases](https://github.com/icesword0760/VaneLock/releases/latest)。
+>
+> **v0.1.0 首发亮点**：macOS 原生 `pf` 独立锚点 (`com.vanelock`) 与 Windows 原生 `WFP` 独立子层防裸连、内置 3 步防裸连自检演习、离线急救恢复命令、Claude / Codex / Antigravity 预设与自定义域名、按目标切换「严格住宅 / 地区合规」、多浏览器 WebRTC/QUIC/DoH + Clash UDP 防漏审计、多源 HTTPS 纯 IP 风险画像，以及自适应菜单栏 / 系统托盘状态图标。
+>
+> **问题与建议**：欢迎在 [GitHub Issues](https://github.com/icesword0760/VaneLock/issues) 反馈环境适配与真机体验（特别欢迎 Windows 端 WFP 实机测试反馈）。
 
 ---
 
-## 我们把边界也提前说透
+## 为什么需要 VaneLock
 
-- **定位清晰**：VaneLock 是通用的**本地代理健康监控与防裸连工具**，不做玄学承诺，只把路由核验、防漏排查和意外断线拦截这些工程事实做到透明可靠。
-- **关于切节点**：在不改动 Clash 配置的前提下，切错节点的监控属于“实时监测 + 事后熔断”；系统级防火墙专门负责拦截“绕过 Clash 走物理网卡”的裸连风险。
-- **隐私零上报**：全部检测在本地完成，无遥测、无账号系统、无云端上传。
+用本地代理跑 AI 工具、出海业务或固定出口任务时，**最让人头疼的从来不是“代理连不上”，而是“你以为它还连着”**：
+
+- **无声掉线**：Clash 自动更新重启、意外闪退，或电脑合盖休眠再唤醒那几秒，TUN 虚拟网卡悄悄断了，后台客户端顺手回退到本机真实公网 IP；
+- **隐蔽直连**：同时开着多个客户端做分流，以为全走对了住宅出口，实际某一个关联域名或子进程正悄悄走着 `DIRECT`；
+- **协议旁漏**：代理规则本身没问题，但浏览器开着 WebRTC / QUIC / DoH，顺着 UDP 绕开代理漏了真实出口；
+- **难验真伪**：很多“防裸连开关”点完心里还是没底——到底有没有真拦截、万一把自己锁死了怎么救回来，完全是个黑盒。
+
+VaneLock 把这些平时看不见、出事才发现的排查项做成了一个极简圆盘界面，装好后缩进菜单栏 / 托盘，平时完全无感，只在出意外那一瞬间替你兜底。
 
 ---
 
-## 下载与安装
+## 核心能力一览
 
-前往 **[GitHub Releases](https://github.com/icesword0760/VaneLock/releases)** 下载对应系统的安装包：
+### 100% 只读 Clash / Mihomo，零配置入侵
 
-| 系统与架构 | 对应安装包 | 当前状态 |
+- 自动发现本机运行中的 Mihomo 控制接口（兼容 Clash Verge Rev Service Mode 的 Unix Socket 与常规 Loopback HTTP）；
+- **绝不修改你一行 YAML / JS 配置文件，也不索要任何订阅地址或代理密码**；
+- 全部检测在本地完成，无账号、无遥测、无云端上报。
+
+### 系统级防裸连，不动你的原有防火墙
+
+| 平台 | 底层实现 | 安全性与清理机制 |
 | :--- | :--- | :--- |
-| **macOS Apple Silicon (M1–M4)** | `VaneLock_*_aarch64.dmg` | 真机实测通过（含 `pf` 防裸连、内核核验、崩溃恢复） |
-| **macOS Intel** | `VaneLock_*_x64.dmg` | CI 构建验证通过 |
-| **Windows 10 / 11 (x64)** | `VaneLock_*_x64-setup.exe`（推荐）或 `*.msi` | CI 编译与全量单测通过，欢迎 Windows 真机测试反馈 |
+| **macOS**（Apple Silicon / Intel） | 独立 `pf` 锚点 `com.vanelock` | 精确绑定当前 Clash 虚拟网卡（如 `utun4`）与局域网，其余 IPv4/IPv6 出站全拦截；不破坏系统原有规则，崩溃重启自动检测残留规则并支持一键清除 |
+| **Windows 10/11**（x64） | 原生 **WFP**（Windows Filtering Platform）独立 Provider / Sublayer | **绝不批量禁用或篡改系统原有防火墙 Allow 规则**；关闭保护即移除自有 Sublayer，零残留恢复原网 |
 
-### 首次打开小提示
-- **macOS**：当前开源版暂未接入 Apple 公证签名，拖入「应用程序」后首次打开若提示无法验证开发者，在终端执行一次即可：
-  ```bash
-  xattr -cr /Applications/VaneLock.app
-  ```
-- **Windows**：若 SmartScreen 弹出未知发布者提示，点击「更多信息」→「仍要运行」；开启硬核防裸连时需要管理员 UAC 授权。
+- **两种重启策略自由选**：「重启优先恢复联网」（不怕开机锁死）或「重启优先维持保护」；
+- **自带离线急救保险**：设置页与演练页随时可展开离线终端恢复命令，任何极端情况下都能 10 秒恢复原网。
+
+### 内置 3 步“消防演习”，真假自己验
+
+不靠嘴说“已保护”，让你自己亲手验过才放心：
+
+1. **检查防火墙是否真已生效**：回读系统内核真实加载的规则（而非只看内存状态变量）；
+2. **模拟 Clash 崩溃，实测会不会漏真 IP**：手动关掉 Clash TUN，软件直接向公网发送 IPv4 / IPv6 / DNS 测试包，亲眼确认 3 路全被拦死；
+3. **关闭防火墙并验证不留残留**：一键移除 VaneLock 规则并回读系统核验零残留。
+
+### 多目标四级出口证据与 IP 风险画像
+
+- **诚实标注四级证据，测不到绝不瞎编**：严格区分「目标端实测回显 IP（A 级）」「活跃连接代理链确认（B 级，适配不回显 IP 的纯路由目标）」「规则静态推断（C 级）」，绝不拿规则猜测冒充实测出口；
+- **按目标自由切标准**：支持预设（Claude、OpenAI / Codex、Google / Antigravity）与任意自定义业务域名，每个目标可独立切换 **「严格住宅」**（本土宽带 ASN + 非机房/代理）或 **「地区合规」**（支持地区 + 0 直连不漂移）；全关目标即进入 **纯防裸连模式**；
+- **多浏览器防漏 + 独立 IP 画像**：自动审计正在运行或你勾选常驻守卫的 Chrome / Edge / Brave / Arc / Vivaldi / Chromium / Firefox / Safari 的 WebRTC / QUIC / DoH 策略，联合检查 Clash UDP 封堵；内置独立 **IP 画像** 页，汇聚 `ipquery.io`、`ipwho.is`、RDAP、RIPEstat 多源 HTTPS 情报。
 
 ---
 
-## 30 秒上手
+## 下载安装
 
-1. 照常打开你的 Clash / Mihomo 客户端并启用 TUN 模式；
-2. 打开 VaneLock，点击主界面中间的圆盘完成一次体检；
-3. 确认出口与防漏项正常后，点右上角 **「锁定」**（默认硬核防裸连），平时最小化到菜单栏 / 托盘即可安心工作；
-4. 需要关闭 Clash、切大配置或改走直连前，点右上角 **「解锁」** 即可无残留恢复普通网络。
+前往 **[Releases](https://github.com/icesword0760/VaneLock/releases/latest)** 下载对应安装包（内置 `SHA256SUMS.txt` 校验）：
+
+| 平台与架构 | 安装包 | 当前验证状态 |
+| :--- | :--- | :--- |
+| **macOS Apple Silicon (M1–M4)** | `VaneLock_*_aarch64.dmg` | 本机真机完整实测（体检、`pf` 防裸连、内核核验、崩溃恢复） |
+| **macOS Intel** | `VaneLock_*_x64.dmg` | CI 构建验证通过 |
+| **Windows 10 / 11 (x64)** | `VaneLock_*_x64-setup.exe`（推荐）或 `*.msi` | CI 全量编译与 51 项单测通过，欢迎 Windows 真机反馈 |
+
+### 首次使用提示
+
+1. **macOS**：当前开源版暂未接入 Apple 公证签名，拖入「应用程序」后首次打开若提示无法验证开发者，在终端执行一次即可：
+   ```bash
+   xattr -cr /Applications/VaneLock.app
+   ```
+2. **Windows**：运行安装向导（如遇 SmartScreen 提示，点「更多信息 → 仍要运行」）；开启硬核防裸连时需要管理员 UAC 授权。
+3. 照常打开你的 Clash / Mihomo 并开启 TUN，在 VaneLock 里点圆盘完成一次体检，确认正常后点右上角「锁定」即可放到菜单栏 / 托盘无感守护。
 
 ---
 
 ## 从源码构建
 
-欢迎自行审计源码并本地编译（需要 Rust stable、Node.js 20+、`pnpm` 及 [Tauri v2 环境依赖](https://v2.tauri.app/start/prerequisites/)）：
+需要稳定版 Rust & Cargo、Node.js 20+、`pnpm` 以及 [Tauri v2 平台前置依赖](https://v2.tauri.app/start/prerequisites/)。
 
 ```bash
 pnpm install
@@ -109,14 +125,41 @@ pnpm tauri dev
 pnpm tauri build
 ```
 
-更多架构设计、四级证据模型与状态机不变量，可参阅 [docs/TECH_PLAN_V2.md](docs/TECH_PLAN_V2.md)。
+---
+
+## 项目结构与隐私原则
+
+```text
+VaneLock/
+├── crates/vanelock-core/      核心引擎：Mihomo 只读发现、四级证据探测、状态机、多源 IP 画像、浏览器审计、macOS pf & Windows WFP 驱动与 3 步演习
+├── src-tauri/                 Tauri v2 桌面壳、原生菜单栏 / 系统托盘、权限命令与双端图标
+├── src/                       React + TypeScript 扁平化极简监控界面
+├── docs/TECH_PLAN_V2.md       架构设计、四级证据模型与安全不变量文档
+└── .github/workflows/         macOS (arm64 + x64) 与 Windows (x64) 自动发版流水线
+```
+
+- **边界透明**：VaneLock 是通用的**本地代理健康监控与防裸连工具**，不做玄学承诺；在 0 修改 Clash 配置的前提下，节点切换监控属于实时监测与事后熔断，底层防火墙专门拦截绕过 Clash 走物理网卡的意外直连。
+- **数据留在本地**：偏好配置仅存于本机应用数据目录，不上传节点名、订阅信息或本机路径。
 
 ---
 
-## 一起把它打磨得更顺手
+## 常见问题
 
-如果 VaneLock 刚好帮你在日常出海、AI 开发或固定出口场景里省掉一次提心吊胆，欢迎点一个 **Star** 留作备忘，也顺手让更多有同样困扰的朋友看到它。
+**如果 Clash 稳稳开着不动，撤不撤防有区别吗？**
+平时用起来完全没区别，撤防不会断网也不会改 Clash 配置。区别只在出意外那一瞬间：锁着等于系安全带，Clash 闪退或 TUN 掉线时系统内核立刻拦死外网；撤防等于解开安全带，需要关 Clash、改大配置或连公司 VPN 时再解锁即可。
 
-使用中遇到任何环境适配问题（尤其是 Windows 真机 WFP 实测反馈、其他代理客户端兼容或新功能建议），都欢迎直接在 [Issues](https://github.com/icesword0760/VaneLock/issues) 留言或提交 PR。
+**锁定期间突然变黄提示“待复核”，是断网了吗？**
+不是。只要左上角还是绿色的「防裸连生效中」而不是红灯「已硬断流」，网络和防裸连都没有断，通常是住宅代理偶发单次 IP 复测超时。点一下圆盘重测或等下轮自动复核就会恢复绿灯。
 
-> 开源协议：[MIT License](LICENSE)
+**必须用 Claude / Codex 才能用 VaneLock 吗？**
+不需要。内置的 3 个目标只是常见示例，你可以在设置页添加任意自定义业务域名，也可以把所有目标全关，把它当成纯粹的系统级 Clash 防裸连安全带。
+
+---
+
+## 开源协议
+
+基于 [MIT License](LICENSE) 开源，你可以自由使用、审计、修改和分发。
+
+---
+
+如果 VaneLock 帮你在日常出海、AI 开发或固定出口任务里省下了一点提心吊胆，欢迎点个 ⭐。

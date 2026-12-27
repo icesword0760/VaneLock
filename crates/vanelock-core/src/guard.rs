@@ -759,7 +759,11 @@ impl GuardEngine {
                             reason: "代理链偏离锁定基线".to_string(),
                         });
                     } else if obs.evidence != EvidenceGrade::A || obs.raw_ip.is_none() {
-                        new_degraded.push(format!("{tname} (从 A 级降级为 {})", obs.evidence.label()));
+                        if obs.evidence == EvidenceGrade::B {
+                            new_degraded.push(format!("{tname}（代理链未变，仅本次复测 IP 超时）"));
+                        } else {
+                            new_degraded.push(format!("{tname}（本次未测到 IP 回显：{}）", obs.evidence.label()));
+                        }
                     }
                 }
                 EvidenceGrade::B => {

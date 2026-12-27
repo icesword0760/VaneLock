@@ -525,7 +525,7 @@ export default function App() {
         break;
       case "evidence_insufficient":
         leftStatusLamp = "amber";
-        leftStatusTxt = "证据不足";
+        leftStatusTxt = "待复核";
         lockComboCls = "style-amber";
         break;
       case "awaiting_manual_recover":
@@ -645,8 +645,8 @@ export default function App() {
     guideCls = "gc-amber";
     guideText =
       snap.degradedTargets.length > 0
-        ? `无法确认基线仍匹配：${snap.degradedTargets.join("、")}。请点击圆盘重新检测。`
-        : "体检报告已超过 5 分钟有效期或证据降级，请点击圆盘重新检测以确认出口未漂移。";
+        ? `当前未断网，仅本次出口复测未拿到 IP 回显：${snap.degradedTargets.join("、")}。可点圆盘立即重测，或等下轮自动复核。`
+        : "体检报告已超过 5 分钟有效期，当前未断网。请点击圆盘重新检测以确认出口未漂移。";
   } else if (snap.sessionState === "awaiting_manual_recover") {
     dialCls = "dial-locked-warn";
     arcStroke = "#d99007";

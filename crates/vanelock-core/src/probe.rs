@@ -1942,46 +1942,6 @@ async fn probe_cf_trace_with_chain(
         Err(_) => return TraceProbeObservation::default(),
     };
 
-    let start = Instant::now();
-    let mut payload: Option<TraceBodyPayload> = None;
-    if let Ok(resp) = client.get(url).send().await {
-        let latency_ms = start.elapsed().as_millis() as u64;
-        if resp.status().is_success() {
-            if let Ok(body) = resp.text().await {
-                let mut ip = None;
-                let mut loc = None;
-                let mut colo = None;
-                for line in body.lines() {
-                    if let Some(v) = line.strip_prefix("ip=") {
-                        if let Ok(addr) = v.trim().parse::<std::net::IpAddr>() {
-                            ip = Some(addr.to_string());
-                        }
-                    } else if let Some(v) = line.strip_prefix("loc=") {
-                        let trimmed = v.trim();
-                        if !trimmed.is_empty() {
-                            loc = Some(trimmed.to_string());
-                        }
-                    } else if let Some(v) = line.strip_prefix("colo=") {
-                        let trimmed = v.trim();
-                        if !trimmed.is_empty() {
-                            colo = Some(trimmed.to_string());
-                        }
-                    }
-                }
-                if let Some(ip) = ip {
-                    payload = Some(TraceBodyPayload {
-                        ip,
-                        loc,
-                        colo,
-                        latency_ms,
-                    });
-                }
-            }
-        }
-    }
-
-    // ALWAYS snapshot Mihomo `/connections` while `client` is still in scope — even if the HTTP
-    // request failed, timed out, returned non-200, or lacked a valid `ip=` field!
     let trace_host = url
         .strip_prefix("https://")
         .and_then(|s| s.split('/').next())
@@ -1999,16 +1959,74 @@ async fn probe_cf_trace_with_chain(
         .map(|p| p.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
 
-    let routing = if !trace_host.is_empty() {
-        match crate::clash::fetch_connections_only(endpoint).await {
-            Ok(conns) => {
-                inspect_probe_routing(&conns, pre_existing_ids, &trace_host, &self_name, &self_path)
+    let mut payload: Option<TraceBodyPayload> = None;
+    let mut routing = ProbeRoutingObservation::default();
+
+    // Up to 2 attempts to absorb transient residential-proxy jitter; NEVER retry if DIRECT is seen!
+    for attempt in 0..2 {
+        let start = Instant::now();
+        if let Ok(resp) = client.get(url).send().await {
+            let latency_ms = start.elapsed().as_millis() as u64;
+            if resp.status().is_success() {
+                if let Ok(body) = resp.text().await {
+                    let mut ip = None;
+                    let mut loc = None;
+                    let mut colo = None;
+                    for line in body.lines() {
+                        if let Some(v) = line.strip_prefix("ip=") {
+                            if let Ok(addr) = v.trim().parse::<std::net::IpAddr>() {
+                                ip = Some(addr.to_string());
+                            }
+                        } else if let Some(v) = line.strip_prefix("loc=") {
+                            let trimmed = v.trim();
+                            if !trimmed.is_empty() {
+                                loc = Some(trimmed.to_string());
+                            }
+                        } else if let Some(v) = line.strip_prefix("colo=") {
+                            let trimmed = v.trim();
+                            if !trimmed.is_empty() {
+                                colo = Some(trimmed.to_string());
+                            }
+                        }
+                    }
+                    if let Some(ip) = ip {
+                        payload = Some(TraceBodyPayload {
+                            ip,
+                            loc,
+                            colo,
+                            latency_ms,
+                        });
+                    }
+                }
             }
-            Err(_) => ProbeRoutingObservation::default(),
         }
-    } else {
-        ProbeRoutingObservation::default()
-    };
+
+        // ALWAYS snapshot Mihomo `/connections` while `client` is still in scope — even if the HTTP
+        // request failed, timed out, returned non-200, or lacked a valid `ip=` field!
+        if !trace_host.is_empty() {
+            if let Ok(conns) = crate::clash::fetch_connections_only(endpoint).await {
+                let r = inspect_probe_routing(
+                    &conns,
+                    pre_existing_ids,
+                    &trace_host,
+                    &self_name,
+                    &self_path,
+                );
+                routing.any_direct_observed |= r.any_direct_observed;
+                if r.unanimous_chains.is_some() {
+                    routing.unanimous_chains = r.unanimous_chains;
+                    routing.unanimous_rule = r.unanimous_rule;
+                }
+            }
+        }
+
+        if routing.any_direct_observed || payload.is_some() {
+            break;
+        }
+        if attempt == 0 {
+            tokio::time::sleep(Duration::from_millis(350)).await;
+        }
+    }
     drop(client);
 
     TraceProbeObservation { routing, payload }
