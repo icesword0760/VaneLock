@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.1.1)"
+        description: "Release tag (e.g. v0.2.0)"
         required: true
-        default: "v0.1.1"
+        default: "v0.2.0"
 
 permissions:
   contents: write
@@ -115,15 +115,6 @@ jobs:
           path: release-assets
           merge-multiple: true
 
-      - name: Flatten release assets & generate SHA256SUMS.txt
-        run: |
-          mkdir -p dist-release
-          find release-assets -type f \( -name "*.dmg" -o -name "*.exe" -o -name "*.msi" \) -exec cp {} dist-release/ \;
-          cd dist-release
-          ls -lh
-          sha256sum * > SHA256SUMS.txt
-          cat SHA256SUMS.txt
-
       - name: Resolve release tag
         id: tag
         env:
@@ -135,32 +126,87 @@ jobs:
             echo "name=${INPUT_TAG}" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Flatten release assets, compute SHA256SUMS.txt & generate latest.json
+        env:
+          RELEASE_TAG: ${{ steps.tag.outputs.name }}
+          REPO: ${{ github.repository }}
+        run: |
+          mkdir -p dist-release
+          find release-assets -type f \( -name "*.dmg" -o -name "*.exe" -o -name "*.msi" \) -exec cp {} dist-release/ \;
+          cd dist-release
+          ls -lh
+          sha256sum VaneLock_* > SHA256SUMS.txt
+          python3 - << 'PY'
+          import datetime, hashlib, json, os, pathlib
+
+          tag = os.environ["RELEASE_TAG"]
+          version = tag.lstrip("vV")
+          repo = os.environ["REPO"]
+          base = f"https://github.com/{repo}/releases/download/{tag}"
+
+          def asset_entry(pattern_suffix):
+              matches = sorted(pathlib.Path(".").glob(f"*{pattern_suffix}"))
+              if not matches:
+                  return None
+              p = matches[0]
+              h = hashlib.sha256(p.read_bytes()).hexdigest()
+              return {
+                  "fileName": p.name,
+                  "url": f"{base}/{p.name}",
+                  "size": p.stat().st_size,
+                  "sha256": h,
+              }
+
+          targets = {}
+          for key, suffix in [
+              ("macos-aarch64", "_aarch64.dmg"),
+              ("macos-x86_64", "_x64.dmg"),
+              ("windows-x86_64", "_x64-setup.exe"),
+          ]:
+              entry = asset_entry(suffix)
+              if entry:
+                  targets[key] = entry
+
+          manifest = {
+              "version": version,
+              "releaseDate": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "releasePageUrl": f"https://github.com/{repo}/releases/tag/{tag}",
+              "notes": [
+                  "应用内自动检查更新（GitHub Releases 源 + SHA-256 强制校验 + 锁定态安全拦截）",
+                  "住宅节点偶发复测超时自动静默重试，黄灯「待复核」明确提示当前未断网",
+                  "第 8 项改标为「冷启动延迟（含冷建连与 TLS 握手）」",
+                  "撤防与解锁确认弹窗文案更直白，设置页新增更新与开源仓库卡片",
+              ],
+              "targets": targets,
+          }
+          pathlib.Path("latest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+          print(pathlib.Path("latest.json").read_text(encoding="utf-8"))
+          PY
+
       - name: Write release notes
         run: |
           cat << 'EOF' > release-notes.md
           ## VaneLock ${{ steps.tag.outputs.name }}
 
-          开源本地代理健康监控与底层防裸连工具（**Proxy Health & Kill-Switch**），支持 macOS & Windows。
+          开源本地代理健康监控与底层防裸连工具（**Proxy Health & Kill-Switch**），支持 **macOS（Apple Silicon & Intel）** 与 **Windows（x64）**。
+
+          ### 本次更新
+          - **应用内自动更新（GitHub Releases 源）**：启动自动静默检查、菜单栏/托盘与设置页支持一键检查、流式下载并强制 **SHA-256 校验**、macOS DMG 自动提取校验替换（支持失败自动回滚）与 Windows 安装包拉起；锁定防裸连期间严格拦截自动重启，防止断网误伤。
+          - **住宅代理偶发超时防误报**：`cdn-cgi/trace` 超时自动静默重试 1 次（遇 `DIRECT` 绝不重试）；代理链未变时黄灯明确提示「待复核 · 当前未断网，仅本次复测 IP 超时」。
+          - **文案与细节打磨**：第 8 项改标为「冷启动延迟（含冷建连与 TLS 握手）」；撤防与解锁弹窗改用更直白的安全带说明；设置页新增版本更新与 GitHub 开源仓库入口。
 
           ### 安装包说明
-          - **macOS Apple Silicon (M1–M4)**: `*_aarch64.dmg`
-          - **macOS Intel**: `*_x64.dmg`
-          - **Windows 10/11 (x64)**: `*_x64-setup.exe`（推荐 NSIS 安装包）或 `*_x64_en-US.msi`
-          - **校验文件**: `SHA256SUMS.txt`
-
-          ### 核心功能
-          - **100% 只读 Clash / Mihomo**：自动发现本地控制接口，不改动你的 YAML/JS 订阅配置。
-          - **系统级防裸连 Kill-Switch**：macOS 使用独立 `pf` 锚点 (`com.vanelock`)，Windows 使用独立 WFP Sublayer（不动系统原有防火墙规则）。
-          - **内置 3 步防裸连自检演习**：内核规则核验、断网防漏实测、撤防零残留复查。
-          - **多目标四级证据监控 & 纯 IP 风险画像**：支持严格住宅 / 地区合规策略切换、自定义守卫目标与多浏览器 WebRTC/QUIC/DoH 防漏审计。
-          - **自适应菜单栏 / 系统托盘图标**：随时查看锁定与防裸连状态。
+          - **macOS Apple Silicon (M1–M4)**：`*_aarch64.dmg`
+          - **macOS Intel**：`*_x64.dmg`
+          - **Windows 10 / 11 (x64)**：`*_x64-setup.exe`（推荐 NSIS 安装包）或 `*_x64_en-US.msi`
+          - **校验与更新清单**：`SHA256SUMS.txt`、`latest.json`
 
           ### 首次打开提示（未公证签名版）
-          - **macOS**：由于本开源版暂未接入 Apple 公证签名，拖入「应用程序」后首次打开如遇系统拦截，请在终端执行一次：
+          - **macOS**：首次打开如遇系统拦截，在终端执行一次：
             ```bash
             xattr -cr /Applications/VaneLock.app
             ```
-          - **Windows**：如遇 SmartScreen 提示，点击「更多信息」→「仍要运行」；开启硬核防裸连时需要管理员 UAC 授权（Windows 端已完成编译与单元测试，欢迎真机测试反馈）。
+          - **Windows**：如遇 SmartScreen 提示，点击「更多信息」→「仍要运行」；开启硬核防裸连时需要管理员 UAC 授权。
           EOF
 
       - name: Create or update GitHub Release
@@ -174,6 +220,6 @@ jobs:
             gh release edit "$TAG" -R "$REPO" --notes-file release-notes.md
           else
             gh release create "$TAG" -R "$REPO" dist-release/* \
-              --title "VaneLock $TAG" \
+              --title "VaneLock $TAG (macOS & Windows)" \
               --notes-file release-notes.md
           fi

@@ -8,3 +8,4 @@ pub mod process;
 pub mod prompt;
 pub mod sys_audit;
 pub mod drill;
+pub mod updater;

@@ -35,7 +35,7 @@ VaneLock 是一款面向出海开发者、AI 编程重度用户、跨境工作�
 
 > **项目状态**：持续迭代中，最新双端安装包见 [Releases](https://github.com/icesword0760/VaneLock/releases/latest)。
 >
-> **v0.1.1 更新亮点**：新增偶发 IP 复测超时自动静默重试与更安心的「待复核」状态提示、第 8 项改标为「冷启动延迟（含冷建连与 TLS 握手）」、完善撤防/解锁安全带确认提示、设置页新增开源仓库卡片；延续 macOS 原生 `pf` (`com.vanelock`) 与 Windows 原生 `WFP` 防裸连、3 步实弹演习与多浏览器防漏审计。
+> **v0.2.0 更新亮点**：新增基于 GitHub Releases 的**应用内自动检查更新、SHA-256 强制校验下载与一键安装重启**（锁定防裸连期间严格拦截自动重启），新增偶发 IP 复测超时静默重试与「待复核」安心提示、第 8 项改标为「冷启动延迟（含冷建连与 TLS 握手）」、完善撤防/解锁安全带确认提示，设置页新增更新与开源仓库卡片。
 >
 > **问题与建议**：欢迎在 [GitHub Issues](https://github.com/icesword0760/VaneLock/issues) 反馈环境适配与真机体验（特别欢迎 Windows 端 WFP 实机测试反馈）。
 

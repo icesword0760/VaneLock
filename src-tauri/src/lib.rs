@@ -17,6 +17,10 @@ use vanelock_core::probe::run_full_scan;
 use vanelock_core::process::scan_target_processes;
 use vanelock_core::prompt::generate_sanitized_ai_prompt;
 use vanelock_core::sys_audit::{run_network_audit, AuditTriState};
+use vanelock_core::updater::{
+    check_for_update, compute_file_sha256, download_verified_release, launch_verified_installer,
+    InstallHandoffOutcome, UpdatePhase, UpdateSnapshot,
+};
 
 const PREFS_SCHEMA_VERSION: u32 = 1;
 const LOCKED_REVERIFY_INTERVAL: Duration = Duration::from_secs(120);
@@ -51,6 +55,8 @@ struct AppState {
     profiler: Arc<IpRiskProfiler>,
     /// Tracks active scan JoinHandle so superseded/cancelled scans are physically aborted (Codex P0-10!).
     active_scan_handle: Arc<Mutex<Option<tauri::async_runtime::JoinHandle<()>>>>,
+    update: Arc<Mutex<UpdateSnapshot>>,
+    updates_dir: PathBuf,
     tray_status_item: std::sync::Mutex<Option<MenuItem<Wry>>>,
     prefs_path: PathBuf,
 }
@@ -136,6 +142,88 @@ fn emit_snapshot(app: &AppHandle, snap: &AppSnapshot) {
     let _ = app.emit("vanelock://state", snap);
 }
 
+fn emit_update(app: &AppHandle, snap: &UpdateSnapshot) {
+    let _ = app.emit("vanelock://update", snap);
+}
+
+async fn run_update_check_inner(
+    app: AppHandle,
+    update_state: Arc<Mutex<UpdateSnapshot>>,
+    updates_dir: PathBuf,
+    silent_on_error: bool,
+) -> UpdateSnapshot {
+    let (current_version, feed_base_url, target_key) = {
+        let mut u = update_state.lock().await;
+        if matches!(u.phase, UpdatePhase::Downloading | UpdatePhase::Installing) {
+            return u.clone();
+        }
+        if !silent_on_error {
+            u.phase = UpdatePhase::Checking;
+            u.message = Some("正在从 GitHub Releases 检查更新…".to_string());
+            emit_update(&app, &u);
+        }
+        (
+            u.current_version.clone(),
+            u.feed_base_url.clone(),
+            u.target_key.clone(),
+        )
+    };
+
+    let result = check_for_update(&current_version, &feed_base_url, &target_key).await;
+    let mut u = update_state.lock().await;
+    if matches!(u.phase, UpdatePhase::Downloading | UpdatePhase::Installing) {
+        return u.clone();
+    }
+    match result {
+        Ok(Some(rel)) => {
+            let cached = updates_dir.join(&rel.file_name);
+            let already_verified = cached.exists()
+                && compute_file_sha256(&cached)
+                    .map(|sha| sha == rel.sha256)
+                    .unwrap_or(false);
+            u.mark_checked_now();
+            u.total_bytes = rel.size_bytes;
+            if already_verified {
+                u.phase = UpdatePhase::Downloaded;
+                u.downloaded_bytes = rel.size_bytes;
+                u.downloaded_path = Some(cached.to_string_lossy().to_string());
+                u.message = Some(format!("v{} 安装包已下载并通过 SHA-256 校验，可随时安装。", rel.version));
+            } else {
+                u.phase = UpdatePhase::Available;
+                u.downloaded_bytes = 0;
+                u.downloaded_path = None;
+                u.message = Some(format!("发现新版本 v{}", rel.version));
+            }
+            u.release = Some(rel);
+            emit_update(&app, &u);
+        }
+        Ok(None) => {
+            u.mark_checked_now();
+            u.phase = UpdatePhase::UpToDate;
+            u.release = None;
+            u.downloaded_bytes = 0;
+            u.total_bytes = 0;
+            u.downloaded_path = None;
+            u.message = Some(format!("当前已是最新版本（v{current_version}）"));
+            emit_update(&app, &u);
+        }
+        Err(e) => {
+            if silent_on_error {
+                if u.phase == UpdatePhase::Checking {
+                    u.phase = UpdatePhase::Idle;
+                    u.message = None;
+                }
+            } else {
+                u.mark_checked_now();
+                u.phase = UpdatePhase::Error;
+                u.message = Some(format!("{e}"));
+                emit_update(&app, &u);
+            }
+        }
+    }
+    u.clone()
+}
+
 /// Spawns a single authoritative scan ATOMICALLY under `handle_slot` lock so concurrent callers
 /// (UI button, tray, watcher) can NEVER race and leak an orphaned scan handle (Codex P0-10!).
 /// Lock ordering invariant: ALWAYS acquire `handle_slot` BEFORE `engine`.
@@ -187,13 +275,11 @@ async fn spawn_coordinated_scan(
 
 #[tauri::command]
 async fn open_external_url(url: String) -> Result<(), String> {
-    const ALLOWED_URLS: &[&str] = &[
-        "https://github.com/icesword0760/VaneLock",
-        "https://github.com/icesword0760/VaneLock/issues",
-        "https://github.com/icesword0760/VaneLock/releases",
-    ];
     let trimmed = url.trim();
-    if !ALLOWED_URLS.contains(&trimmed) {
+    let allowed = trimmed == "https://github.com/icesword0760/VaneLock"
+        || trimmed.starts_with("https://github.com/icesword0760/VaneLock/releases")
+        || trimmed.starts_with("https://github.com/icesword0760/VaneLock/issues");
+    if !allowed {
         return Err("不支持打开该外部链接".to_string());
     }
     #[cfg(target_os = "macos")]
@@ -217,6 +303,152 @@ async fn open_external_url(url: String) -> Result<(), String> {
     cmd.spawn()
         .map(|_| ())
         .map_err(|e| format!("无法拉起系统浏览器: {e}"))
+}
+
+#[tauri::command]
+async fn get_update_status(state: State<'_, AppState>) -> Result<UpdateSnapshot, String> {
+    Ok(state.update.lock().await.clone())
+}
+
+#[tauri::command]
+async fn check_for_updates(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<UpdateSnapshot, String> {
+    Ok(run_update_check_inner(
+        app,
+        Arc::clone(&state.update),
+        state.updates_dir.clone(),
+        false,
+    )
+    .await)
+}
+
+#[tauri::command]
+async fn download_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<UpdateSnapshot, String> {
+    let (release, feed_base_url) = {
+        let mut u = state.update.lock().await;
+        if u.phase == UpdatePhase::Downloading {
+            return Ok(u.clone());
+        }
+        let rel = u
+            .release
+            .clone()
+            .ok_or_else(|| "当前没有可下载的新版本，请先点击「检查更新」".to_string())?;
+        u.phase = UpdatePhase::Downloading;
+        u.downloaded_bytes = 0;
+        u.total_bytes = rel.size_bytes;
+        u.message = Some(format!("正在下载 v{} 安装包…", rel.version));
+        emit_update(&app, &u);
+        (rel, u.feed_base_url.clone())
+    };
+
+    let app_for_prog = app.clone();
+    let upd_for_prog = Arc::clone(&state.update);
+    let mut snap_template = state.update.lock().await.clone();
+
+    let dl = download_verified_release(
+        &release,
+        &feed_base_url,
+        &state.updates_dir,
+        |downloaded, total| {
+            snap_template.phase = UpdatePhase::Downloading;
+            snap_template.downloaded_bytes = downloaded;
+            snap_template.total_bytes = total;
+            emit_update(&app_for_prog, &snap_template);
+        },
+    )
+    .await;
+
+    let mut u = upd_for_prog.lock().await;
+    match dl {
+        Ok(path) => {
+            u.phase = UpdatePhase::Downloaded;
+            u.downloaded_bytes = release.size_bytes;
+            u.total_bytes = release.size_bytes;
+            u.downloaded_path = Some(path.to_string_lossy().to_string());
+            u.message = Some(format!(
+                "v{} 下载完成并通过 SHA-256 校验，可点击「立即安装并重启」。",
+                release.version
+            ));
+            emit_update(&app, &u);
+            Ok(u.clone())
+        }
+        Err(e) => {
+            u.phase = UpdatePhase::Error;
+            u.message = Some(format!("{e}"));
+            emit_update(&app, &u);
+            Err(format!("{e}"))
+        }
+    }
+}
+
+#[tauri::command]
+async fn install_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<UpdateSnapshot, String> {
+    {
+        let eng = state.engine.lock().await;
+        let fw_active = !matches!(
+            eng.firewall_state(),
+            vanelock_core::models::FirewallState::Disabled
+                | vanelock_core::models::FirewallState::ReadOnlyPreview
+        );
+        if eng.is_locked() || fw_active {
+            return Err(
+                "当前正处于锁定或防裸连生效状态，请先点击右上角「解锁」关闭防裸连后再安装更新，避免重启期间触发断网保护。"
+                    .to_string(),
+            );
+        }
+    }
+
+    let (path, sha, version) = {
+        let mut u = state.update.lock().await;
+        let rel = u
+            .release
+            .clone()
+            .ok_or_else(|| "缺少更新版本信息，请先检查并下载更新".to_string())?;
+        let p = u
+            .downloaded_path
+            .clone()
+            .ok_or_else(|| "尚未下载安装包，请先点击「下载更新」".to_string())?;
+        u.phase = UpdatePhase::Installing;
+        u.message = Some(format!("正在校验并准备安装 v{}…", rel.version));
+        emit_update(&app, &u);
+        (PathBuf::from(p), rel.sha256, rel.version)
+    };
+
+    let outcome = tokio::task::block_in_place(|| launch_verified_installer(&path, &sha));
+    let mut u = state.update.lock().await;
+    match outcome {
+        Ok(InstallHandoffOutcome::RestartingForInstall) => {
+            u.phase = UpdatePhase::Installing;
+            u.message = Some(format!("正在安装 v{version} 并自动重启 VaneLock…"));
+            emit_update(&app, &u);
+            let app_exit = app.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                app_exit.exit(0);
+            });
+            Ok(u.clone())
+        }
+        Ok(InstallHandoffOutcome::OpenedInstaller(msg)) => {
+            u.phase = UpdatePhase::Downloaded;
+            u.message = Some(msg);
+            emit_update(&app, &u);
+            Ok(u.clone())
+        }
+        Err(e) => {
+            u.phase = UpdatePhase::Error;
+            u.message = Some(format!("{e}"));
+            emit_update(&app, &u);
+            Err(format!("{e}"))
+        }
+    }
 }
 
 #[tauri::command]
@@ -670,19 +902,27 @@ pub fn run() {
             let engine = Arc::new(Mutex::new(eng));
             let profiler = Arc::new(IpRiskProfiler::new());
             let active_scan_handle = Arc::new(Mutex::new(None));
+            let updates_dir = prefs_path
+                .parent()
+                .map(|p| p.join("updates"))
+                .unwrap_or_else(|| PathBuf::from("updates"));
+            let update_state = Arc::new(Mutex::new(UpdateSnapshot::initial(env!("CARGO_PKG_VERSION"))));
 
             let status_i = MenuItem::with_id(app, "status", "VaneLock · 正在初始化…", false, None::<&str>)?;
             let sep1 = PredefinedMenuItem::separator(app)?;
             let show_i = MenuItem::with_id(app, "show", "打开 VaneLock", true, None::<&str>)?;
             let scan_i = MenuItem::with_id(app, "scan", "立即重新检测", true, None::<&str>)?;
+            let update_i = MenuItem::with_id(app, "check_update", "检查更新", true, None::<&str>)?;
             let sep2 = PredefinedMenuItem::separator(app)?;
             let quit_i = MenuItem::with_id(app, "quit", "退出 VaneLock", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&status_i, &sep1, &show_i, &scan_i, &sep2, &quit_i])?;
+            let menu = Menu::with_items(app, &[&status_i, &sep1, &show_i, &scan_i, &update_i, &sep2, &quit_i])?;
 
             app.manage(AppState {
                 engine: Arc::clone(&engine),
                 profiler: Arc::clone(&profiler),
                 active_scan_handle: Arc::clone(&active_scan_handle),
+                update: Arc::clone(&update_state),
+                updates_dir: updates_dir.clone(),
                 tray_status_item: std::sync::Mutex::new(Some(status_i)),
                 prefs_path,
             });
@@ -700,6 +940,8 @@ pub fn run() {
             let eng_for_menu = Arc::clone(&engine);
             let prof_for_menu = Arc::clone(&profiler);
             let handle_for_menu = Arc::clone(&active_scan_handle);
+            let update_for_menu = Arc::clone(&update_state);
+            let updates_dir_for_menu = updates_dir.clone();
 
             #[cfg(target_os = "macos")]
             let tray_icon = Image::from_bytes(include_bytes!("../icons/tray-template.png"))
@@ -720,6 +962,16 @@ pub fn run() {
                         let h_c = Arc::clone(&handle_for_menu);
                         tauri::async_runtime::spawn(async move {
                             let _ = spawn_coordinated_scan(app_c, e_c, p_c, h_c, false).await;
+                        });
+                    }
+                    "check_update" => {
+                        restore_main_window(app);
+                        let _ = app.emit("vanelock://open-updates", ());
+                        let app_c = app.clone();
+                        let u_c = Arc::clone(&update_for_menu);
+                        let dir_c = updates_dir_for_menu.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let _ = run_update_check_inner(app_c, u_c, dir_c, false).await;
                         });
                     }
                     "quit" => app.exit(0),
@@ -753,6 +1005,13 @@ pub fn run() {
                 profiler,
                 active_scan_handle,
             );
+
+            // Silent background update check 5s after launch (never blocks startup or pops up on error).
+            let app_upd = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                let _ = run_update_check_inner(app_upd, update_state, updates_dir, true).await;
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -778,6 +1037,10 @@ pub fn run() {
             inspect_pure_ip,
             build_ai_fix_prompt,
             open_external_url,
+            get_update_status,
+            check_for_updates,
+            download_update,
+            install_update,
         ])
         .run(tauri::generate_context!())
         .expect("error while running VaneLock");

@@ -35,7 +35,7 @@ VaneLock is a lightweight open-source desktop **Proxy Health Monitor & Kill-Swit
 
 > **Status**: Active open-source release. Prebuilt macOS & Windows installers are on [Releases](https://github.com/icesword0760/VaneLock/releases/latest).
 >
-> **What's new in v0.1.1**: Silent automatic retry for transient residential-proxy trace timeouts with clearer non-alarming amber status copy, clarified check #8 as **Cold-Start Latency** (including TLS handshake), clearer disarm/unlock seatbelt confirmations, and an About/GitHub card in Settings — on top of macOS `pf` & Windows `WFP` Kill-Switch, 3-step leak drills, and multi-browser leak auditing.
+> **What's new in v0.2.0**: Built-in **GitHub Releases auto-updater** with mandatory SHA-256 verification, live download progress, lock-safe one-click install handoff, silent automatic retry for transient residential-proxy trace timeouts, clarified **Cold-Start Latency** label, and clearer disarm/unlock seatbelt confirmations.
 >
 > **Feedback**: Open an issue on [GitHub Issues](https://github.com/icesword0760/VaneLock/issues) (real-machine Windows WFP feedback is especially welcome).
 

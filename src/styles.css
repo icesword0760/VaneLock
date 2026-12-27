@@ -906,3 +906,47 @@ button:focus-visible, input:focus-visible, select:focus-visible {
   width: auto;
 }
 .policy-legend { font-size: 11px; color: var(--muted); line-height: 1.5; margin: -4px 0 8px; }
+
+.update-banner {
+  width: 100%;
+  max-width: 392px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 11px;
+  margin-bottom: 10px;
+  border-radius: 9px;
+  background: var(--green-bg);
+  border: 1px solid var(--green-border);
+  color: var(--green-text);
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+.update-banner-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 600;
+}
+.update-progress-track {
+  width: 100%;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--border);
+  overflow: hidden;
+}
+.update-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--green);
+  transition: width 120ms linear;
+}
+.update-notes {
+  margin: 0;
+  padding-left: 16px;
+  font-size: 11.5px;
+  line-height: 1.55;
+  color: var(--text-secondary);
+}
+.update-notes li + li { margin-top: 3px; }

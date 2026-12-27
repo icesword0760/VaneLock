@@ -11,6 +11,7 @@ import type {
   RebootPolicy,
   TargetPolicy,
   TargetObservation,
+  UpdateSnapshot,
   WatchTarget,
 } from "./types";
 
@@ -23,7 +24,13 @@ type ModalKind =
   | { type: "offline_rescue" };
 
 const GITHUB_REPO_URL = "https://github.com/icesword0760/VaneLock";
-const APP_VERSION = "v0.1.1";
+const APP_VERSION = "v0.2.0";
+
+function formatBytes(bytes: number): string {
+  if (!bytes || bytes <= 0) return "0 B";
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
 
 const firewallLabels: Record<FirewallState, [string, LampTone]> = {
   disabled: ["防裸连未开启", "gray"], read_only_preview: ["仅监控", "gray"],
@@ -139,10 +146,12 @@ export default function App() {
   }, []);
 
   const [firewallInfo, setFirewallInfo] = useState<FirewallInfo>();
+  const [updateSnap, setUpdateSnap] = useState<UpdateSnapshot | null>(null);
   const [busy, setBusy] = useState("");
   const [results, setResults] = useState<Record<string, DrillResult>>({});
   useEffect(() => {
     void invoke<FirewallInfo>("get_firewall_info").then(setFirewallInfo).catch(() => showToast("无法读取离线急救命令"));
+    void invoke<UpdateSnapshot>("get_update_status").then(setUpdateSnap).catch(() => {});
   }, [showToast]);
   useEffect(() => {
     if (snap?.firewallState === "recovery_failed") setModal({ type: "offline_rescue" });
@@ -178,17 +187,32 @@ export default function App() {
   useEffect(() => {
     let disposed = false;
     let unlistenFn: (() => void) | undefined;
+    let unlistenUpdateFn: (() => void) | undefined;
+    let unlistenOpenUpdatesFn: (() => void) | undefined;
 
     (async () => {
       try {
         const un = await listen<AppSnapshot>("vanelock://state", (ev) => {
           if (!disposed) acceptSnapshot(ev.payload);
         });
+        const unUpd = await listen<UpdateSnapshot>("vanelock://update", (ev) => {
+          if (!disposed) setUpdateSnap(ev.payload);
+        });
+        const unOpenUpd = await listen("vanelock://open-updates", () => {
+          if (!disposed) {
+            setActiveTab("settings");
+            setShowResultsDetail(false);
+          }
+        });
         if (disposed) {
           un();
+          unUpd();
+          unOpenUpd();
           return;
         }
         unlistenFn = un;
+        unlistenUpdateFn = unUpd;
+        unlistenOpenUpdatesFn = unOpenUpd;
 
         const initial = await invoke<AppSnapshot>("get_snapshot");
         if (!disposed) {
@@ -205,8 +229,45 @@ export default function App() {
     return () => {
       disposed = true;
       if (unlistenFn) unlistenFn();
+      if (unlistenUpdateFn) unlistenUpdateFn();
+      if (unlistenOpenUpdatesFn) unlistenOpenUpdatesFn();
     };
   }, [acceptSnapshot, showToast]);
+
+  const handleCheckUpdates = async () => {
+    try {
+      const next = await invoke<UpdateSnapshot>("check_for_updates");
+      setUpdateSnap(next);
+      if (next.phase === "up_to_date") showToast(next.message ?? "当前已是最新版本");
+      else if (next.phase === "available" && next.release) showToast(`发现新版本 v${next.release.version}`);
+      else if (next.phase === "downloaded" && next.release) showToast(`v${next.release.version} 安装包已就绪`);
+      else if (next.phase === "error" && next.message) showToast(next.message);
+    } catch (e) {
+      showToast(`检查更新失败：${String(e)}`);
+    }
+  };
+
+  const handleDownloadUpdate = async () => {
+    try {
+      const next = await invoke<UpdateSnapshot>("download_update");
+      setUpdateSnap(next);
+      if (next.phase === "downloaded" && next.release) {
+        showToast(`v${next.release.version} 下载并校验完成`);
+      }
+    } catch (e) {
+      showToast(String(e));
+    }
+  };
+
+  const handleInstallUpdate = async () => {
+    try {
+      const next = await invoke<UpdateSnapshot>("install_update");
+      setUpdateSnap(next);
+      if (next.message) showToast(next.message);
+    } catch (e) {
+      showToast(String(e));
+    }
+  };
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -855,6 +916,24 @@ export default function App() {
       <div className="page-body">
         {activeTab === "home" && !showResultsDetail && (
           <div className="page-home">
+            {updateSnap && (updateSnap.phase === "available" || updateSnap.phase === "downloaded") && updateSnap.release && (
+              <div className="update-banner">
+                <span className="update-banner-left">
+                  <Icon name="download" size={13} />
+                  <span>
+                    {updateSnap.phase === "downloaded"
+                      ? `v${updateSnap.release.version} 已校验就绪`
+                      : `发现新版本 v${updateSnap.release.version}`}
+                  </span>
+                </span>
+                <button
+                  className="btn btn-sm btn-green"
+                  onClick={() => setActiveTab("settings")}
+                >
+                  {updateSnap.phase === "downloaded" ? "去安装" : "查看更新"}
+                </button>
+              </div>
+            )}
             <button className={`dial-btn ${dialCls}`} onClick={handleScan}>
               <svg className="dial-svg" viewBox="0 0 264 264" aria-hidden="true">
                 {/* Stationary 72-tick precision engraved bezel */}
@@ -1597,19 +1676,142 @@ export default function App() {
               <button className="btn btn-danger" disabled={!!busy} onClick={() => setModal({ type: "clear", drill: false })}>清除全部防火墙规则（恢复系统默认网络）</button>
             </div>
 
-            <div className="sec-hd">4. 关于与开源项目</div>
+            <div className="sec-hd">4. 关于、更新与开源项目</div>
             <div className="sec-box drill-card">
               <div className="drill-row">
                 <div>
                   <strong style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
                     <Icon name="github" size={14} />
-                    <span>VaneLock {APP_VERSION}</span>
+                    <span>VaneLock {updateSnap ? `v${updateSnap.currentVersion}` : APP_VERSION}</span>
                   </strong>
                   <div className="trow-sub" style={{ marginTop: 2 }}>
-                    开源本地代理健康监控与防裸连工具（MIT 协议）
+                    更新源：GitHub Releases（SHA-256 强制校验）
                   </div>
                 </div>
+                {updateSnap && (
+                  <span
+                    className={`phase-pill ${
+                      updateSnap.phase === "available" || updateSnap.phase === "downloaded" || updateSnap.phase === "up_to_date"
+                        ? "sp-green"
+                        : updateSnap.phase === "error"
+                          ? "sp-red"
+                          : updateSnap.phase === "downloading" || updateSnap.phase === "checking" || updateSnap.phase === "installing"
+                            ? "sp-scan"
+                            : "sp-gray"
+                    }`}
+                  >
+                    {updateSnap.phase === "checking"
+                      ? "检查中…"
+                      : updateSnap.phase === "up_to_date"
+                        ? "已是最新"
+                        : updateSnap.phase === "available"
+                          ? `新版本 v${updateSnap.release?.version ?? ""}`
+                          : updateSnap.phase === "downloading"
+                            ? "下载中…"
+                            : updateSnap.phase === "downloaded"
+                              ? "已校验就绪"
+                              : updateSnap.phase === "installing"
+                                ? "安装中…"
+                                : updateSnap.phase === "error"
+                                  ? "检查异常"
+                                  : "未检查"}
+                  </span>
+                )}
               </div>
+
+              {updateSnap?.message && (
+                <div className="trow-sub">{updateSnap.message}</div>
+              )}
+
+              {updateSnap?.phase === "downloading" && (
+                <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                  <div className="update-progress-track">
+                    <div
+                      className="update-progress-fill"
+                      style={{
+                        width: `${
+                          updateSnap.totalBytes > 0
+                            ? Math.min(100, Math.round((updateSnap.downloadedBytes / updateSnap.totalBytes) * 100))
+                            : 10
+                        }%`,
+                      }}
+                    />
+                  </div>
+                  <div className="trow-sub">
+                    {formatBytes(updateSnap.downloadedBytes)} / {formatBytes(updateSnap.totalBytes)}
+                    {updateSnap.totalBytes > 0
+                      ? ` (${Math.min(100, Math.round((updateSnap.downloadedBytes / updateSnap.totalBytes) * 100))}%)`
+                      : ""}
+                  </div>
+                </div>
+              )}
+
+              {updateSnap?.release && updateSnap.release.notes.length > 0 && (
+                <ul className="update-notes">
+                  {updateSnap.release.notes.map((line, idx) => (
+                    <li key={idx}>{line}</li>
+                  ))}
+                </ul>
+              )}
+
+              {updateSnap?.phase === "downloaded" && (isLocked || snap.firewallState !== "disabled") && (
+                <div className="trow-sub" style={{ color: "var(--amber-text)" }}>
+                  当前正处于锁定或防裸连生效状态，请先解锁关闭防裸连后再点击安装。
+                </div>
+              )}
+
+              <div className="drill-actions">
+                {(!updateSnap ||
+                  updateSnap.phase === "idle" ||
+                  updateSnap.phase === "up_to_date" ||
+                  updateSnap.phase === "error" ||
+                  updateSnap.phase === "checking") && (
+                  <button
+                    className="btn btn-green"
+                    disabled={updateSnap?.phase === "checking"}
+                    onClick={() => void handleCheckUpdates()}
+                  >
+                    <Icon name="refresh" size={13} />
+                    <span>{updateSnap?.phase === "checking" ? "正在检查…" : "检查更新"}</span>
+                  </button>
+                )}
+
+                {updateSnap?.phase === "available" && updateSnap.release && (
+                  <button
+                    className="btn btn-green"
+                    onClick={() => void handleDownloadUpdate()}
+                  >
+                    <Icon name="download" size={13} />
+                    <span>下载 v{updateSnap.release.version} ({formatBytes(updateSnap.release.sizeBytes)})</span>
+                  </button>
+                )}
+
+                {updateSnap?.phase === "downloaded" && updateSnap.release && (
+                  <button
+                    className="btn btn-green"
+                    disabled={isLocked || snap.firewallState !== "disabled"}
+                    onClick={() => void handleInstallUpdate()}
+                  >
+                    <Icon name="download" size={13} />
+                    <span>立即安装并重启</span>
+                  </button>
+                )}
+
+                {updateSnap?.release && (
+                  <button
+                    className="btn"
+                    onClick={() => {
+                      void invoke("open_external_url", { url: updateSnap.release!.releasePageUrl }).catch((e) =>
+                        showToast(`无法打开浏览器：${String(e)}`)
+                      );
+                    }}
+                  >
+                    <Icon name="externalLink" size={13} />
+                    <span>发布说明</span>
+                  </button>
+                )}
+              </div>
+
               <div
                 style={{
                   fontFamily: "var(--mono)",
@@ -1626,7 +1828,7 @@ export default function App() {
               </div>
               <div className="drill-actions">
                 <button
-                  className="btn btn-green"
+                  className="btn"
                   onClick={() => {
                     void invoke("open_external_url", { url: GITHUB_REPO_URL }).catch((e) =>
                       showToast(`无法打开浏览器：${String(e)}`)

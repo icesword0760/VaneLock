@@ -217,3 +217,37 @@ export interface DrillResult {
   message: string;
   details: string[];
 }
+
+export type UpdatePhase =
+  | "idle"
+  | "checking"
+  | "up_to_date"
+  | "available"
+  | "downloading"
+  | "downloaded"
+  | "installing"
+  | "error";
+
+export interface UpdateReleaseInfo {
+  version: string;
+  releaseDate: string | null;
+  notes: string[];
+  releasePageUrl: string;
+  fileName: string;
+  downloadUrl: string;
+  sizeBytes: number;
+  sha256: string;
+}
+
+export interface UpdateSnapshot {
+  currentVersion: string;
+  targetKey: string;
+  feedBaseUrl: string;
+  phase: UpdatePhase;
+  release: UpdateReleaseInfo | null;
+  downloadedBytes: number;
+  totalBytes: number;
+  downloadedPath: string | null;
+  message: string | null;
+  checkedAt: string | null;
+}
