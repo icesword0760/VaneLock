@@ -194,7 +194,7 @@ fn build_clash_unavailable_report(
         );
         let route_only = t.trace_url.is_none() && t.policy != TargetPolicy::StrictResidential;
         let mut pending = vec![
-            pending_check(8, "目标请求耗时", "Clash 不可用，已暂停探测"),
+            pending_check(8, "冷启动延迟", "Clash 不可用，已暂停探测"),
             pending_check(
                 9,
                 if route_only { "代理路由与防直连" } else { "目标出口与路由证据" },
@@ -1134,7 +1134,7 @@ async fn evaluate_target(
 
     let c8 = CheckItem {
         number: 8,
-        title: format!("{} 连接延迟", target.short_name),
+        title: format!("{} 冷启动延迟", target.short_name),
         status: match effective_latency_ms {
             Some(_) => CheckStatus::Pass,
             None if !allow_external_probes => CheckStatus::Pending,
@@ -1144,7 +1144,7 @@ async fn evaluate_target(
         badge: effective_latency_ms
             .map(|ms| format!("{ms}ms"))
             .unwrap_or_else(|| if allow_external_probes { "未测延迟".into() } else { "已暂停".into() }),
-        detail: format!("目标域 {} · {}", target.domain, isp_summary),
+        detail: format!("目标域 {} · 含冷建连与 TLS 握手 · {}", target.domain, isp_summary),
     };
 
     let route_only = target.trace_url.is_none() && target.policy != TargetPolicy::StrictResidential;

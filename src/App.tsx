@@ -23,7 +23,7 @@ type ModalKind =
   | { type: "offline_rescue" };
 
 const GITHUB_REPO_URL = "https://github.com/icesword0760/VaneLock";
-const APP_VERSION = "v0.1.0";
+const APP_VERSION = "v0.1.1";
 
 const firewallLabels: Record<FirewallState, [string, LampTone]> = {
   disabled: ["防裸连未开启", "gray"], read_only_preview: ["仅监控", "gray"],
