@@ -113,6 +113,7 @@ export default function App() {
   const [selectedTargetId, setSelectedTargetId] = useState<string | null>(null);
   const [focusDial, setFocusDial] = useState<boolean>(false);
   const [ddOpen, setDdOpen] = useState(false);
+  const [updatePopoverOpen, setUpdatePopoverOpen] = useState(false);
   const [modal, setModal] = useState<ModalKind>(null);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
 
@@ -273,6 +274,7 @@ export default function App() {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         if (modal) setModal(null);
+        else if (updatePopoverOpen) setUpdatePopoverOpen(false);
         else if (ddOpen) setDdOpen(false);
         else if (activeTab === "home" && showResultsDetail) {
           setShowResultsDetail(false);
@@ -282,7 +284,7 @@ export default function App() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [modal, ddOpen, activeTab, showResultsDetail]);
+  }, [modal, updatePopoverOpen, ddOpen, activeTab, showResultsDetail]);
 
   const isLocked = Boolean(snap?.session);
   const isScanning = snap?.probeState === "scanning";
@@ -843,8 +845,27 @@ export default function App() {
   const sharedIssueCount = coreSharedChecks.filter((c) => c.status === "fail" || c.status === "warn").length;
   const sharedPendingCount = coreSharedChecks.filter((c) => c.status === "pending").length;
 
+  const showTopbarUpdate =
+    !!updateSnap &&
+    (updateSnap.phase === "available" ||
+      updateSnap.phase === "downloading" ||
+      updateSnap.phase === "downloaded" ||
+      updateSnap.phase === "installing" ||
+      (updateSnap.phase === "error" && (updatePopoverOpen || !!updateSnap.release)));
+  const updatePct =
+    updateSnap && updateSnap.totalBytes > 0
+      ? Math.min(100, Math.round((updateSnap.downloadedBytes / updateSnap.totalBytes) * 100))
+      : 0;
+  const updateBlockedByLock = isLocked || snap.firewallState !== "disabled";
+
   return (
-    <div className="app-frame" onClick={() => ddOpen && setDdOpen(false)}>
+    <div
+      className="app-frame"
+      onClick={() => {
+        if (ddOpen) setDdOpen(false);
+        if (updatePopoverOpen) setUpdatePopoverOpen(false);
+      }}
+    >
       {/* Unified Ceramic Top Status & Emerald Lock Bar */}
       <div className="app-topbar">
         <div className="status-cluster">
@@ -857,7 +878,159 @@ export default function App() {
           </span>
         </div>
 
-        <div className={`lock-combo ${lockComboCls}`} onClick={(e) => e.stopPropagation()}>
+        <div className="topbar-right">
+          {showTopbarUpdate && updateSnap && (
+            <div className="update-anchor" onClick={(e) => e.stopPropagation()}>
+              <button
+                className={`update-chip ${
+                  updateSnap.phase === "error"
+                    ? "is-error"
+                    : updateSnap.phase === "downloaded"
+                      ? "is-ready"
+                      : ""
+                }`}
+                onClick={() => {
+                  setDdOpen(false);
+                  setUpdatePopoverOpen((v) => !v);
+                }}
+                title={
+                  updateSnap.release
+                    ? `新版本 v${updateSnap.release.version} · 点击查看并下载更新`
+                    : "应用更新"
+                }
+              >
+                <Icon name="download" size={12} />
+                <span>
+                  {updateSnap.phase === "downloading"
+                    ? `${updatePct}%`
+                    : updateSnap.phase === "downloaded"
+                      ? "可安装"
+                      : updateSnap.phase === "installing"
+                        ? "安装中"
+                        : updateSnap.phase === "error"
+                          ? "更新失败"
+                          : "新版本"}
+                </span>
+                <span className="update-dot" aria-hidden="true" />
+              </button>
+
+              {updatePopoverOpen && (
+                <div className="update-popover">
+                  <div className="update-popover-hd">
+                    <div>
+                      <div className="update-popover-title">
+                        {updateSnap.phase === "downloading"
+                          ? `正在下载 v${updateSnap.release?.version ?? ""}`
+                          : updateSnap.phase === "downloaded"
+                            ? `v${updateSnap.release?.version ?? ""} 已校验就绪`
+                            : updateSnap.phase === "installing"
+                              ? `正在安装 v${updateSnap.release?.version ?? ""}…`
+                              : updateSnap.phase === "error"
+                                ? "更新未完成"
+                                : `发现新版本 v${updateSnap.release?.version ?? ""}`}
+                      </div>
+                      <div className="update-popover-sub">
+                        当前 v{updateSnap.currentVersion} · GitHub Releases
+                      </div>
+                    </div>
+                    <button
+                      className="update-popover-close"
+                      aria-label="关闭更新弹窗"
+                      onClick={() => setUpdatePopoverOpen(false)}
+                    >
+                      ×
+                    </button>
+                  </div>
+
+                  {updateSnap.message && (
+                    <div
+                      className="update-popover-msg"
+                      style={updateSnap.phase === "error" ? { color: "var(--red-text)" } : undefined}
+                    >
+                      {updateSnap.message}
+                    </div>
+                  )}
+
+                  {updateSnap.phase === "downloading" && (
+                    <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                      <div className="update-progress-track">
+                        <div className="update-progress-fill" style={{ width: `${Math.max(6, updatePct)}%` }} />
+                      </div>
+                      <div className="update-popover-sub">
+                        {formatBytes(updateSnap.downloadedBytes)} / {formatBytes(updateSnap.totalBytes)} ({updatePct}%)
+                      </div>
+                    </div>
+                  )}
+
+                  {updateSnap.release && updateSnap.release.notes.length > 0 && (
+                    <ul className="update-notes">
+                      {updateSnap.release.notes.map((line, idx) => (
+                        <li key={idx}>{line}</li>
+                      ))}
+                    </ul>
+                  )}
+
+                  {updateSnap.phase === "downloaded" && updateBlockedByLock && (
+                    <div className="update-popover-warn">
+                      当前正处于锁定防裸连中，请先点右上角「解锁」后再安装重启。
+                    </div>
+                  )}
+
+                  <div className="update-popover-actions">
+                    {updateSnap.phase === "available" && updateSnap.release && (
+                      <button
+                        className="btn btn-sm btn-green"
+                        onClick={() => void handleDownloadUpdate()}
+                      >
+                        <Icon name="download" size={12} />
+                        <span>下载更新 ({formatBytes(updateSnap.release.sizeBytes)})</span>
+                      </button>
+                    )}
+                    {updateSnap.phase === "downloading" && (
+                      <button className="btn btn-sm" disabled>
+                        下载校验中…
+                      </button>
+                    )}
+                    {updateSnap.phase === "downloaded" && (
+                      <button
+                        className="btn btn-sm btn-green"
+                        disabled={updateBlockedByLock}
+                        onClick={() => void handleInstallUpdate()}
+                      >
+                        <Icon name="download" size={12} />
+                        <span>立即安装并重启</span>
+                      </button>
+                    )}
+                    {updateSnap.phase === "error" && (
+                      <button
+                        className="btn btn-sm btn-green"
+                        onClick={() =>
+                          void (updateSnap.release ? handleDownloadUpdate() : handleCheckUpdates())
+                        }
+                      >
+                        <Icon name="refresh" size={12} />
+                        <span>重试</span>
+                      </button>
+                    )}
+                    {updateSnap.release && (
+                      <button
+                        className="btn btn-sm"
+                        onClick={() => {
+                          void invoke("open_external_url", { url: updateSnap.release!.releasePageUrl }).catch((e) =>
+                            showToast(`无法打开浏览器：${String(e)}`)
+                          );
+                        }}
+                      >
+                        发布说明
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          <div className={`lock-combo ${lockComboCls}`} onClick={(e) => e.stopPropagation()}>
           <button
             className="lock-main-btn"
             disabled={isScanning || (!isLocked && !canLock)}
@@ -909,6 +1082,7 @@ export default function App() {
               <div className="dd-hint">悬停选项查看策略区别</div>
             </div>
           )}
+          </div>
         </div>
       </div>
 
@@ -916,24 +1090,6 @@ export default function App() {
       <div className="page-body">
         {activeTab === "home" && !showResultsDetail && (
           <div className="page-home">
-            {updateSnap && (updateSnap.phase === "available" || updateSnap.phase === "downloaded") && updateSnap.release && (
-              <div className="update-banner">
-                <span className="update-banner-left">
-                  <Icon name="download" size={13} />
-                  <span>
-                    {updateSnap.phase === "downloaded"
-                      ? `v${updateSnap.release.version} 已校验就绪`
-                      : `发现新版本 v${updateSnap.release.version}`}
-                  </span>
-                </span>
-                <button
-                  className="btn btn-sm btn-green"
-                  onClick={() => setActiveTab("settings")}
-                >
-                  {updateSnap.phase === "downloaded" ? "去安装" : "查看更新"}
-                </button>
-              </div>
-            )}
             <button className={`dial-btn ${dialCls}`} onClick={handleScan}>
               <svg className="dial-svg" viewBox="0 0 264 264" aria-hidden="true">
                 {/* Stationary 72-tick precision engraved bezel */}
