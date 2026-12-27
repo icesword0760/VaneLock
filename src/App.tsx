@@ -24,7 +24,7 @@ type ModalKind =
   | { type: "offline_rescue" };
 
 const GITHUB_REPO_URL = "https://github.com/icesword0760/VaneLock";
-const APP_VERSION = "v0.2.0";
+const APP_VERSION = "v0.2.1";
 
 function formatBytes(bytes: number): string {
   if (!bytes || bytes <= 0) return "0 B";

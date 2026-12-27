@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.2.0)"
+        description: "Release tag (e.g. v0.2.1)"
         required: true
-        default: "v0.2.0"
+        default: "v0.2.1"
 
 permissions:
   contents: write
@@ -172,9 +172,9 @@ jobs:
               "releaseDate": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
               "releasePageUrl": f"https://github.com/{repo}/releases/tag/{tag}",
               "notes": [
-                  "应用内自动检查更新（GitHub Releases 源 + SHA-256 强制校验 + 锁定态安全拦截）",
+                  "应用内自动更新（GitHub Releases 源 + 顶栏新版本气泡与悬浮卡片 + SHA-256 强制校验 + 锁定态防误重启）",
                   "住宅节点偶发复测超时自动静默重试，黄灯「待复核」明确提示当前未断网",
-                  "第 8 项改标为「冷启动延迟（含冷建连与 TLS 握手）」",
+                  "第 8 项改标为「冷启动延迟（含冷建连与 TLS 握手）」，第 11 项无首页 404 说明更直白",
                   "撤防与解锁确认弹窗文案更直白，设置页新增更新与开源仓库卡片",
               ],
               "targets": targets,
