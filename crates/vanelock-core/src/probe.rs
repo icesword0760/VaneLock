@@ -2055,7 +2055,7 @@ fn http_reachability(status: u16) -> (bool, CheckStatus, String, String) {
                 true,
                 CheckStatus::Pass,
                 "正常连通".into(),
-                "网络连通（根路径返回 HTTP 404）".into(),
+                "服务可达（该域名无根路径首页，返回 HTTP 404 属正常，未见拦截/质询）".into(),
             )
         }
         401 | 403 | 429 => "访问受限",
