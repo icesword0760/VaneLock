@@ -20,6 +20,13 @@ VaneLock is a lightweight desktop **Proxy Health & Kill-Switch** monitor built w
 - **Multi-Browser & UDP Leak Audit**: Audits active or user-guarded browsers (Chrome, Edge, Brave, Arc, Vivaldi, Chromium, Firefox, Safari) for WebRTC / QUIC / DoH hardening alongside Clash UDP/QUIC/STUN/DoT blocking rules.
 - **Menu Bar / System Tray**: Adaptive monochrome macOS menu bar icon & Windows system tray with live protection status.
 
+## Download / 安装包下载
+
+Download pre-built **macOS (Apple Silicon & Intel `.dmg`)** and **Windows (`.exe` / `.msi`)** installers from **[GitHub Releases](https://github.com/icesword0760/VaneLock/releases)**.
+
+- **macOS** (unsigned open-source build): after dragging `VaneLock.app` into `/Applications`, run `xattr -cr /Applications/VaneLock.app` once if Gatekeeper warns.
+- **Windows**: run the `*-setup.exe` (or `.msi`) installer; administrator UAC elevation is required when arming the WFP Kill-Switch.
+
 ## Platform Support
 
 | Platform | Kill-Switch Driver | Status |

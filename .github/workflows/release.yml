@@ -1,0 +1,156 @@
+name: Release (macOS & Windows)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: true
+        default: "v0.1.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.label }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: macOS Apple Silicon (arm64)
+            os: macos-latest
+            rust_target: aarch64-apple-darwin
+            artifact_name: vanelock-macos-arm64
+            bundle_args: --bundles dmg --target aarch64-apple-darwin
+            asset_glob: target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
+          - label: macOS Intel (x64)
+            os: macos-latest
+            rust_target: x86_64-apple-darwin
+            artifact_name: vanelock-macos-x64
+            bundle_args: --bundles dmg --target x86_64-apple-darwin
+            asset_glob: target/x86_64-apple-darwin/release/bundle/dmg/*.dmg
+          - label: Windows (x64)
+            os: windows-latest
+            rust_target: x86_64-pc-windows-msvc
+            artifact_name: vanelock-windows-x64
+            bundle_args: --bundles nsis,msi
+            asset_glob: |
+              target/release/bundle/nsis/*.exe
+              target/release/bundle/msi/*.msi
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Run Rust unit tests (native target)
+        if: matrix.rust_target != 'x86_64-apple-darwin'
+        run: cargo test --workspace
+
+      - name: Build Tauri release bundle
+        run: pnpm tauri build ${{ matrix.bundle_args }}
+
+      - name: Upload bundle artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: ${{ matrix.asset_glob }}
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256 checksums
+        working-directory: release-assets
+        run: |
+          ls -lh
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Resolve release tag
+        id: tag
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            echo "name=${GITHUB_REF#refs/tags/}" >> "$GITHUB_OUTPUT"
+          else
+            echo "name=${INPUT_TAG}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Write release notes
+        run: |
+          cat << 'EOF' > release-notes.md
+          ## VaneLock ${{ steps.tag.outputs.name }}
+
+          开源本地代理健康监控与底层防裸连工具（**Proxy Health & Kill-Switch**），支持 macOS & Windows。
+
+          ### 安装包说明
+          - **macOS Apple Silicon (M1–M4)**: `*_aarch64.dmg`
+          - **macOS Intel**: `*_x64.dmg`
+          - **Windows 10/11 (x64)**: `*_x64-setup.exe`（推荐 NSIS 安装包）或 `*_x64_en-US.msi`
+          - **校验文件**: `SHA256SUMS.txt`
+
+          ### 核心功能
+          - **100% 只读 Clash / Mihomo**：自动发现本地控制接口，不改动你的 YAML/JS 订阅配置。
+          - **系统级防裸连 Kill-Switch**：macOS 使用独立 `pf` 锚点 (`com.vanelock`)，Windows 使用独立 WFP Sublayer（不动系统原有防火墙规则）。
+          - **内置 3 步防裸连自检演习**：内核规则核验、断网防漏实测、撤防零残留复查。
+          - **多目标四级证据监控 & 纯 IP 风险画像**：支持严格住宅 / 地区合规策略切换、自定义守卫目标与多浏览器 WebRTC/QUIC/DoH 防漏审计。
+          - **自适应菜单栏 / 系统托盘图标**：随时查看锁定与防裸连状态。
+
+          ### 首次打开提示（未公证签名版）
+          - **macOS**：由于本开源版暂未接入 Apple 公证签名，拖入「应用程序」后首次打开如遇系统拦截，请在终端执行一次：
+            ```bash
+            xattr -cr /Applications/VaneLock.app
+            ```
+          - **Windows**：如遇 SmartScreen 提示，点击「更多信息」→「仍要运行」；开启硬核防裸连时需要管理员 UAC 授权（Windows 端已完成编译与单元测试，欢迎真机测试反馈）。
+          EOF
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.tag.outputs.name }}"
+          REPO="${{ github.repository }}"
+          if gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" -R "$REPO" release-assets/* --clobber
+            gh release edit "$TAG" -R "$REPO" --notes-file release-notes.md
+          else
+            gh release create "$TAG" -R "$REPO" release-assets/* \
+              --title "VaneLock $TAG" \
+              --notes-file release-notes.md
+          fi
