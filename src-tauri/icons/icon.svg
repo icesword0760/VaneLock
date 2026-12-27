@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="100%" stop-color="#f6f7f9"/>
+    </linearGradient>
+    <linearGradient id="tri" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#e85242"/>
+      <stop offset="50%" stop-color="#17b85a"/>
+      <stop offset="100%" stop-color="#0f54f5"/>
+    </linearGradient>
+    <filter id="shadow" x="-12%" y="-10%" width="124%" height="128%">
+      <feDropShadow dx="0" dy="14" stdDeviation="16" flood-color="#101c36" flood-opacity="0.16"/>
+    </filter>
+  </defs>
+  <!-- macOS HIG 824x824 pure white squircle -->
+  <rect x="100" y="100" width="824" height="824" rx="186" fill="url(#bg)" stroke="#101c36" stroke-opacity="0.07" stroke-width="4" filter="url(#shadow)"/>
+  <!-- Precision Vane Lock Dial scaled cleanly inside 824x824 optical core -->
+  <g transform="translate(100,100) scale(3.21875)">
+    <!-- Open precision ring in Deep Navy (#101C36) -->
+    <path d="M 196 135 A 68 68 0 1 1 121 60"
+          fill="none" stroke="#101c36" stroke-width="22" stroke-linecap="round"/>
+    <!-- 3-color kinetic lock-clasp arc (Coral -> Emerald -> Cobalt) -->
+    <path d="M 152 64 A 68 68 0 0 1 192 104"
+          fill="none" stroke="url(#tri)" stroke-width="22" stroke-linecap="round"/>
+    <!-- Decisive wind-vane pointer locked onto upper-right heading -->
+    <path d="M 164 92 L 132 167 L 119 137 L 89 124 Z" fill="#101c36"/>
+    <circle cx="126" cy="130" r="8" fill="#ffffff"/>
+  </g>
+</svg>

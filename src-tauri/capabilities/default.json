@@ -1,0 +1,9 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Minimal permissions for VaneLock main window",
+  "windows": ["main"],
+  "permissions": [
+    "core:default"
+  ]
+}

@@ -1,0 +1,1820 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { Icon, Lamp, type IconName, type LampTone } from "./icons";
+import type {
+  AppSnapshot,
+  FirewallInfo, FirewallState, DrillResult,
+  CheckItem,
+  IpRiskReport,
+  LockLevel,
+  RebootPolicy,
+  TargetPolicy,
+  TargetObservation,
+  WatchTarget,
+} from "./types";
+
+type ActiveTab = "home" | "verify" | "drills" | "settings";
+type ModalKind =
+  | null
+  | { type: "force_lock"; warnCount: number; probeId: number }
+  | { type: "unlock"; refreshError?: string }
+  | { type: "clear"; drill: boolean }
+  | { type: "offline_rescue" };
+
+const GITHUB_REPO_URL = "https://github.com/icesword0760/VaneLock";
+const APP_VERSION = "v0.1.0";
+
+const firewallLabels: Record<FirewallState, [string, LampTone]> = {
+  disabled: ["防裸连未开启", "gray"], read_only_preview: ["仅监控", "gray"],
+  armed_verified: ["防裸连生效中", "green"], hard_blocked: ["已硬断流", "red"],
+  recovery_failed: ["撤防异常", "red"], preparing: ["检测到残留规则", "amber"], recovering: ["关闭中", "amber"],
+};
+const drills = [
+  [
+    "run_drill_verify_firewall",
+    "检查防火墙是否真已生效",
+    "去系统底层复查一遍，确认防裸连规则确实挂在系统里、没被系统吞掉（macOS 首次核验需输密码）。",
+    "检查生效",
+  ],
+  [
+    "run_drill_leak_probe",
+    "模拟 Clash 崩溃，测会不会漏真 IP",
+    "先手动关掉 Clash 的虚拟网卡（TUN）或退出 Clash，再点右侧按钮。软件会尝试直连公网发 3 个测试包，全被拦死才算过关。",
+    "开始测漏",
+  ],
+  [
+    "run_drill_disarm_verify",
+    "关闭防火墙，验证干净恢复原网",
+    "演习结束点这里：一键撤掉 VaneLock 写入的全部规则（如在锁定中会同时解锁），并复查系统零残留。",
+    "关闭并复查",
+  ],
+] as const;
+const resultNames = { passed: "通过", failed: "未通过", leaked: "发现漏网", not_armed: "未开启", need_clash_off: "请先关掉 Clash TUN" };
+
+// Precomputed 72 precision bezel ticks (every 5°, major tick every 30°) for razor-sharp SVG rendering on macOS & Windows
+const DIAL_TICKS = Array.from({ length: 72 }, (_, i) => {
+  const rad = ((i * 5 - 90) * Math.PI) / 180;
+  const major = i % 6 === 0;
+  const r1 = major ? 123.5 : 125;
+  const r2 = 129.5;
+  return {
+    i,
+    major,
+    x1: Number((132 + r1 * Math.cos(rad)).toFixed(2)),
+    y1: Number((132 + r1 * Math.sin(rad)).toFixed(2)),
+    x2: Number((132 + r2 * Math.cos(rad)).toFixed(2)),
+    y2: Number((132 + r2 * Math.sin(rad)).toFixed(2)),
+  };
+});
+
+function isRouteOnlyTarget(t?: WatchTarget | null) {
+  return Boolean(t && !t.traceUrl && t.policy !== "strict_residential");
+}
+
+function exitChipLabel(obs?: TargetObservation) {
+  if (obs?.directDetected) return "检测到直连";
+  if (obs?.evidence === "a" && obs.maskedIp) return obs.maskedIp;
+  if (obs?.evidence === "b") {
+    return obs.proxyChain[0] ?? "路由已确认";
+  }
+  return obs?.evidence === "c" ? "暂无流量" : "路由未知";
+}
+
+function exitHeaderLabel(t?: WatchTarget | null, obs?: TargetObservation) {
+  if (obs?.directDetected) return "检测到直连";
+  if (obs?.evidence === "a" && obs.maskedIp) return `实测出口 ${obs.maskedIp}`;
+  if (obs?.evidence === "b") {
+    const leaf = obs.proxyChain[0];
+    if (isRouteOnlyTarget(t)) {
+      return leaf ? `路由守卫 · ${leaf}` : "路由已确认";
+    }
+    return leaf ? `节点 ${leaf}（IP 未回显）` : "节点已确认";
+  }
+  return obs?.evidence === "c" ? "暂无流量" : "路由未知";
+}
+
+export default function App() {
+  const [snap, setSnap] = useState<AppSnapshot | null>(null);
+  const lastRevRef = useRef<number>(0);
+  const manualScanProbeIdRef = useRef<number | null>(null);
+  const userPickedTargetRef = useRef<boolean>(false);
+
+  const [activeTab, setActiveTab] = useState<ActiveTab>("home");
+  // Drill-down subpage inside "监控" tab for Detection Results (4-Tab native navigation)
+  const [showResultsDetail, setShowResultsDetail] = useState<boolean>(false);
+  const [selectedTargetId, setSelectedTargetId] = useState<string | null>(null);
+  const [focusDial, setFocusDial] = useState<boolean>(false);
+  const [ddOpen, setDdOpen] = useState(false);
+  const [modal, setModal] = useState<ModalKind>(null);
+  const [toastMsg, setToastMsg] = useState<string | null>(null);
+
+  // Pure-IP Risk Profiler state with in-flight + sequence guard (Codex P2-04 & NEW-P1-09)
+  const [ipQuery, setIpQuery] = useState("");
+  const [ipLoading, setIpLoading] = useState(false);
+  const [ipReport, setIpReport] = useState<IpRiskReport | null>(null);
+  const ipReqSeqRef = useRef<number>(0);
+
+  // Custom target form state
+  const [addingCustom, setAddingCustom] = useState(false);
+  const [customName, setCustomName] = useState("");
+  const [customDomain, setCustomDomain] = useState("");
+  const [customPolicy, setCustomPolicy] = useState<TargetPolicy>("strict_residential");
+
+  // Local draft for companyDns (Codex P2-03)
+  const [dnsDraft, setDnsDraft] = useState("");
+
+  const showToast = useCallback((msg: string) => {
+    setToastMsg(msg);
+    window.setTimeout(() => {
+      setToastMsg((prev) => (prev === msg ? null : prev));
+    }, 2800);
+  }, []);
+
+  const acceptSnapshot = useCallback((next: AppSnapshot) => {
+    if (next.snapshotRevision >= lastRevRef.current) {
+      lastRevRef.current = next.snapshotRevision;
+      setSnap(next);
+    }
+  }, []);
+
+  const [firewallInfo, setFirewallInfo] = useState<FirewallInfo>();
+  const [busy, setBusy] = useState("");
+  const [results, setResults] = useState<Record<string, DrillResult>>({});
+  useEffect(() => {
+    void invoke<FirewallInfo>("get_firewall_info").then(setFirewallInfo).catch(() => showToast("无法读取离线急救命令"));
+  }, [showToast]);
+  useEffect(() => {
+    if (snap?.firewallState === "recovery_failed") setModal({ type: "offline_rescue" });
+  }, [snap?.firewallState]);
+
+  const runFirewall = async (cmd: string) => {
+    if (busy) return;
+    setBusy(cmd);
+    setModal(null);
+    try {
+      if (cmd === "arm_firewall_preview") {
+        acceptSnapshot(await invoke<AppSnapshot>(cmd));
+        setResults({});
+        showToast("防裸连已武装，演练结束后请撤防");
+      } else {
+        const result = await invoke<DrillResult>(cmd);
+        if (cmd === "emergency_clear_firewall") {
+          setResults({});
+          showToast(result.message);
+        } else setResults(prev => ({ ...prev, [cmd]: result }));
+      }
+    } catch (e) {
+      if (cmd.startsWith("run_drill")) {
+        setResults(prev => ({ ...prev, [cmd]: { status: "failed", message: String(e), details: [] } }));
+      } else showToast(String(e));
+      if (cmd.includes("clear") || cmd.includes("disarm")) setModal({ type: "offline_rescue" });
+    } finally {
+      setBusy("");
+    }
+  };
+
+  // Register listener BEFORE initial get_snapshot + run_scan (Codex P1-16)
+  useEffect(() => {
+    let disposed = false;
+    let unlistenFn: (() => void) | undefined;
+
+    (async () => {
+      try {
+        const un = await listen<AppSnapshot>("vanelock://state", (ev) => {
+          if (!disposed) acceptSnapshot(ev.payload);
+        });
+        if (disposed) {
+          un();
+          return;
+        }
+        unlistenFn = un;
+
+        const initial = await invoke<AppSnapshot>("get_snapshot");
+        if (!disposed) {
+          acceptSnapshot(initial);
+          setDnsDraft(initial.firewallPrefs.companyDns);
+        }
+        const scanned = await invoke<AppSnapshot>("run_scan");
+        if (!disposed) acceptSnapshot(scanned);
+      } catch (e) {
+        if (!disposed) showToast(`初始化失败: ${String(e)}`);
+      }
+    })();
+
+    return () => {
+      disposed = true;
+      if (unlistenFn) unlistenFn();
+    };
+  }, [acceptSnapshot, showToast]);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        if (modal) setModal(null);
+        else if (ddOpen) setDdOpen(false);
+        else if (activeTab === "home" && showResultsDetail) {
+          setShowResultsDetail(false);
+          setFocusDial(false);
+        }
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [modal, ddOpen, activeTab, showResultsDetail]);
+
+  const isLocked = Boolean(snap?.session);
+  const isScanning = snap?.probeState === "scanning";
+  const report = snap?.lastReport ?? null;
+
+  const activeTargets = useMemo(() => {
+    if (!snap) return [];
+    if (snap.session) {
+      const idSet = new Set(snap.session.targetIds);
+      return snap.targets.filter((t) => idSet.has(t.id));
+    }
+    return snap.targets.filter((t) => t.enabled);
+  }, [snap]);
+
+  useEffect(() => {
+    if (activeTargets.length === 0) {
+      setSelectedTargetId(null);
+      setFocusDial(false);
+    } else if (!selectedTargetId || !activeTargets.some((t) => t.id === selectedTargetId)) {
+      setSelectedTargetId(activeTargets[0].id);
+      setFocusDial(false);
+    }
+  }, [activeTargets, selectedTargetId]);
+
+  // Only auto-select the first issue target on initial load when user hasn't picked a target
+  // and is NOT actively reading the drill-down results view (Codex R3-P1-02!)
+  useEffect(() => {
+    if (!report || !report.clashUp || showResultsDetail || userPickedTargetRef.current) return;
+    const firstIssue = activeTargets.find((t) =>
+      (report.perTargetChecks[t.id] ?? []).some((c) => c.status === "fail" || c.status === "warn")
+    );
+    if (firstIssue) setSelectedTargetId(firstIssue.id);
+  }, [report?.scannedAt, showResultsDetail]);
+
+  // Toast completion ONLY when the exact manually-triggered probeId completes (Codex R4-P1-02!)
+  useEffect(() => {
+    if (!snap) return;
+    const expected = manualScanProbeIdRef.current;
+    if (expected === null) return;
+    if (snap.probeState === "completed" && snap.lastReport?.epoch.probeId === expected) {
+      manualScanProbeIdRef.current = null;
+      const issues = snap.lastReport.totalIssues ?? 0;
+      showToast(
+        issues === 0 && snap.canLock
+          ? "体检完成，可点右上角锁定"
+          : issues > 0
+            ? `体检完成：检出 ${issues} 项异常，可点「查看检测明细」定位`
+            : "体检完成，请查看下方提示"
+      );
+    } else if (
+      snap.probeState === "cancelled" ||
+      (snap.probeState === "scanning" && snap.activeProbeId !== null && snap.activeProbeId !== expected) ||
+      (snap.probeState === "completed" && snap.lastReport?.epoch.probeId !== expected)
+    ) {
+      manualScanProbeIdRef.current = null;
+    }
+  }, [snap?.probeState, snap?.activeProbeId, snap?.lastReport?.epoch.probeId, snap?.canLock, showToast]);
+
+  useEffect(() => {
+    if (snap) setDnsDraft(snap.firewallPrefs.companyDns);
+  }, [snap?.firewallPrefs.companyDns]);
+
+  if (!snap) {
+    return (
+      <div className="app-frame" style={{ justifyContent: "center", alignItems: "center" }}>
+        <div style={{ fontSize: 14, fontWeight: 650 }}>正在启动 VaneLock…</div>
+        <div className="trow-sub" style={{ marginTop: 6 }}>正在只读读取本地 Clash / Mihomo 状态</div>
+      </div>
+    );
+  }
+
+  const openUnlockModal = async () => {
+    try {
+      const refreshed = await invoke<AppSnapshot>("refresh_running_processes");
+      acceptSnapshot(refreshed);
+      setModal({ type: "unlock" });
+    } catch (e) {
+      setModal({ type: "unlock", refreshError: String(e) });
+    }
+  };
+
+  const handleScan = async () => {
+    if (isScanning) return;
+    try {
+      const updated = await invoke<AppSnapshot>("run_scan");
+      acceptSnapshot(updated);
+      if (updated.probeState === "scanning" && updated.activeProbeId !== null) {
+        manualScanProbeIdRef.current = updated.activeProbeId;
+        showToast("已开始只读体检，请稍候…");
+      }
+    } catch (e) {
+      manualScanProbeIdRef.current = null;
+      showToast(`检测失败: ${String(e)}`);
+    }
+  };
+
+  const handleLockClick = async () => {
+    setDdOpen(false);
+    if (isScanning) {
+      showToast("正在检测中，请等待检测完成后再操作");
+      return;
+    }
+    if (isLocked) {
+      await openUnlockModal();
+      return;
+    }
+    const expectedProbeId = report?.epoch.probeId ?? null;
+    try {
+      const updated = await invoke<AppSnapshot>("lock_session", {
+        allowWarnings: false,
+        expectedProbeId,
+      });
+      acceptSnapshot(updated);
+      showToast(updated.lockLevel === "hardcore" ? "已硬核锁定，系统防裸连已武装" : "已标准锁定，仅监控报警");
+    } catch (e) {
+      const msg = String(e);
+      if (msg.includes("NEEDS_WARN_CONFIRM:")) {
+        const parts = msg.split("NEEDS_WARN_CONFIRM:")[1]?.split(":") ?? [];
+        const count = Number(parts[0]) || 1;
+        const probeId = Number(parts[1]) || expectedProbeId || 0;
+        setModal({ type: "force_lock", warnCount: count, probeId });
+      } else {
+        showToast(msg);
+      }
+    }
+  };
+
+  const handleConfirmForceLock = async () => {
+    if (modal?.type !== "force_lock") return;
+    try {
+      const updated = await invoke<AppSnapshot>("lock_session", {
+        allowWarnings: true,
+        expectedProbeId: modal.probeId,
+      });
+      acceptSnapshot(updated);
+      setModal(null);
+      showToast(updated.lockLevel === "hardcore" ? "已带告警锁定，系统防裸连已武装" : "已带告警锁定，仅监控报警");
+    } catch (e) {
+      setModal(null);
+      showToast(String(e));
+    }
+  };
+
+  const handleConfirmUnlock = async () => {
+    try {
+      const updated = await invoke<AppSnapshot>("unlock_session");
+      acceptSnapshot(updated);
+      setModal(null);
+      showToast("已解锁监控会话，设置页已恢复可编辑");
+    } catch (e) {
+      showToast(String(e));
+    }
+  };
+
+  const handleConfirmManualRecover = async () => {
+    try {
+      const updated = await invoke<AppSnapshot>("confirm_manual_recover");
+      acceptSnapshot(updated);
+      showToast("已确认复核并恢复基线监控");
+    } catch (e) {
+      showToast(String(e));
+    }
+  };
+
+  const handlePickLevel = async (level: LockLevel) => {
+    setDdOpen(false);
+    try {
+      const updated = await invoke<AppSnapshot>("set_lock_level", { level });
+      acceptSnapshot(updated);
+      showToast(level === "hardcore" ? "已选：硬核锁定" : "已选：标准锁定");
+    } catch (e) {
+      showToast(String(e));
+    }
+  };
+
+  const handleToggleTarget = async (id: string) => {
+    try {
+      const updated = await invoke<AppSnapshot>("toggle_target", { targetId: id });
+      acceptSnapshot(updated);
+      setFocusDial(false);
+    } catch (e) {
+      showToast(String(e));
+    }
+  };
+
+  const handleSetTargetPolicy = async (id: string, policy: TargetPolicy) => {
+    try {
+      const updated = await invoke<AppSnapshot>("set_target_policy", { targetId: id, policy });
+      acceptSnapshot(updated);
+      showToast("检测标准已更新，请重新检测生效");
+    } catch (e) {
+      showToast(String(e));
+    }
+  };
+
+  const handleToggleBrowser = async (browserId: string) => {
+    try {
+      const updated = await invoke<AppSnapshot>("toggle_guarded_browser", { browserId });
+      acceptSnapshot(updated);
+    } catch (e) {
+      showToast(String(e));
+    }
+  };
+
+  const handleAddCustom = async () => {
+    try {
+      const updated = await invoke<AppSnapshot>("add_custom_target", {
+        name: customName,
+        domain: customDomain,
+        policy: customPolicy,
+      });
+      acceptSnapshot(updated);
+      setCustomName("");
+      setCustomDomain("");
+      setAddingCustom(false);
+      showToast("已添加目标，请回到「监控」点击圆盘重检");
+    } catch (e) {
+      showToast(String(e));
+    }
+  };
+
+  const handleRemoveCustom = async (id: string) => {
+    try {
+      const updated = await invoke<AppSnapshot>("remove_custom_target", { targetId: id });
+      acceptSnapshot(updated);
+      if (selectedTargetId === id) {
+        setSelectedTargetId(null);
+        setFocusDial(false);
+      }
+      showToast("已删除自定义目标，报告已标为待重检");
+    } catch (e) {
+      showToast(String(e));
+    }
+  };
+
+  const handleUpdatePrefs = async (next: { allowLan?: boolean; rebootPolicy?: RebootPolicy; companyDns?: string }) => {
+    try {
+      const updated = await invoke<AppSnapshot>("update_firewall_prefs", {
+        prefs: { ...snap.firewallPrefs, ...next },
+      });
+      acceptSnapshot(updated);
+      if (next.companyDns !== undefined) showToast("公司内网 DNS 已保存");
+    } catch (e) {
+      showToast(String(e));
+    }
+  };
+
+  const handleInspectIp = async () => {
+    const q = ipQuery.trim();
+    if (!q || ipLoading) return;
+    const seq = ++ipReqSeqRef.current;
+    setIpLoading(true);
+    try {
+      const r = await invoke<IpRiskReport>("inspect_pure_ip", { ip: q });
+      if (seq === ipReqSeqRef.current) setIpReport(r);
+    } catch (e) {
+      if (seq === ipReqSeqRef.current) showToast(String(e));
+    } finally {
+      if (seq === ipReqSeqRef.current) setIpLoading(false);
+    }
+  };
+
+  const effectiveLevel = snap.session?.level ?? snap.lockLevel;
+  const lvlShort = effectiveLevel === "hardcore" ? "硬核" : "标准";
+  const clashUp = report?.clashUp ?? false;
+  const totalIssues = report?.totalIssues ?? 0;
+  const canLock = snap.canLock;
+  const routeOnlyTargets = activeTargets.filter((t) => isRouteOnlyTarget(t));
+  const ipDegradedToNode = activeTargets.some(
+    (t) => !isRouteOnlyTarget(t) && report?.observations[t.id]?.evidence === "b"
+  );
+  const routeUnknown = report?.sharedChecks.some((c) => c.number === 5 && c.status === "info");
+  const directHit = report?.sharedChecks.some((c) => c.number === 5 && c.blocking)
+    || activeTargets.some((t) => report?.observations[t.id]?.directDetected);
+
+  // Topbar status driven strictly by lock/session state (Codex NEW-P1-01)
+  let leftStatusLamp: LampTone = "gray";
+  let leftStatusTxt = "未锁定";
+  let lockBtnIcon: IconName = "lock";
+  let lockBtnTxt = "锁定";
+  let lockComboCls = canLock ? "style-lock has-dd" : "style-disabled has-dd";
+
+  if (isLocked) {
+    lockBtnIcon = "unlock";
+    lockBtnTxt = "解锁";
+    switch (snap.sessionState) {
+      case "tripped_prerequisite":
+        leftStatusLamp = "red";
+        leftStatusTxt = "前提失效";
+        lockComboCls = "style-tripped";
+        break;
+      case "tripped_drift":
+        leftStatusLamp = "red";
+        leftStatusTxt = "漂移告警";
+        lockComboCls = "style-tripped";
+        break;
+      case "tripped_down":
+        leftStatusLamp = "red";
+        leftStatusTxt = "Clash 离线";
+        lockComboCls = "style-tripped";
+        break;
+      case "evidence_insufficient":
+        leftStatusLamp = "amber";
+        leftStatusTxt = "证据不足";
+        lockComboCls = "style-amber";
+        break;
+      case "awaiting_manual_recover":
+        leftStatusLamp = "amber";
+        leftStatusTxt = "待手动复核";
+        lockComboCls = "style-amber";
+        break;
+      case "locked_with_warnings":
+        leftStatusLamp = "amber";
+        leftStatusTxt = "带告警监控";
+        lockComboCls = "style-amber";
+        break;
+      default:
+        leftStatusLamp = "green";
+        leftStatusTxt = `${lvlShort}监控中`;
+        lockComboCls = "style-unlock";
+        break;
+    }
+  }
+
+  let centerMain = "待检测";
+  let centerSub = "点击圆盘开始只读体检";
+  if (report && !clashUp) {
+    centerMain = report.controllerError ? "接口异常" : "Clash 离线";
+    centerSub = report.controllerError ? "本地控制接口读取失败" : "请先启动 Clash Verge（虚拟网卡）";
+  } else if (report && activeTargets.length === 0) {
+    centerMain = "纯防裸连监控";
+    centerSub = report.tunVerified ? `TUN ${report.tunDevice ?? "-"} 已接管` : "TUN 接管未确认";
+  } else if (report && activeTargets.length > 0) {
+    const focused = focusDial && selectedTargetId ? activeTargets.find((t) => t.id === selectedTargetId) : null;
+    if (activeTargets.length > 1 && !focused) {
+      const ipMeasured = activeTargets.filter((t) => report.observations[t.id]?.evidence === "a").length;
+      const routeConfirmed = activeTargets.filter(
+        (t) => isRouteOnlyTarget(t) && report.observations[t.id]?.evidence === "b"
+      ).length;
+      const chains = new Set(activeTargets.flatMap(({ id }) => {
+        const obs = report.observations[id];
+        return obs && ["a", "b"].includes(obs.evidence) && !obs.directDetected
+          ? [JSON.stringify(obs.proxyChain)] : [];
+      }));
+      centerMain = chains.size > 1 ? `${chains.size} 条代理链` : `${activeTargets.length} 个守卫目标`;
+      centerSub = routeConfirmed > 0
+        ? `${ipMeasured} 个测得 IP · ${routeConfirmed} 个路由已确认`
+        : `${ipMeasured} 个目标已实测出口 · 点击目标查看`;
+    } else {
+      const target = focused ?? activeTargets[0];
+      const obs = report.observations[target.id];
+      centerMain = exitChipLabel(obs);
+      centerSub = target.shortName;
+      if (obs?.directDetected) {
+        centerSub += " · 禁止锁定";
+      } else if (obs?.evidence === "a" && obs.maskedIp) {
+        centerMain = obs.maskedIp;
+        centerSub += ` · ${obs.ispSummary}`;
+      } else if (obs?.evidence === "b") {
+        centerMain = obs.proxyChain[0] ?? "路由已确认";
+        centerSub += isRouteOnlyTarget(target)
+          ? " · 纯路由守卫（不测 IP）"
+          : " · 节点已确认（IP 暂未回显）";
+      }
+    }
+  }
+
+  const C = 2 * Math.PI * 114; // r = 114 inside 264x264 SVG
+  let dialCls = "";
+  let arcStroke = "#b4b0b5";
+  let dashOffset = C * 0.72;
+  let pillCls = "sp-gray";
+  let pillIcon: IconName | null = null;
+  let pillTxt = "待检测";
+  let guideCls = "gc-neutral";
+  let guideText = snap.phaseNotice;
+
+  if (snap.sessionState === "tripped_prerequisite") {
+    dialCls = "dial-tripped";
+    arcStroke = "#d1342c";
+    dashOffset = 0;
+    pillCls = "sp-red";
+    pillIcon = "alertOctagon";
+    pillTxt = directHit ? "直连告警" : "底层接管失效";
+    centerMain = directHit ? "检测到直连" : "接管条件失效";
+    centerSub = "请查看检测明细";
+    guideCls = "gc-red";
+    guideText = directHit
+      ? "检测到直连。请查看明细确认受影响的连接。"
+      : "检测到系统代理或 TUN 接管条件失效（已停止自动外网探测以防本工具自身直连）。";
+  } else if (snap.sessionState === "tripped_drift") {
+    dialCls = "dial-tripped";
+    arcStroke = "#d1342c";
+    dashOffset = 0;
+    pillCls = "sp-red";
+    pillIcon = "alertOctagon";
+    pillTxt = `${snap.drifted.length} 个目标出口偏离`;
+    if (snap.drifted[0]) {
+      centerMain = snap.drifted[0].actualDisplay;
+      centerSub = `${snap.drifted[0].targetName} 偏离基线 ${snap.drifted[0].expectedDisplay}`;
+    }
+    guideCls = "gc-red";
+    guideText = `出口偏离：${snap.drifted.map((d) => `${d.targetName} (${d.expectedDisplay} → ${d.actualDisplay})`).join("、")}。`;
+  } else if (snap.sessionState === "tripped_down") {
+    dialCls = "dial-tripped";
+    arcStroke = "#d1342c";
+    dashOffset = 0;
+    pillCls = "sp-red";
+    pillIcon = "alertOctagon";
+    pillTxt = "Clash 离线";
+    centerMain = "Clash 离线";
+    guideCls = "gc-red";
+    guideText = "检测到 Clash 已退出或失联！请尽快恢复 Clash。";
+  } else if (snap.sessionState === "evidence_insufficient") {
+    dialCls = "dial-locked-warn";
+    arcStroke = "#d99007";
+    dashOffset = C * 0.15;
+    pillCls = "sp-amber";
+    pillIcon = "alertTriangle";
+    pillTxt = "出口证据待复核";
+    guideCls = "gc-amber";
+    guideText =
+      snap.degradedTargets.length > 0
+        ? `无法确认基线仍匹配：${snap.degradedTargets.join("、")}。请点击圆盘重新检测。`
+        : "体检报告已超过 5 分钟有效期或证据降级，请点击圆盘重新检测以确认出口未漂移。";
+  } else if (snap.sessionState === "awaiting_manual_recover") {
+    dialCls = "dial-locked-warn";
+    arcStroke = "#d99007";
+    dashOffset = 0;
+    pillCls = "sp-amber";
+    pillIcon = "alertTriangle";
+    pillTxt = "策略已切回 · 待确认复核";
+    guideCls = "gc-amber";
+    guideText = "检测到出口已回到原基线。硬核策略要求人工确认复核后才恢复绿灯，防止静默自动放行。";
+  } else if (isScanning) {
+    dialCls = "dial-scanning";
+    arcStroke = "#e55b0c";
+    dashOffset = C * 0.35;
+    pillCls = "sp-scan";
+    pillTxt = isLocked ? "监控复检中…" : "正在检测…";
+    guideText = "正在验证本地 TUN 接管状态、读取 Mihomo /connections 路由证据与风险画像…";
+  } else if (snap.sessionState === "locked_green") {
+    dialCls = "dial-locked";
+    arcStroke = "#15955f";
+    dashOffset = 0;
+    pillCls = "sp-green";
+    pillIcon = "check";
+    pillTxt = activeTargets.length === 0 ? "监控基线已锁" : "基线匹配 · 监控中";
+    guideCls = "gc-green";
+    guideText = ipDegradedToNode
+      ? "部分目标暂未回显 IP，锁定期间仅监控其代理链变化。"
+      : `正在监控出口与路由变化（${lvlShort}策略，${activeTargets.length} 个守卫目标已冻结，每 2 分钟自动复核）。`;
+  } else if (snap.sessionState === "locked_with_warnings") {
+    dialCls = "dial-locked-warn";
+    arcStroke = "#d99007";
+    dashOffset = 0;
+    pillCls = "sp-amber";
+    pillIcon = "alertTriangle";
+    pillTxt = "带告警监控中";
+    guideCls = "gc-amber";
+    guideText = "当前仍存在未修复告警，保持黄灯提醒（绝不伪装无条件绿灯）。";
+  } else if (snap.reportStale) {
+    dialCls = "dial-warn";
+    arcStroke = "#d99007";
+    dashOffset = C * 0.3;
+    pillCls = "sp-amber";
+    pillIcon = "refresh";
+    pillTxt = "配置已变更 · 请重检";
+    guideCls = "gc-amber";
+    guideText = "你刚刚调整了守卫目标或网络已变化，旧报告已作废。请点击圆盘重新检测后再锁定。";
+  } else if (snap.reportExpired) {
+    dialCls = "dial-warn";
+    arcStroke = "#d99007";
+    dashOffset = C * 0.3;
+    pillCls = "sp-amber";
+    pillIcon = "clock";
+    pillTxt = "报告已过期 · 请重检";
+    guideCls = "gc-amber";
+    guideText = snap.lockBlockReason ?? "检测报告已超过 5 分钟有效期，请点击圆盘重新检测后再锁定。";
+  } else if (report) {
+    const cleanAndLockable = totalIssues === 0 && canLock && !directHit;
+    const blocked = !clashUp || directHit;
+    dialCls = cleanAndLockable ? "dial-ready" : "dial-warn";
+    arcStroke = cleanAndLockable ? "#15955f" : blocked ? "#d1342c" : "#d99007";
+    dashOffset = cleanAndLockable ? 0 : C * 0.22;
+    pillCls = cleanAndLockable ? "sp-green" : blocked ? "sp-red" : "sp-amber";
+    pillIcon = cleanAndLockable ? "check" : blocked ? "alertOctagon" : "alertTriangle";
+    guideCls = cleanAndLockable ? "gc-green" : blocked ? "gc-red" : "gc-amber";
+    if (directHit) {
+      pillTxt = "直连告警";
+      guideText = "检测到直连，已禁止锁定。请查看检测明细。";
+    } else if (cleanAndLockable) {
+      pillTxt = ipDegradedToNode ? "可锁定代理链" : "全部体检通过";
+      guideText = ipDegradedToNode
+        ? "部分目标暂未回显 IP，锁定后将按代理链监控。"
+        : routeOnlyTargets.length > 0
+          ? `体检通过！可点右上角「锁定」开启基线监控（${routeOnlyTargets.map((t) => t.shortName).join("、")} 按代理链守卫）。`
+          : "体检通过！可点右上角「锁定」开启基线监控。";
+    } else {
+      pillTxt = !clashUp ? "Clash 不可用" : totalIssues > 0 ? `检出 ${totalIssues} 项异常` : "暂无活跃流量";
+      guideText = report.rootCause ?? (totalIssues > 0
+        ? `检出 ${totalIssues} 项异常，点击下方「查看检测明细」定位具体问题。`
+        : snap.lockBlockReason ?? "暂未抓到对应应用的活跃连接，发一次请求后再点圆盘重检即可。");
+    }
+  }
+
+  if (routeUnknown && pillCls === "sp-green") {
+    pillCls = "sp-amber";
+    pillIcon = "alertTriangle";
+    arcStroke = "#d99007";
+    guideCls = "gc-amber";
+    pillTxt = "纯 IP 路由待确认";
+    guideText = "收到纯 IP 回显，但这次请求是否经过代理仍待确认。";
+  }
+
+  const [fwLabel, fwTone] = firewallLabels[snap.firewallState];
+  const rescue = (
+    <div className="drill-rescue">
+      在{snap.os === "windows" ? " PowerShell " : "终端"}执行以下命令，仅清除 VaneLock 保护。
+      <pre className="prompt-pre">{firewallInfo?.commands.join("\n") || "暂时无法读取命令"}</pre>
+      <button className="btn" disabled={!firewallInfo?.commands.length} onClick={() => {
+        void navigator.clipboard.writeText(firewallInfo!.commands.join("\n")).then(() => showToast("急救命令已复制")).catch(() => showToast("请手动选择并复制命令"));
+      }}>复制急救命令</button>
+    </div>
+  );
+  const hasResidualFirewall =
+    !isLocked &&
+    (snap.firewallState === "preparing" ||
+      snap.firewallState === "armed_verified" ||
+      snap.firewallState === "hard_blocked");
+  if (snap.firewallState === "hard_blocked") {
+    guideCls = "gc-red";
+    guideText = isLocked
+      ? "已硬断流。请恢复 Clash 和原节点后重检并人工复核。如需直接恢复联网，请解锁撤防。"
+      : "检测到上次留下的紧急硬断流仍在生效（软件可能曾异常退出）。点击下方按钮即可关闭防火墙恢复联网。";
+  } else if (snap.firewallState === "recovery_failed") {
+    guideCls = "gc-red";
+    guideText = "无法确认防火墙状态。请前往演练页检查规则，或执行离线急救恢复联网。";
+  } else if (hasResidualFirewall) {
+    guideCls = "gc-amber";
+    guideText =
+      "检测到上次留下的防裸连防火墙仍在系统中生效（软件可能曾重启或异常退出）。你可以直接点右上角重新「锁定」继续监控，或点下方按钮关闭防火墙恢复普通上网。";
+  } else if (snap.firewallState === "armed_verified") {
+    guideText += " 系统防裸连生效中。";
+  }
+  const driftIds = new Set(snap.drifted.map((d) => d.targetId));
+  const displayTargetId =
+    selectedTargetId && activeTargets.some((t) => t.id === selectedTargetId)
+      ? selectedTargetId
+      : activeTargets[0]?.id ?? null;
+
+  const displayedTarget = displayTargetId
+    ? activeTargets.find((t) => t.id === displayTargetId) ?? null
+    : null;
+  const displayed = displayTargetId ? report?.observations[displayTargetId] : undefined;
+  const coreSharedChecks = report ? report.sharedChecks.filter((c) => c.number <= 6) : [];
+  const refSharedChecks = report ? report.sharedChecks.filter((c) => c.number >= 7) : [];
+  const sharedIssueCount = coreSharedChecks.filter((c) => c.status === "fail" || c.status === "warn").length;
+  const sharedPendingCount = coreSharedChecks.filter((c) => c.status === "pending").length;
+
+  return (
+    <div className="app-frame" onClick={() => ddOpen && setDdOpen(false)}>
+      {/* Unified Ceramic Top Status & Emerald Lock Bar */}
+      <div className="app-topbar">
+        <div className="status-cluster">
+          <span className="lock-status-hint">
+            <Lamp tone={leftStatusLamp} size={11} />
+            <span>{leftStatusTxt}</span>
+          </span>
+          <span className={`phase-pill sp-${fwTone}`} title={snap.phaseNotice}>
+            {fwLabel}
+          </span>
+        </div>
+
+        <div className={`lock-combo ${lockComboCls}`} onClick={(e) => e.stopPropagation()}>
+          <button
+            className="lock-main-btn"
+            disabled={isScanning || (!isLocked && !canLock)}
+            onClick={handleLockClick}
+            title={!isLocked && !canLock ? (snap.lockBlockReason ?? "请先完成有效检测后再锁定") : snap.phaseNotice}
+          >
+            <Icon name={lockBtnIcon} size={13} />
+            <span>{lockBtnTxt}</span>
+          </button>
+          {!isLocked && (
+            <button
+              className="lock-dd-btn"
+              disabled={isScanning}
+              onClick={() => setDdOpen((v) => !v)}
+            >
+              {lvlShort} ▾
+            </button>
+          )}
+          {!isLocked && ddOpen && (
+            <div className="dd-menu">
+              <div
+                className={`dd-item ${snap.lockLevel === "hardcore" ? "selected" : ""}`}
+                onClick={() => handlePickLevel("hardcore")}
+              >
+                <span className="dd-item-label">
+                  <Icon name="lock" size={13} />
+                  <span>硬核锁定（默认）</span>
+                </span>
+                <span>{snap.lockLevel === "hardcore" ? <Icon name="check" size={13} /> : null}</span>
+                <div className="dd-tip">
+                  <strong>硬核策略 · 漂移须人工复核</strong>
+                  请求管理员权限启用系统级防火墙。出口偏离、Clash 离线或接管失效时硬断流。
+                </div>
+              </div>
+              <div
+                className={`dd-item ${snap.lockLevel === "standard" ? "selected" : ""}`}
+                onClick={() => handlePickLevel("standard")}
+              >
+                <span className="dd-item-label">
+                  <Icon name="shield" size={13} />
+                  <span>标准锁定</span>
+                </span>
+                <span>{snap.lockLevel === "standard" ? <Icon name="check" size={13} /> : null}</span>
+                <div className="dd-tip">
+                  <strong>标准策略 · 切回自动复绿</strong>
+                  仅监控报警，不改动系统防火墙。切回原基线后自动复绿。
+                </div>
+              </div>
+              <div className="dd-hint">悬停选项查看策略区别</div>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Single Main Viewport — 4 Tabs with Drill-Down for Detection Results */}
+      <div className="page-body">
+        {activeTab === "home" && !showResultsDetail && (
+          <div className="page-home">
+            <button className={`dial-btn ${dialCls}`} onClick={handleScan}>
+              <svg className="dial-svg" viewBox="0 0 264 264" aria-hidden="true">
+                {/* Stationary 72-tick precision engraved bezel */}
+                <g>
+                  {DIAL_TICKS.map((t) => (
+                    <line
+                      key={t.i}
+                      className={t.major ? "dial-tick dial-tick-major" : "dial-tick"}
+                      x1={t.x1}
+                      y1={t.y1}
+                      x2={t.x2}
+                      y2={t.y2}
+                    />
+                  ))}
+                </g>
+                <circle className="ring-track" cx="132" cy="132" r="114" />
+                <g className="dial-arc-wrap">
+                  <circle
+                    key={isScanning ? "scan" : "idle"}
+                    className="ring-arc"
+                    cx="132"
+                    cy="132"
+                    r="114"
+                    stroke={arcStroke}
+                    strokeDasharray={C}
+                    strokeDashoffset={dashOffset}
+                    style={{ stroke: arcStroke, strokeDashoffset: dashOffset }}
+                  />
+                </g>
+              </svg>
+
+              <span className={`dial-state-pill ${pillCls}`}>
+                {pillIcon && <Icon name={pillIcon} size={12} />}
+                <span>{pillTxt}</span>
+              </span>
+              <div className="dial-ip">{centerMain}</div>
+              <div className="dial-sub">{centerSub}</div>
+              <span className={`dial-cta ${isScanning ? "cta-scan" : ""}`}>
+                {!isScanning && <Icon name="search" size={12.5} />}
+                <span>{isScanning ? "扫描中…" : "点击重新检测"}</span>
+              </span>
+            </button>
+
+            {activeTargets.length > 1 && clashUp && report && (
+              <div className="ai-chips">
+                {activeTargets.map((t) => {
+                  const obs = report.observations[t.id];
+                  const checks = report.perTargetChecks[t.id] ?? [];
+                  const hasFail = checks.some((c) => c.status === "fail");
+                  const hasWarn = checks.some((c) => c.status === "warn");
+                  const isDrift = driftIds.has(t.id);
+                  const routeOnly = isRouteOnlyTarget(t);
+                  const isStaleData = snap.reportExpired || snap.reportStale;
+                  const isHealthyReady =
+                    obs?.evidence === "a" || (routeOnly && obs?.evidence === "b");
+                  const isIpDegraded = !routeOnly && obs?.evidence === "b";
+                  const cls = isStaleData
+                    ? "stale"
+                    : isDrift || hasFail
+                      ? "err"
+                      : hasWarn || (!isHealthyReady && !isIpDegraded)
+                        ? "warn"
+                        : "ok";
+                  const val = exitChipLabel(obs);
+                  return (
+                    <button
+                      key={t.id}
+                      className={`ai-chip ${cls} ${focusDial && selectedTargetId === t.id ? "focused" : ""}`}
+                      onClick={() => {
+                        userPickedTargetRef.current = true;
+                        if (focusDial && selectedTargetId === t.id) {
+                          setFocusDial(false);
+                        } else {
+                          setSelectedTargetId(t.id);
+                          setFocusDial(true);
+                        }
+                      }}
+                      title={
+                        isStaleData
+                          ? "旧体检数据（已过期或配置已变更），请点击圆盘重新检测"
+                          : focusDial && selectedTargetId === t.id
+                            ? "再次点击返回总览"
+                            : routeOnly
+                              ? "纯路由守卫 · 点击聚焦查看代理节点"
+                              : `${obs?.evidenceLabel ?? ""} · 点击聚焦该目标`
+                      }
+                    >
+                      {isStaleData ? (
+                        <Lamp tone="gray" size={9} />
+                      ) : isDrift || hasFail ? (
+                        <Lamp tone="red" size={9} />
+                      ) : hasWarn || (!isHealthyReady && !isIpDegraded) ? (
+                        <Lamp tone="amber" size={9} />
+                      ) : isIpDegraded ? (
+                        <Lamp tone="gray" size={9} />
+                      ) : isLocked ? (
+                        <Icon name="lock" size={12} />
+                      ) : (
+                        <Lamp tone="green" size={9} />
+                      )}
+                      <span>{t.shortName}</span>
+                      <span className="ai-chip-ip">{val}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+            <div className={`guide-card ${guideCls}`}>{guideText}</div>
+
+            <div className="action-row">
+              {snap.sessionState === "awaiting_manual_recover" && (
+                <button className="btn btn-green" onClick={handleConfirmManualRecover}>
+                  <Icon name="check" size={13} />
+                  <span>确认复核并恢复监控</span>
+                </button>
+              )}
+              {(snap.sessionState === "tripped_drift" ||
+                snap.sessionState === "tripped_down" ||
+                snap.sessionState === "tripped_prerequisite") && (
+                <button className="btn btn-danger" onClick={() => setModal({ type: "offline_rescue" })}>
+                  <Icon name="lifebuoy" size={13} />
+                  <span>排查与恢复步骤</span>
+                </button>
+              )}
+              {hasResidualFirewall && (
+                <button className="btn btn-danger" disabled={!!busy} onClick={() => setModal({ type: "clear", drill: false })}>
+                  <Icon name="unlock" size={13} />
+                  <span>关闭残留防火墙</span>
+                </button>
+              )}
+              <button className="btn-link" onClick={() => setShowResultsDetail(true)}>
+                <Icon name="clipboard" size={13} />
+                <span>查看检测明细{totalIssues > 0 ? ` (${totalIssues})` : ""}</span>
+                <Icon name="arrowRight" size={12} />
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Second-Level Drill-Down Page inside "监控": Detection Results */}
+        {activeTab === "home" && showResultsDetail && (
+          <div>
+            <div className="page-title-row">
+              <button
+                className="drill-back-btn"
+                onClick={() => {
+                  setShowResultsDetail(false);
+                  setFocusDial(false);
+                }}
+              >
+                <Icon name="arrowLeft" size={13} />
+                <span>返回监控</span>
+              </button>
+              <button className="btn" disabled={isScanning} onClick={handleScan}>
+                <Icon name="refresh" size={12.5} />
+                <span>{isScanning ? "扫描中…" : "重检"}</span>
+              </button>
+            </div>
+
+            <div className="drill-subtitle">
+              {activeTargets.length === 0
+                ? "整机防裸连体检（6 项核心底座）"
+                : activeTargets.length > 1
+                  ? `检测明细 · ${activeTargets.length} 个守卫目标 + 6 项整机底座`
+                  : "检测明细（单目标检查 + 6 项整机底座）"}
+            </div>
+
+            {!report ? (
+              <div className="sec-box" style={{ textAlign: "center", padding: "36px 16px" }}>
+                <div style={{ fontSize: 14, fontWeight: 650, marginBottom: 6 }}>
+                  {isScanning ? "正在采集本机代理与目标出口证据…" : "尚未生成体检报告"}
+                </div>
+                <div className="trow-sub">请等待扫描完成，或点击右上角「重检」。</div>
+              </div>
+            ) : (
+              <>
+                {(snap.reportStale || snap.reportExpired) && (
+                  <div className="freeze-banner">
+                    <strong>以下为旧的体检结果</strong>：
+                    {snap.reportStale ? "守卫目标或网络已变更" : "报告已超过 5 分钟有效期"}
+                    ，请点右上角「重检」。
+                  </div>
+                )}
+
+                {!clashUp && (
+                  <div className="sec-box sec-box-danger">
+                    <strong>根因聚合：{report.controllerError ? "Clash 控制接口异常" : "Clash 当前未运行"}</strong>
+                    <div style={{ marginTop: 4 }}>{report.rootCause}</div>
+                  </div>
+                )}
+
+                {activeTargets.length > 1 && (
+                  <div className="res-tabs">
+                    {activeTargets.map((t) => {
+                      const list = report.perTargetChecks[t.id] ?? [];
+                      const hasList = list.length > 0;
+                      const issueCount = list.filter((c) => c.status === "fail" || c.status === "warn").length;
+                      const hasFail = list.some((c) => c.status === "fail");
+                      const hasWarn = list.some((c) => c.status === "warn");
+                      const hasPending = list.some((c) => c.status === "pending");
+                      const obs = report.observations[t.id];
+                      const routeOnly = isRouteOnlyTarget(t);
+                      const isStaleData = snap.reportExpired || snap.reportStale;
+                      const isVerified = obs && (obs.evidence === "a" || obs.evidence === "b");
+                      const tone: LampTone =
+                        !clashUp || !hasList || isStaleData || (hasPending && !issueCount)
+                          ? "gray"
+                          : hasFail
+                            ? "red"
+                            : hasWarn || !isVerified
+                              ? "amber"
+                              : obs.evidence === "b" && !routeOnly ? "gray" : "green";
+                      const statusLabel =
+                        !clashUp || !hasList || (hasPending && !issueCount)
+                          ? "待测"
+                          : isStaleData
+                            ? "旧结果"
+                            : issueCount > 0
+                              ? `${issueCount} 异常`
+                              : !isVerified
+                                ? "暂无流量"
+                                : routeOnly
+                                  ? "路由正常"
+                                  : obs.evidence === "b" ? "节点正常" : "实测出口";
+                      return (
+                        <button
+                          key={t.id}
+                          className={`res-tab ${displayTargetId === t.id ? "active" : ""}`}
+                          onClick={() => {
+                            userPickedTargetRef.current = true;
+                            setSelectedTargetId(t.id);
+                          }}
+                        >
+                          <Lamp tone={tone} size={9} />
+                          <span>{t.shortName}</span>
+                          <span style={{ fontSize: 10.5, opacity: 0.78 }}>{statusLabel}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {displayTargetId && activeTargets.length > 0 && (
+                  <div className="sec-box">
+                    <div className="sec-box-hd">
+                      <span className="sec-box-hd-title">
+                        <Icon name="target" size={14} />
+                        <span>{displayedTarget?.name ?? ""}</span>
+                      </span>
+                      <span
+                        className={`tag ${
+                          displayed?.directDetected
+                            ? "tag-fail"
+                            : displayed?.evidence === "a" ||
+                                (isRouteOnlyTarget(displayedTarget) && displayed?.evidence === "b")
+                              ? "tag-pass"
+                              : "tag-info"
+                        }`}
+                      >
+                        {exitHeaderLabel(displayedTarget, displayed)}
+                      </span>
+                    </div>
+                    {displayedTarget && (
+                      <div className="trow-sub" style={{ marginBottom: 4 }}>
+                        检测标准：
+                        {isRouteOnlyTarget(displayedTarget)
+                          ? "纯路由守卫（不测 IP，只核验代理链与防直连）"
+                          : displayedTarget.policy === "strict_residential"
+                            ? "严格住宅（本土宽带 ASN + 非机房/代理）· 可在设置中切换"
+                            : "地区合规（支持区 + 0 直连不漂移）· 可在设置中切换"}
+                      </div>
+                    )}
+                    {!isRouteOnlyTarget(displayedTarget) && displayed?.evidence === "b" && !displayed.directDetected && (
+                      <div className="trow-sub">
+                        本目标当前暂未拿到公网 IP 回显，仅已确认代理链。
+                      </div>
+                    )}
+                    {(report.perTargetChecks[displayTargetId] ?? []).length === 0 ? (
+                      <div className="trow-sub" style={{ padding: "8px 0" }}>
+                        该目标为新增项，请点击右上角「重检」。
+                      </div>
+                    ) : (
+                      (report.perTargetChecks[displayTargetId] ?? []).map((item: CheckItem) => (
+                        <CheckRow key={item.number} item={item} />
+                      ))
+                    )}
+                  </div>
+                )}
+
+                <div className="sec-box">
+                  <div className="sec-box-hd">
+                    <span className="sec-box-hd-title">
+                      <Icon name="monitor" size={14} />
+                      <span>整机防漏底座（6 项核心体检）</span>
+                    </span>
+                    <span
+                      className={`tag ${
+                        sharedIssueCount > 0
+                          ? "tag-fail"
+                          : sharedPendingCount > 0 || routeUnknown
+                            ? "tag-pending"
+                            : "tag-pass"
+                      }`}
+                    >
+                      {sharedIssueCount > 0
+                        ? `${sharedIssueCount} 项异常`
+                        : sharedPendingCount > 0
+                          ? `${sharedPendingCount} 项待恢复`
+                          : routeUnknown ? "纯 IP 路由待确认" : "底座正常"}
+                    </span>
+                  </div>
+                  {coreSharedChecks.map((item) => (
+                    <CheckRow key={item.number} item={item} />
+                  ))}
+                </div>
+
+                {refSharedChecks.length > 0 && (
+                  <div className="sec-box sec-box-muted">
+                    <div className="sec-box-hd">
+                      <span className="sec-box-hd-title">
+                        <Icon name="clipboard" size={14} />
+                        <span>浏览器分身参考（不计入异常）</span>
+                      </span>
+                      <span className="tag tag-info">仅供参考</span>
+                    </div>
+                    {refSharedChecks.map((item) => (
+                      <CheckRow key={item.number} item={item} />
+                    ))}
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+        )}
+
+        {activeTab === "verify" && (
+          <div>
+            <div className="page-title-row">
+              <span className="page-title">
+                <Icon name="search" size={15} />
+                <span>IP 风险画像（HTTPS 多源 · 0 密码）</span>
+              </span>
+            </div>
+            <div className="modal-body" style={{ marginBottom: 10 }}>
+              输入任意纯 IPv4 地址（0 密码，不改 Clash），并发通过 HTTPS 查询 ipwho.is、ipquery.io（机房/代理标记）、RDAP 官方产权库与 RIPEstat BGP，提供客观风险证据。
+            </div>
+            <div style={{ display: "flex", gap: 8, marginBottom: 12 }}>
+              <input
+                className="input-field"
+                value={ipQuery}
+                onChange={(e) => {
+                  ipReqSeqRef.current += 1;
+                  setIpLoading(false);
+                  setIpQuery(e.target.value);
+                  setIpReport(null);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !ipLoading) handleInspectIp();
+                }}
+                placeholder="输入公网 IPv4（例如 1.1.1.1）"
+              />
+              <button className="btn btn-ai" disabled={ipLoading || !ipQuery.trim()} onClick={handleInspectIp}>
+                {ipLoading ? "查询中…" : "查询"}
+              </button>
+            </div>
+
+            {ipReport && (
+              <div className="sec-box">
+                <div className="sec-box-hd">
+                  <span>
+                    {ipReport.maskedIp} {ipReport.cached ? "· 缓存" : ""}
+                  </span>
+                  <span
+                    className={`tag ${
+                      ipReport.verdictCode === "strong_residential"
+                        ? "tag-pass"
+                        : ipReport.verdictCode === "hosting_or_proxy" || ipReport.verdictCode === "conflict"
+                          ? "tag-fail"
+                          : "tag-warn"
+                    }`}
+                  >
+                    {ipReport.verdict}
+                  </span>
+                </div>
+                <div className="modal-body" style={{ marginBottom: 8 }}>
+                  {ipReport.summary}
+                </div>
+                <div className="ip-meta">
+                  <div>归属: {ipReport.country ?? "-"} / {ipReport.region ?? "-"}</div>
+                  <div>ASN: {ipReport.asn ?? "-"} ({ipReport.asnClassification})</div>
+                  <div>ISP / Org: {ipReport.isp ?? "-"} / {ipReport.org ?? "-"}</div>
+                  <div>RDAP: {ipReport.rdapName ?? "-"} ({ipReport.rdapHandle ?? "-"})</div>
+                  <div>BGP 前缀: {ipReport.bgpPrefix ?? "-"}</div>
+                </div>
+                <div className="ip-sources">
+                  {ipReport.sources.map((s) => (
+                    <div key={s.source} className="ip-source-row">
+                      <strong>{s.source}</strong>
+                      <span className={s.ok ? "ip-source-ok" : "ip-source-warn"}>{s.detail}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {activeTab === "drills" && (
+          <div>
+            <div className="page-title-row">
+              <span className="page-title"><Icon name="flask" size={15} />防裸连自检演习</span>
+            </div>
+            <div className="policy-legend" style={{ marginTop: -4, marginBottom: 10 }}>
+              像消防演习一样提前验证：万一 Clash 突然崩溃，防火墙是不是真的能把外网拦死、一滴真实 IP 都不漏（<strong>平时日常使用无需点这页</strong>）。
+            </div>
+            <section className="sec-box drill-card">
+              <div className="drill-row">
+                <div>
+                  <strong>系统防裸连防火墙</strong>
+                  <div className="trow-sub" style={{ marginTop: 2 }}>
+                    底层驱动：{firewallInfo?.name ?? "读取中…"}
+                  </div>
+                </div>
+                <span className={`phase-pill sp-${fwTone}`}><Lamp tone={fwTone} size={8} /> {fwLabel}</span>
+              </div>
+              <div className="trow-sub">
+                {snap.firewallState === "disabled"
+                  ? "当前未开启防裸连。先点下方按钮开启防火墙，再依次做下面 3 步演习（或直接回首页点「硬核锁定」自动开启）。"
+                  : isLocked
+                    ? "当前处于硬核锁定中，防裸连已生效。你可以直接跑第 1、2 步验证；注意跑第 3 步会同时解除本次锁定。"
+                    : "防裸连规则当前正在生效。演习结束后请点下方第 3 步关闭规则，恢复普通上网。"}
+              </div>
+              {snap.firewallState === "disabled" && (
+                <div className="drill-actions">
+                  <button
+                    className="btn btn-green"
+                    disabled={!!busy || isLocked || isScanning}
+                    onClick={() => void runFirewall("arm_firewall_preview")}
+                  >
+                    {busy === "arm_firewall_preview" ? "正在开启…" : "开启防裸连防火墙"}
+                  </button>
+                </div>
+              )}
+              {!isLocked && snap.firewallState !== "disabled" && (
+                <div className="drill-actions">
+                  <button
+                    className="btn btn-danger"
+                    disabled={!!busy}
+                    onClick={() => setModal({ type: "clear", drill: false })}
+                  >
+                    关闭防火墙并恢复原网
+                  </button>
+                </div>
+              )}
+            </section>
+            {drills.map(([cmd, title, help, action], i) => {
+              const r = results[cmd];
+              const tone = r?.status === "passed" ? "green" : r?.status === "failed" || r?.status === "leaked" ? "red" : "amber";
+              return (
+                <section className="sec-box drill-card" key={cmd}>
+                  <div className="drill-row">
+                    <strong><span className="cnum">{i + 1}</span>{title}</strong>
+                    <button className={i === 2 ? "btn btn-danger" : "btn"} disabled={!!busy}
+                      onClick={() => i === 2 ? setModal({ type: "clear", drill: true }) : void runFirewall(cmd)}>
+                      {busy === cmd ? "执行中…" : action}
+                    </button>
+                  </div>
+                  <div className="trow-sub">{help}</div>
+                  {r && <div className={`drill-result sp-${tone}`} role="status">
+                    <strong>演习结果 · {resultNames[r.status]}</strong>　{r.message}
+                    {r.details.map((line, j) => <div key={j}>{line}</div>)}
+                  </div>}
+                </section>
+              );
+            })}
+            <details className="sec-box sec-box-muted">
+              <summary>极端断网急救 · 查看终端一键恢复命令</summary>
+              {rescue}
+            </details>
+          </div>
+        )}
+
+        {activeTab === "settings" && (
+          <div>
+            <div className="page-title-row">
+              <span className="page-title">
+                <Icon name="settings" size={15} />
+                <span>守卫目标 & 偏好设置</span>
+              </span>
+            </div>
+
+            {isLocked && (
+              <div className="freeze-banner">
+                <strong>当前监控会话已冻结</strong>：锁定期间禁止修改守卫目标或规则偏好（防止假保护或绕过告警）。如需调整，请先点右上角「解锁」。
+              </div>
+            )}
+
+            {!isLocked && (snap.reportStale || snap.reportExpired) && (
+              <div
+                className="freeze-banner"
+                style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}
+              >
+                <span>
+                  <strong>{snap.reportStale ? "配置已变更" : "体检报告已过期"}</strong>
+                  ：重新检测后右上角「锁定」即可启用。
+                </span>
+                <button className="btn" disabled={isScanning} onClick={handleScan}>
+                  <Icon name="refresh" size={12} />
+                  <span>{isScanning ? "检测中…" : "立即重检"}</span>
+                </button>
+              </div>
+            )}
+
+            <div className="sec-hd">
+              <span>1. 守卫目标（全关 = 纯防裸连监控）</span>
+              {!isLocked && (
+                <button className="btn" onClick={() => setAddingCustom((v) => !v)}>
+                  {addingCustom ? "取消" : "+ 自定义目标"}
+                </button>
+              )}
+            </div>
+            <div className="policy-legend">
+              检测标准可按目标自由切换：<strong>严格住宅</strong>（本土宽带 ASN + 非机房/代理）｜<strong>地区合规</strong>（支持区 + 0 直连不漂移）｜<strong>纯路由</strong>（不回显 IP，只盯代理链）。
+            </div>
+
+            {addingCustom && !isLocked && (
+              <div className="sec-box sec-box-muted">
+                <div style={{ fontSize: 11.5, fontWeight: 650, color: "var(--text)", marginBottom: 6 }}>
+                  添加任意出海 / 跨境 / 爬虫 / API 目标（仅填纯域名）
+                </div>
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6, marginBottom: 8 }}>
+                  <input
+                    className="input-field"
+                    value={customName}
+                    onChange={(e) => setCustomName(e.target.value)}
+                    placeholder="名称（如 Stripe）"
+                  />
+                  <input
+                    className="input-field"
+                    value={customDomain}
+                    onChange={(e) => setCustomDomain(e.target.value)}
+                    placeholder="纯域名（如 api.stripe.com）"
+                  />
+                </div>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                  <select
+                    className="select-field"
+                    value={customPolicy}
+                    onChange={(e) => setCustomPolicy(e.target.value as TargetPolicy)}
+                  >
+                    <option value="strict_residential">严格：住宅网络特征 + 不漂移</option>
+                    <option value="stable_region">标准：支持区稳定不漂移</option>
+                  </select>
+                  <button className="btn btn-green" onClick={handleAddCustom}>
+                    保存并启用
+                  </button>
+                </div>
+              </div>
+            )}
+
+            <div className="sec-box">
+              {snap.targets.map((t) => {
+                const obs = report?.observations[t.id];
+                const base = snap.session?.baselines[t.id];
+                const drift = snap.drifted.find((d) => d.targetId === t.id);
+                return (
+                  <div key={t.id} className="trow">
+                    <div style={{ flex: 1 }}>
+                      <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 5 }}>
+                        <strong>{t.name}</strong>
+                        {drift ? (
+                          <span className="tag tag-fail">
+                            <Icon name="lock" size={10.5} />
+                            <span>基线 {drift.expectedDisplay} → 偏离 {drift.actualDisplay}</span>
+                          </span>
+                        ) : base ? (
+                          <span className="tag tag-pass">
+                            <Icon name="lock" size={10.5} />
+                            <span>已锁{isRouteOnlyTarget(t) ? "路由" : "基线"} {base.maskedIp ?? base.proxyChain[0] ?? "代理链"}</span>
+                          </span>
+                        ) : obs ? (
+                          <span className="tag tag-info">
+                            {exitHeaderLabel(t, obs)}
+                          </span>
+                        ) : null}
+                      </div>
+                      <div className="trow-sub" style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 6, marginTop: 4 }}>
+                        {t.traceUrl || t.custom ? (
+                          <select
+                            className="select-field select-compact"
+                            disabled={isLocked}
+                            aria-label={`${t.name} 检测标准`}
+                            value={t.policy}
+                            onChange={(e) => void handleSetTargetPolicy(t.id, e.target.value as TargetPolicy)}
+                          >
+                            <option value="strict_residential">严格住宅</option>
+                            <option value="stable_region">地区合规</option>
+                          </select>
+                        ) : (
+                          <span>纯路由守卫（不测 IP）</span>
+                        )}
+                        <span>· {t.domain}</span>
+                        {t.custom && !isLocked && (
+                          <button
+                            className="btn-link btn-link-danger"
+                            onClick={() => handleRemoveCustom(t.id)}
+                          >
+                            删除
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    <button
+                      className={`sw ${t.enabled ? "on" : ""}`}
+                      disabled={isLocked}
+                      aria-label={`切换 ${t.name}`}
+                      onClick={() => handleToggleTarget(t.id)}
+                    />
+                  </div>
+                );
+              })}
+            </div>
+
+            <div className="sec-hd">2. 浏览器 WebRTC / DoH 防漏守卫（运行中自动检；勾选常驻守卫）</div>
+            <div className="sec-box">
+              {!report || (report.browsers ?? []).length === 0 ? (
+                <div className="trow-sub" style={{ padding: "6px 0" }}>
+                  暂未扫描到已安装的主流浏览器（支持 Chrome / Edge / Brave / Arc / Firefox / Safari）。
+                </div>
+              ) : (
+                (report.browsers ?? []).map((b) => {
+                  const isGuarded = (snap.guardedBrowsers ?? []).includes(b.id);
+                  return (
+                    <div key={b.id} className="trow">
+                      <div style={{ flex: 1 }}>
+                        <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 5 }}>
+                          <strong>{b.name}</strong>
+                          {b.running && <span className="tag tag-info">运行中</span>}
+                          {!b.readable ? (
+                            <span className="tag tag-pending">系统受限</span>
+                          ) : b.hardened ? (
+                            <span className="tag tag-pass">已加固</span>
+                          ) : (
+                            <span className="tag tag-warn">缺防漏策略</span>
+                          )}
+                        </div>
+                        <div className="trow-sub">{b.note}</div>
+                      </div>
+                      {b.readable ? (
+                        <button
+                          className={`sw ${isGuarded ? "on" : ""}`}
+                          disabled={isLocked}
+                          aria-label={`常驻守卫 ${b.name}`}
+                          onClick={() => handleToggleBrowser(b.id)}
+                        />
+                      ) : (
+                        <span className="trow-sub" style={{ marginTop: 0 }}>不可读</span>
+                      )}
+                    </div>
+                  );
+                })
+              )}
+            </div>
+
+            <div className="sec-hd">3. 底层防裸连防火墙（硬核锁定时生效）</div>
+            <div className="sec-box">
+              <div className="trow">
+                <div>
+                  <strong>允许本机与当前局域网设备通信</strong>
+                  <div className="trow-sub">
+                    允许私网通信，拦截私网 53 和 853 端口。公司 DNS 仅例外放行 53。
+                  </div>
+                </div>
+                <button
+                  className={`sw ${snap.firewallPrefs.allowLan ? "on" : ""}`}
+                  disabled={isLocked}
+                  aria-label="允许局域网设备通信"
+                  onClick={() => handleUpdatePrefs({ allowLan: !snap.firewallPrefs.allowLan })}
+                />
+              </div>
+
+              <div className="trow" style={{ flexDirection: "column", alignItems: "stretch", gap: 6 }}>
+                <div>
+                  <strong>意外重启后的安全策略（二选一）</strong>
+                  <div className="trow-sub">
+                    下次武装时生效。选择维持保护后，重启也可能需要手动撤防。
+                  </div>
+                </div>
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
+                  <button
+                    className={`btn ${snap.firewallPrefs.rebootPolicy === "restore_net" ? "btn-green" : ""}`}
+                    disabled={isLocked}
+                    onClick={() => handleUpdatePrefs({ rebootPolicy: "restore_net" })}
+                  >
+                    重启优先恢复联网
+                  </button>
+                  <button
+                    className={`btn ${snap.firewallPrefs.rebootPolicy === "keep_protect" ? "btn-amber" : ""}`}
+                    disabled={isLocked}
+                    onClick={() => handleUpdatePrefs({ rebootPolicy: "keep_protect" })}
+                  >
+                    重启优先维持保护
+                  </button>
+                </div>
+              </div>
+
+              <div className="trow" style={{ flexDirection: "column", alignItems: "stretch", gap: 6 }}>
+                <div>
+                  <strong>公司内网专用 DNS（绝大多数人留空即可）</strong>
+                  <div className="trow-sub">
+                    输入完整 IPv4 后点击「保存」（例如 10.0.0.53）。
+                  </div>
+                </div>
+                <div style={{ display: "flex", gap: 6 }}>
+                  <input
+                    className="input-field"
+                    disabled={isLocked}
+                    value={dnsDraft}
+                    onChange={(e) => setDnsDraft(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && !isLocked) handleUpdatePrefs({ companyDns: dnsDraft });
+                    }}
+                    placeholder="选填（例如 10.0.0.53）"
+                  />
+                  <button
+                    className="btn"
+                    disabled={isLocked || dnsDraft === snap.firewallPrefs.companyDns}
+                    onClick={() => handleUpdatePrefs({ companyDns: dnsDraft })}
+                  >
+                    保存
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div className="sec-box sec-box-danger drill-card">
+              <strong>紧急恢复联网</strong>
+              <div>仅移除 VaneLock 的规则并解锁。不卸载软件，不改动 Clash 配置。关闭窗口后保护仍可继续运行。</div>
+              <button className="btn btn-danger" disabled={!!busy} onClick={() => setModal({ type: "clear", drill: false })}>清除全部防火墙规则（恢复系统默认网络）</button>
+            </div>
+
+            <div className="sec-hd">4. 关于与开源项目</div>
+            <div className="sec-box drill-card">
+              <div className="drill-row">
+                <div>
+                  <strong style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                    <Icon name="github" size={14} />
+                    <span>VaneLock {APP_VERSION}</span>
+                  </strong>
+                  <div className="trow-sub" style={{ marginTop: 2 }}>
+                    开源本地代理健康监控与防裸连工具（MIT 协议）
+                  </div>
+                </div>
+              </div>
+              <div
+                style={{
+                  fontFamily: "var(--mono)",
+                  fontSize: 11.5,
+                  color: "var(--text-secondary)",
+                  background: "var(--bg)",
+                  border: "1px solid var(--border)",
+                  borderRadius: 7,
+                  padding: "7px 10px",
+                  wordBreak: "break-all",
+                }}
+              >
+                {GITHUB_REPO_URL}
+              </div>
+              <div className="drill-actions">
+                <button
+                  className="btn btn-green"
+                  onClick={() => {
+                    void invoke("open_external_url", { url: GITHUB_REPO_URL }).catch((e) =>
+                      showToast(`无法打开浏览器：${String(e)}`)
+                    );
+                  }}
+                >
+                  <Icon name="externalLink" size={13} />
+                  <span>打开 GitHub</span>
+                </button>
+                <button
+                  className="btn"
+                  onClick={() => {
+                    void navigator.clipboard?.writeText(GITHUB_REPO_URL).then(
+                      () => showToast("已复制 GitHub 仓库地址"),
+                      () => showToast(`复制失败，请手动复制：${GITHUB_REPO_URL}`)
+                    );
+                  }}
+                >
+                  <Icon name="clipboard" size={13} />
+                  <span>复制地址</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Unified 4-Tab Ceramic Bottom Dock */}
+      <div className="bottom-dock">
+        <button
+          className={`dock-tab ${activeTab === "home" ? "active" : ""}`}
+          onClick={() => {
+            setActiveTab("home");
+            setShowResultsDetail(false);
+            setFocusDial(false);
+          }}
+        >
+          <Icon name="compass" size={17} />
+          <span>监控</span>
+        </button>
+        <button className={`dock-tab ${activeTab === "verify" ? "active" : ""}`} onClick={() => setActiveTab("verify")}>
+          <Icon name="search" size={17} />
+          <span>IP 画像</span>
+        </button>
+        <button className={`dock-tab ${activeTab === "drills" ? "active" : ""}`} onClick={() => setActiveTab("drills")}>
+          <Icon name="flask" size={17} />
+          <span>演练</span>
+        </button>
+        <button className={`dock-tab ${activeTab === "settings" ? "active" : ""}`} onClick={() => setActiveTab("settings")}>
+          <Icon name="settings" size={17} />
+          <span>设置</span>
+        </button>
+      </div>
+
+      {modal && (
+        <div className="modal-mask" onClick={() => setModal(null)}>
+          <div className="modal-box" onClick={(e) => e.stopPropagation()}>
+            {modal.type === "force_lock" && (
+              <>
+                <div className="modal-title modal-title-amber">
+                  <Icon name="alertTriangle" size={16} />
+                  <span>存在 {modal.warnCount} 项策略告警，确认带告警锁定？</span>
+                </div>
+                <div className="modal-body">
+                  {snap.phaseNotice}<br />
+                  带告警锁定后，圆盘与托盘会持续保持<strong>黄色告警状态（绝不伪装无条件绿灯）</strong>。本次确认绑定当前体检报告 #{modal.probeId}，若后台产出新报告将自动要求重新确认。
+                </div>
+                <div className="modal-actions">
+                  <button className="btn" onClick={() => setModal(null)}>
+                    取消
+                  </button>
+                  <button className="btn btn-amber" onClick={handleConfirmForceLock}>
+                    <Icon name="alertTriangle" size={13} />
+                    <span>带告警锁定</span>
+                  </button>
+                </div>
+              </>
+            )}
+
+            {modal.type === "unlock" && (
+              <>
+                <div className="modal-title">
+                  <Icon name="unlock" size={16} />
+                  <span>确认解锁当前监控会话？</span>
+                </div>
+                <div className="modal-body">
+                  {effectiveLevel === "hardcore" && (
+                    <p style={{ marginTop: 0, marginBottom: 8 }}>
+                      解锁会同时关闭系统防裸连防火墙（不会改动 Clash，Clash 正常开着时仍照常走代理）。关闭后不再有意外断线兜底，如稍后要关/重启 Clash 或切节点，请先退出敏感应用。
+                    </p>
+                  )}
+                  {modal.refreshError || snap.processScanError ? (
+                    <>
+                      后台进程实时复查受限（{modal.refreshError ?? snap.processScanError}），无法确认目标桌面端是否仍在运行；若计划切换出口 IP，请先手动彻底退出对应客户端。
+                    </>
+                  ) : snap.runningProcesses.length > 0 ? (
+                    <>
+                      刚刚实时扫描到以下受监控进程仍在后台运行：
+                      <strong>{snap.runningProcesses.map((p) => `${p.name} (PID ${p.pid})`).join("、")}</strong>。
+                      如解锁是为了切换出口 IP，建议先彻底退出对应客户端再操作。
+                    </>
+                  ) : (
+                    "刚刚实时扫描后台未检测到活跃的目标桌面端/CLI 进程，解锁后设置页将恢复可编辑。"
+                  )}
+                </div>
+                <div className="modal-actions">
+                  <button className="btn" onClick={() => setModal(null)}>
+                    取消
+                  </button>
+                  <button
+                    className={`btn ${modal.refreshError || snap.processScanError || snap.runningProcesses.length > 0 ? "btn-danger" : "btn-green"}`}
+                    onClick={handleConfirmUnlock}
+                  >
+                    <Icon name="unlock" size={13} />
+                    <span>确认解锁</span>
+                  </button>
+                </div>
+              </>
+            )}
+
+            {modal.type === "clear" && (
+              <>
+                <div className="modal-title modal-title-red">确认关闭防裸连防火墙并解锁？</div>
+                <div className="modal-body">
+                  <p style={{ marginTop: 0, marginBottom: 8 }}>
+                    仅清除 VaneLock 写入的系统规则并解除锁定，<strong>不会改动 Clash 配置，也不会影响其他防火墙规则</strong>。只要 Clash 正常开着，流量仍照常走代理，不会立刻暴露真实 IP。
+                  </p>
+                  <p style={{ marginTop: 0, marginBottom: 0 }}>
+                    <strong>注意：</strong>关闭后相当于解开安全带——万一后续 Clash 断开、崩溃或重启，系统不会再帮你自动断网兜底。如果接下来要关 Clash 或换节点，请先退出 Claude 等敏感应用。
+                  </p>
+                </div>
+                <div className="modal-actions">
+                  <button className="btn" onClick={() => setModal(null)}>取消</button>
+                  <button className="btn btn-danger" onClick={() => void runFirewall(modal.drill ? "run_drill_disarm_verify" : "emergency_clear_firewall")}>确认关闭保护</button>
+                </div>
+              </>
+            )}
+
+            {modal.type === "offline_rescue" && (
+              <>
+                <div className="modal-title modal-title-red">
+                  <Icon name="lifebuoy" size={16} />
+                  <span>本地排查与恢复步骤（无需联网）</span>
+                </div>
+                <div className="modal-body">
+                  1. <strong>恢复原出口监控</strong>：打开 Clash Verge → 确认虚拟网卡（TUN）已开启且策略组切回原节点 → 回到 VaneLock 点击圆盘重检并点击「确认复核」。
+                  <br />
+                  2. <strong>恢复联网</strong>　如果应用内撤防失败，请使用离线命令。
+                  {rescue}
+                </div>
+                <div className="modal-actions">
+                  <button className="btn" onClick={() => setModal(null)}>
+                    知道了
+                  </button>
+                  <button className="btn btn-danger" onClick={() => setModal({ type: "clear", drill: false })}>
+                    <Icon name="unlock" size={13} />
+                    <span>清除规则</span>
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+        </div>
+      )}
+
+      {toastMsg && <div className="toast">{toastMsg}</div>}
+    </div>
+  );
+}
+
+function CheckRow({ item }: { item: CheckItem }) {
+  const isUnmeasured =
+    item.status === "info" &&
+    (item.badge.includes("未测") ||
+      item.badge.includes("暂无流量") ||
+      item.badge.includes("证据不足"));
+  return (
+    <div className="chk-row">
+      <div className="chk-top">
+        <div>
+          <span className="cnum">{item.number}</span>
+          <strong>{item.title}</strong>
+        </div>
+        <span className={`tag ${isUnmeasured ? "tag-unmeasured" : `tag-${item.status}`}`}>
+          {item.badge}
+        </span>
+      </div>
+      <div className="chk-sub">{item.detail}</div>
+    </div>
+  );
+}

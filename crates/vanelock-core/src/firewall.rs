@@ -1,0 +1,243 @@
+use crate::models::{FirewallPrefs, FirewallState};
+use anyhow::{ensure, Result};
+use std::{net::Ipv4Addr, sync::Arc};
+
+#[cfg(target_os = "macos")]
+mod mac;
+#[cfg(test)]
+mod tests;
+#[cfg(windows)]
+mod win;
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct FirewallArmConfig {
+    pub prefs: FirewallPrefs,
+    pub tun_device: String,
+    pub mihomo_exe_path: Option<String>,
+    pub service_mode_root: bool,
+}
+impl FirewallArmConfig {
+    pub fn emergency(prefs: &FirewallPrefs) -> Self {
+        Self {
+            prefs: prefs.clone(),
+            tun_device: "utun0".into(),
+            mihomo_exe_path: None,
+            service_mode_root: false,
+        }
+    }
+}
+pub trait FirewallDriver: Send + Sync {
+    fn driver_name(&self) -> &'static str;
+    fn inspect_status(&self) -> FirewallState;
+    fn arm(&self, cfg: &FirewallArmConfig) -> Result<FirewallState>;
+    fn hard_block(&self, prefs: &FirewallPrefs) -> Result<FirewallState>;
+    fn disarm(&self) -> Result<FirewallState>;
+    fn verify_kernel_rules(&self) -> Result<String>;
+    fn verified_snapshot(&self) -> Result<(FirewallState, String)> {
+        let rules = self.verify_kernel_rules()?;
+        Ok((self.inspect_status(), rules))
+    }
+    fn offline_rescue_commands(&self) -> Vec<String>;
+}
+pub fn platform_driver() -> Arc<dyn FirewallDriver> {
+    #[cfg(target_os = "macos")]
+    {
+        Arc::new(mac::MacPfFirewallDriver)
+    }
+    #[cfg(windows)]
+    {
+        Arc::new(win::WinWfpFirewallDriver)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        Arc::new(Unsupported)
+    }
+}
+
+const LAN: [&str; 6] = [
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "169.254.0.0/16",
+    "fe80::/10",
+    "fc00::/7",
+];
+fn dns(p: &FirewallPrefs) -> Result<Option<Ipv4Addr>> {
+    if p.company_dns.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(p.company_dns.parse().map_err(|_| {
+        anyhow::anyhow!("公司 DNS 必须是单个 IPv4 地址")
+    })?))
+}
+pub fn render_macos_pf_anchor_rules(c: &FirewallArmConfig, hard_block: bool) -> Result<String> {
+    let dev = &c.tun_device;
+    ensure!(
+        dev.strip_prefix("utun")
+            .is_some_and(|n| (1..=3).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit())),
+        "无效的 macOS TUN 接口"
+    );
+    ensure!(
+        hard_block || c.service_mode_root,
+        "请先开启 Clash Verge Service Mode 并重新检测"
+    );
+    let company = dns(&c.prefs)?;
+    let mut s = String::new();
+    if c.prefs.allow_lan {
+        s += &format!("table <lan> const {{ {} }}\n", LAN.join(", "));
+    }
+    s += "pass quick on lo0 all\n";
+    if c.prefs.allow_lan {
+        if let Some(ip) = company {
+            s += &format!("pass out quick inet proto {{ tcp, udp }} to {ip} port 53\n");
+        }
+        s += concat!(
+            "block drop out quick proto { tcp, udp } to <lan> port { 53, 853 }\n",
+            "pass out quick to <lan>\n",
+            "pass out quick inet proto udp from any port 68 to 255.255.255.255 port 67\n",
+            "pass out quick inet proto udp to 224.0.0.251 port 5353\n",
+            "pass out quick inet6 proto udp to ff02::fb port 5353\n",
+        );
+    }
+    if !hard_block {
+        s += &format!("pass quick on {dev} all\npass out quick proto {{ tcp, udp }} user root\n");
+    }
+    s += "block drop out quick inet all\nblock drop out quick inet6 all\n";
+    Ok(s)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Destination {
+    Network(String),
+    App(String),
+    Interface(String),
+    Any,
+}
+#[derive(Debug, Clone)]
+pub struct WfpFilter {
+    pub weight: u64,
+    pub permit: bool,
+    pub v6: bool,
+    pub destination: Destination,
+    pub port: Option<u16>,
+    pub protocol: Option<u8>,
+}
+#[derive(Debug, Default)]
+pub struct WfpFilterPlan {
+    pub filters: Vec<WfpFilter>,
+}
+pub fn build_windows_wfp_plan(c: &FirewallArmConfig, hard_block: bool) -> Result<WfpFilterPlan> {
+    let dev = &c.tun_device;
+    ensure!(
+        !dev.trim().is_empty()
+            && dev.len() <= 255
+            && dev
+                .chars()
+                .all(|ch| ch.is_alphanumeric() || " _.-()".contains(ch)),
+        "无效的 Windows TUN 接口名"
+    );
+    let company = dns(&c.prefs)?;
+    let mut filters = vec![];
+    let mut push = |permit, v6, destination, port, protocol| {
+        filters.push(WfpFilter {
+            weight: 10000 - filters.len() as u64,
+            permit,
+            v6,
+            destination,
+            port,
+            protocol,
+        })
+    };
+    let mut net = |permit, addr: &str, port, protocol| {
+        push(
+            permit,
+            addr.contains(':'),
+            Destination::Network(addr.into()),
+            port,
+            protocol,
+        )
+    };
+    for addr in ["127.0.0.0/8", "::1/128"] {
+        net(true, addr, None, None);
+    }
+    if c.prefs.allow_lan {
+        if let Some(ip) = company {
+            for proto in [6, 17] {
+                net(true, &format!("{ip}/32"), Some(53), Some(proto));
+            }
+        }
+        for addr in LAN {
+            for port in [53, 853] {
+                for proto in [6, 17] {
+                    net(false, addr, Some(port), Some(proto));
+                }
+            }
+        }
+        for addr in LAN {
+            net(true, addr, None, None);
+        }
+        for (addr, port) in [
+            ("255.255.255.255/32", 67),
+            ("224.0.0.251/32", 5353),
+            ("ff02::fb/128", 5353),
+        ] {
+            net(true, addr, Some(port), Some(17));
+        }
+    }
+    if !hard_block {
+        let path = c.mihomo_exe_path.as_deref().unwrap_or_default();
+        ensure!(
+            path.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+                && path.get(1..3) == Some(":\\")
+                && !path.chars().any(char::is_control)
+                && !path[3..].contains([':', '/', '"'])
+                && !path.split('\\').any(|p| p == ".." || p == ".")
+                && matches!(
+                    path.rsplit('\\')
+                        .next()
+                        .unwrap_or_default()
+                        .to_ascii_lowercase()
+                        .as_str(),
+                    "verge-mihomo.exe" | "mihomo.exe" | "verge-mihomo-alpha.exe"
+                ),
+            "无法确认 Mihomo 可执行文件，请检查服务及管理员权限"
+        );
+        for v6 in [false, true] {
+            push(true, v6, Destination::App(path.into()), None, None);
+            push(true, v6, Destination::Interface(dev.clone()), None, None);
+        }
+    }
+    for v6 in [false, true] {
+        push(false, v6, Destination::Any, None, None);
+    }
+    Ok(WfpFilterPlan { filters })
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+struct Unsupported;
+#[cfg(not(any(windows, target_os = "macos")))]
+impl FirewallDriver for Unsupported {
+    fn driver_name(&self) -> &'static str {
+        "不支持此平台"
+    }
+    fn inspect_status(&self) -> FirewallState {
+        FirewallState::ReadOnlyPreview
+    }
+    fn arm(&self, _: &FirewallArmConfig) -> Result<FirewallState> {
+        anyhow::bail!("不支持此平台")
+    }
+    fn hard_block(&self, _: &FirewallPrefs) -> Result<FirewallState> {
+        anyhow::bail!("不支持此平台")
+    }
+    fn disarm(&self) -> Result<FirewallState> {
+        anyhow::bail!("不支持此平台")
+    }
+    fn verify_kernel_rules(&self) -> Result<String> {
+        anyhow::bail!("不支持此平台")
+    }
+    fn offline_rescue_commands(&self) -> Vec<String> {
+        vec![]
+    }
+}
+#[cfg(test)]
+pub(crate) mod mock;
