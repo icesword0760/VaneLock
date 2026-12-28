@@ -1643,10 +1643,22 @@ mod policy_read_state_tests {
     }
     #[test]
     fn firefox_ini_external_and_default_paths_survive_incomplete_profiles() {
-        let root = Path::new("/synthetic/firefox");
+        let root = if cfg!(windows) {
+            Path::new(r"C:\synthetic\firefox")
+        } else {
+            Path::new("/synthetic/firefox")
+        };
+        let external = if cfg!(windows) {
+            r"C:\external\work"
+        } else {
+            "/external/work"
+        };
+        let ini = format!(
+            "[Profile0]\nIsRelative=0\nPath={external}\nDefault=1\n[Profile1]\nIsRelative=1\n[InstallABC]\nDefault=Profiles/default\n"
+        );
         let read = |p: &Path| {
             if p.ends_with("profiles.ini") {
-                PolicyRead::Value("[Profile0]\nIsRelative=0\nPath=/external/work\nDefault=1\n[Profile1]\nIsRelative=1\n[InstallABC]\nDefault=Profiles/default\n".into())
+                PolicyRead::Value(ini.clone())
             } else {
                 PolicyRead::Missing
             }
@@ -1654,7 +1666,7 @@ mod policy_read_state_tests {
         let discovery = discover_firefox_profiles(root, &read, &|_| {
             (vec![root.join("Profiles/local")], vec![])
         });
-        assert!(discovery.paths.contains(&PathBuf::from("/external/work")));
+        assert!(discovery.paths.contains(&PathBuf::from(external)));
         assert!(discovery.paths.contains(&root.join("Profiles/default")));
         assert!(discovery.paths.contains(&root.join("Profiles/local")));
         assert!(discovery.failures.contains(&PolicyRead::Unknown));
@@ -1684,18 +1696,24 @@ mod policy_read_state_tests {
     }
     #[test]
     fn explicit_profile_flags_include_external_paths_and_unresolved_flags() {
+        let work = if cfg!(windows) {
+            r"C:\external\work profile"
+        } else {
+            "/external/work profile"
+        };
+        let alternate = if cfg!(windows) {
+            r"C:\external\alternate"
+        } else {
+            "/external/alternate"
+        };
         let commands = vec![
-            "firefox --profile \"/external/work profile\"".into(),
-            "firefox -profile=/external/alternate".into(),
+            format!("firefox --profile \"{work}\""),
+            format!("firefox -profile={alternate}"),
             "firefox -profile".into(),
         ];
         let profiles = explicit_firefox_profiles(&commands);
-        assert!(profiles
-            .paths
-            .contains(&PathBuf::from("/external/work profile")));
-        assert!(profiles
-            .paths
-            .contains(&PathBuf::from("/external/alternate")));
+        assert!(profiles.paths.contains(&PathBuf::from(work)));
+        assert!(profiles.paths.contains(&PathBuf::from(alternate)));
         assert_eq!(profiles.failures, vec![PolicyRead::Unknown]);
     }
     #[test]
