@@ -56,24 +56,38 @@ try {
     if ($directories[0] -ne $directories[1]) { throw 'MSI service must install next to VaneLock.exe' }
     $msiDir = Join-Path $temp 'msi'
     Extract-Archive $msi $msiDir
-    $cabinets = @(Get-ChildItem $msiDir -Recurse -File | Where-Object {
-        $stream = [System.IO.File]::OpenRead($_.FullName)
-        try {
-            $signature = New-Object byte[] 4
-            $null = $stream.Read($signature, 0, 4)
-            [System.Text.Encoding]::ASCII.GetString($signature) -eq 'MSCF'
-        } finally { $stream.Dispose() }
-    })
-    if ($cabinets.Count -eq 0) { throw 'MSI contains no cabinet payload' }
-    $index = 0
-    foreach ($cabinet in $cabinets) {
-        Extract-Archive $cabinet.FullName (Join-Path $temp "cabinet-$index")
-        $index++
-    }
     $id = $entries['vanelock-service.exe'].Id
-    $payloads = @(Get-ChildItem $temp -Recurse -File | Where-Object { $_.Name -eq $id })
+    $payloads = @(Get-ChildItem $msiDir -Recurse -File | Where-Object { $_.Name -in @($id, 'vanelock-service.exe') })
+    if ($payloads.Count -eq 0) {
+        $cabinets = @(Get-ChildItem $msiDir -Recurse -File | Where-Object {
+            if ($_.Length -lt 4) { return $false }
+            $stream = [System.IO.File]::OpenRead($_.FullName)
+            try {
+                $signature = New-Object byte[] 4
+                $null = $stream.Read($signature, 0, 4)
+                [System.Text.Encoding]::ASCII.GetString($signature) -eq 'MSCF'
+            } finally { $stream.Dispose() }
+        })
+        $index = 0
+        foreach ($cabinet in $cabinets) {
+            Extract-Archive $cabinet.FullName (Join-Path $temp "cabinet-$index")
+            $index++
+        }
+        $payloads = @(Get-ChildItem $temp -Recurse -File | Where-Object { $_.Name -eq $id })
+    }
+    if ($payloads.Count -eq 0) {
+        # Fallback to Windows built-in administrative unpack (extracts payload tree without installing).
+        $msiAdmin = Join-Path $temp 'msi-admin'
+        New-Item -ItemType Directory -Path $msiAdmin | Out-Null
+        $proc = Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/a', "`"$msi`"", '/qn', "TARGETDIR=`"$msiAdmin`"") -Wait -PassThru
+        if ($proc.ExitCode -ne 0) { throw "msiexec administrative unpack failed with exit code $($proc.ExitCode)" }
+        $payloads = @(Get-ChildItem $msiAdmin -Recurse -File -Filter 'vanelock-service.exe')
+        if ($payloads.Count -eq 1 -and !(Test-Path (Join-Path $payloads[0].DirectoryName 'VaneLock.exe'))) {
+            throw 'MSI administrative unpack service is not a sibling of VaneLock.exe'
+        }
+    }
     if ($payloads.Count -ne 1 -or (Get-FileHash $payloads[0].FullName -Algorithm SHA256).Hash -ne $expected) {
-        throw 'MSI cabinet service is missing or differs from the release executable'
+        throw 'MSI payload service is missing or differs from the release executable'
     }
     Write-Host 'Verified NSIS and MSI payloads: real service, matching hash, sibling installation directory'
 } finally {
