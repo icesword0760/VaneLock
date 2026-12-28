@@ -34,6 +34,11 @@ fn live_drift(
         })?;
     let direct = is_direct(&hit.proxy_chain);
     Some(DriftItem {
+        process: hit.process.clone(),
+        host: hit.host.clone(),
+        first_seen_at: Some(Utc::now()),
+        last_seen_at: Some(Utc::now()),
+        observations: 1,
         target_id: target.id.clone(),
         target_name: target.short_name.clone(),
         kind: if direct {
@@ -58,11 +63,16 @@ fn live_drift(
             } else {
                 hit.host.trim()
             };
-            format!("目标域名出现异常连接（{proc_label} · {host_label}），无法唯一确认所属应用，仅提醒")
-        } else if direct {
-            "实际业务连接命中 DIRECT".into()
+            format!(
+                "目标域名出现异常连接（{proc_label} · {host_label}），无法唯一确认所属应用，仅提醒"
+            )
         } else {
-            "实际业务连接的出口节点偏离基线".into()
+            let exit = if direct {
+                "DIRECT"
+            } else {
+                &hit.proxy_chain[0]
+            };
+            format!("{} · {} → {exit}", hit.process, hit.host)
         },
         action: Default::default(),
     })
@@ -118,6 +128,11 @@ fn compare_target(
             };
             let display = |ip: &str| format!("{} ({})", mask_ip(ip), short_ip_fingerprint(ip));
             return Ok(Some(DriftItem {
+                process: String::new(),
+                host: target.domain.clone(),
+                first_seen_at: Some(Utc::now()),
+                last_seen_at: Some(Utc::now()),
+                observations: 1,
                 kind,
                 reason: reason.into(),
                 target_id: target.id.clone(),
@@ -132,10 +147,14 @@ fn compare_target(
 }
 
 fn same_event(a: &DriftItem, b: &DriftItem) -> bool {
-    a.target_id == b.target_id && a.kind == b.kind && a.actual_display == b.actual_display
+    a.target_id == b.target_id
+        && a.kind == b.kind
+        && a.actual_display == b.actual_display
+        && a.process == b.process
+        && a.host == b.host
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct CloseAttempt {
     attempts: u8,
     pub(super) retry_at: Option<Instant>,
@@ -157,10 +176,11 @@ pub struct CloseCandidate {
     pub id: String,
     epoch: ProbeEpoch,
     chain: Vec<String>,
+    event: DriftItem,
 }
 
 impl GuardEngine {
-    fn record_hardcore_drift(&mut self, items: &[DriftItem]) {
+    pub(super) fn record_hardcore_drift(&mut self, items: &[DriftItem]) {
         let Some(sess) = self.session.as_mut() else {
             return;
         };
@@ -172,13 +192,28 @@ impl GuardEngine {
             if let Some(existing) = self
                 .last_drift_incidents
                 .iter_mut()
-                .find(|old| old.target_id == item.target_id)
+                .find(|old| same_event(old, item))
             {
+                let first = existing.first_seen_at;
+                let count = existing.observations;
+                let action = existing.action.clone();
                 *existing = item.clone();
+                existing.action = action;
+                existing.first_seen_at = first;
+                existing.observations = count.saturating_add(1);
             } else {
                 self.last_drift_incidents.push(item.clone());
             }
         }
+        while self.last_drift_incidents.len() > 100 {
+            let evict = self
+                .last_drift_incidents
+                .iter()
+                .position(|d| d.kind != DriftKind::Direct)
+                .unwrap_or(0);
+            self.last_drift_incidents.remove(evict);
+        }
+        self.incident_revision += 1;
     }
 
     pub(super) fn recompute_session_state(&mut self) {
@@ -218,9 +253,37 @@ impl GuardEngine {
             .filter(|t| sess.target_ids.contains(&t.id))
         {
             if self.live_incidents.contains_key(&target.id) {
-                if let Some(newer) = self.drifted.iter().find(|d| d.target_id == target.id) {
-                    drifts.push(newer.clone());
+                drifts.extend(
+                    self.drifted
+                        .iter()
+                        .filter(|d| d.target_id == target.id)
+                        .cloned(),
+                );
+                if drifts.iter().any(|d| d.target_id == target.id) {
                     continue;
+                }
+            }
+            if let Some(base) = sess.baselines.get(&target.id) {
+                if let Some(obs) = report.observations.get(&target.id) {
+                    let events: Vec<_> = obs
+                        .live_connections
+                        .iter()
+                        .filter_map(|c| live_drift(target, base, std::slice::from_ref(c)))
+                        .collect();
+                    if !events.is_empty() {
+                        for mut event in events {
+                            if let Some(old) =
+                                self.drifted.iter().find(|old| same_event(old, &event))
+                            {
+                                event.action = old.action.clone();
+                                event.first_seen_at = old.first_seen_at;
+                            }
+                            if !drifts.iter().any(|old| same_event(old, &event)) {
+                                drifts.push(event);
+                            }
+                        }
+                        continue;
+                    }
                 }
             }
             let result = match (
@@ -255,7 +318,8 @@ impl GuardEngine {
             || (is_hardcore && !self.binding_matches(report))
         {
             SessionState::TrippedPrerequisite
-        } else if target_failures > 0
+        } else if self.connection_evidence_failed
+            || target_failures > 0
             || !self.degraded_targets.is_empty()
             || !self.confirming_targets.is_empty()
         {
@@ -264,6 +328,13 @@ impl GuardEngine {
             SessionState::AwaitingManualRecover
         } else if report.warn_issues > 0
             || sess.force_warn_count > 0
+            || self.targets.iter().any(|t| {
+                t.requires_ip()
+                    && sess
+                        .baselines
+                        .get(&t.id)
+                        .is_some_and(|b| b.evidence == EvidenceGrade::B)
+            })
             || matches!(
                 self.firewall_state,
                 FirewallState::ResidualArmed | FirewallState::Preparing | FirewallState::Recovering
@@ -274,10 +345,6 @@ impl GuardEngine {
         } else {
             SessionState::LockedGreen
         };
-        if is_hardcore && !self.drifted.is_empty() {
-            let items = self.drifted.clone();
-            self.record_hardcore_drift(&items);
-        }
     }
 
     pub(super) fn controller_identified(report: &ScanReport) -> bool {
@@ -295,11 +362,18 @@ impl GuardEngine {
     }
 
     pub(super) fn binding_matches(&self, report: &ScanReport) -> bool {
-        matches!(
-            self.firewall_state,
-            FirewallState::ArmedVerified | FirewallState::ResidualArmed
-        ) && report.tun_device.is_some()
+        self.session_verified
+            && self.firewall_state == FirewallState::ArmedVerified
+            && report.tun_device.is_some()
             && report.tun_device == self.bound_tun_device
+            && report.tun_device.as_ref().is_some_and(|name| {
+                let expected = if cfg!(target_os = "windows") {
+                    report.tun_luid
+                } else {
+                    report.tun_index.map(u64::from)
+                };
+                expected.is_some() && self.driver.current_tun_identity(name) == expected
+            })
             && Self::controller_identified(report)
     }
 
@@ -325,8 +399,7 @@ impl GuardEngine {
             return vec![];
         };
         let resumed = self.local_recheck_in_progress();
-        if (!resumed && (self.network_state != NetworkState::Healthy || self.report_stale))
-            || self.is_report_expired()
+        if self.is_report_expired()
             || !report.tun_verified
             || !report.clash_up
             || !report
@@ -336,7 +409,11 @@ impl GuardEngine {
         {
             return vec![];
         }
-        let can_close = sess.level == LockLevel::Hardcore && self.binding_matches(report);
+        let can_close = !self.observing_topology()
+            && (self.network_state == NetworkState::Healthy || resumed)
+            && (!self.report_stale || resumed)
+            && sess.level == LockLevel::Hardcore
+            && self.binding_matches(report);
         let mut candidates = vec![];
         let mut changed = resumed && self.network_state == NetworkState::Reconnecting;
         if changed {
@@ -354,42 +431,52 @@ impl GuardEngine {
             let Some(base) = sess.baselines.get(&target.id) else {
                 continue;
             };
-            let evidence = target_connection_evidence(target, conns);
-            let Some(event) = live_drift(target, base, &evidence) else {
-                continue;
-            };
-            let observed_at = self.active_probe.as_ref().unwrap_or(&report.epoch).probe_id;
-            self.live_incidents.insert(target.id.clone(), observed_at);
-            if !self.drifted.iter().any(|old| same_event(old, &event)) {
-                self.drifted.retain(|old| old.target_id != target.id);
-                latched.push(event.clone());
-                self.drifted.push(event);
+            for conn in target_connection_evidence(target, conns) {
+                let Some(event) = live_drift(target, base, std::slice::from_ref(&conn)) else {
+                    continue;
+                };
+                let observed_at = self.active_probe.as_ref().unwrap_or(&report.epoch).probe_id;
+                self.live_incidents.insert(target.id.clone(), observed_at);
+                if !latched.iter().any(|old| same_event(old, &event)) {
+                    latched.push(event.clone());
+                }
+                if !self.drifted.iter().any(|old| same_event(old, &event)) {
+                    self.drifted.push(event.clone());
+                    changed = true;
+                }
                 self.session_state = SessionState::TrippedDrift;
-                changed = true;
-            }
-            if can_close {
-                for conn in select_drifted_connections(target, conns, &base.proxy_chain) {
-                    if is_valid_connection_id(&conn.id)
-                        && self
-                            .handled_ids
-                            .get(&conn.id)
-                            .is_none_or(CloseAttempt::retry_due)
-                    {
-                        let mut epoch = report.epoch.clone();
-                        epoch.protection_session_id.clone_from(&sess.session_id);
-                        epoch.network_generation = self.network_generation;
-                        candidates.push(CloseCandidate {
-                            target: target.clone(),
-                            id: conn.id.clone(),
-                            epoch,
-                            chain: conn.chains.clone(),
-                        });
-                    }
+                if can_close
+                    && conn.actionable
+                    && is_valid_connection_id(&conn.id)
+                    && self
+                        .handled_ids
+                        .get(&conn.id)
+                        .is_none_or(CloseAttempt::retry_due)
+                {
+                    let mut epoch = report.epoch.clone();
+                    epoch.protection_session_id.clone_from(&sess.session_id);
+                    epoch.network_generation = self.network_generation;
+                    candidates.push(CloseCandidate {
+                        target: target.clone(),
+                        id: conn.id,
+                        epoch,
+                        chain: conn.proxy_chain,
+                        event,
+                    });
                 }
             }
         }
         if !latched.is_empty() {
             self.record_hardcore_drift(&latched);
+            changed = true;
+        }
+        while self.drifted.len() > 100 {
+            let evict = self
+                .drifted
+                .iter()
+                .position(|d| d.kind != DriftKind::Direct)
+                .unwrap_or(0);
+            self.drifted.remove(evict);
         }
         if changed {
             self.bump_snapshot();
@@ -417,6 +504,7 @@ impl GuardEngine {
             || report.epoch.probe_id != candidate.epoch.probe_id
             || self.network_generation != candidate.epoch.network_generation
             || self.target_revision != candidate.epoch.target_revision
+            || self.observing_topology()
             || self.network_state != NetworkState::Healthy
             || (self.report_stale && !self.local_recheck_in_progress())
             || self.is_report_expired()
@@ -427,14 +515,21 @@ impl GuardEngine {
                 .controller
                 .as_ref()
                 .is_some_and(|c| same_controller_instance(c, controller))
-            || !self
-                .drifted
-                .iter()
-                .any(|d| d.target_id == candidate.target.id)
+            || !self.drifted.iter().any(|d| same_event(d, &candidate.event))
             || fresh.iter().filter(|c| c.id == candidate.id).count() != 1
             || !select_drifted_connections(&candidate.target, fresh, &base.proxy_chain)
                 .iter()
-                .any(|c| c.id == candidate.id && c.chains == candidate.chain)
+                .any(|c| {
+                    let host = if c.metadata.host.trim().is_empty() {
+                        &c.metadata.sniff_host
+                    } else {
+                        &c.metadata.host
+                    };
+                    c.id == candidate.id
+                        && c.chains == candidate.chain
+                        && c.metadata.process == candidate.event.process
+                        && *host == candidate.event.host
+                })
         {
             return false;
         }
@@ -463,40 +558,46 @@ impl GuardEngine {
         if still_present != Some(false) && attempt.attempts == 1 {
             attempt.retry_at = Some(Instant::now() + Duration::from_secs(10));
         }
-        if let Some(item) = self
+        let Some(mut action) = self
+            .drifted
+            .iter()
+            .chain(self.last_drift_incidents.iter())
+            .find(|d| same_event(d, &candidate.event))
+            .map(|d| d.action.clone())
+        else {
+            return;
+        };
+        if attempt.attempts == 1 {
+            action.requested += 1;
+        } else {
+            let prior = if attempt.previous_presence == Some(true) {
+                &mut action.still_present
+            } else {
+                &mut action.unknown
+            };
+            if *prior > 0 {
+                *prior -= 1;
+            } else {
+                action.requested += 1;
+            }
+        }
+        attempt.previous_presence = still_present;
+        match still_present {
+            Some(false) => action.closed += 1,
+            Some(true) => action.still_present += 1,
+            None => action.unknown += 1,
+        }
+        for item in self
             .drifted
             .iter_mut()
-            .find(|d| d.target_id == candidate.target.id)
+            .chain(self.last_drift_incidents.iter_mut())
         {
-            if attempt.attempts == 1 {
-                item.action.requested += 1;
-            } else {
-                let prior = if attempt.previous_presence == Some(true) {
-                    &mut item.action.still_present
-                } else {
-                    &mut item.action.unknown
-                };
-                if *prior > 0 {
-                    *prior -= 1;
-                } else {
-                    item.action.requested += 1;
-                }
+            if same_event(item, &candidate.event) {
+                item.action = action.clone();
+                item.last_seen_at = Some(Utc::now());
             }
-            attempt.previous_presence = still_present;
-            match still_present {
-                Some(false) => item.action.closed += 1,
-                Some(true) => item.action.still_present += 1,
-                None => item.action.unknown += 1,
-            }
-            let updated_action = item.action.clone();
-            if let Some(hist) = self
-                .last_drift_incidents
-                .iter_mut()
-                .find(|d| d.target_id == candidate.target.id)
-            {
-                hist.action = updated_action;
-            }
-            self.bump_snapshot();
         }
+        self.incident_revision += 1;
+        self.bump_snapshot();
     }
 }

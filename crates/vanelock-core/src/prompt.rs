@@ -126,7 +126,7 @@ mod tests {
         eng.add_custom_target(
             "SecretCorpPay".into(),
             "internal-billing.secretcorp.com".into(),
-            TargetPolicy::StrictResidential,
+            TargetPolicy::RouteOnly,
         )
         .unwrap();
         let ep = eng.begin_scan();
@@ -160,6 +160,8 @@ mod tests {
             },
         );
         let report = ScanReport {
+            relevant_proxy_groups: vec![],
+            connections_readable: true,
             controller: None,
             rules_fingerprint: None,
             epoch: ep,
@@ -168,6 +170,8 @@ mod tests {
             clash_version: Some("v1.19.35".to_string()),
             clash_mode: Some("rule".to_string()),
             tun_device: Some("utun4".to_string()),
+            tun_index: Some(1),
+            tun_luid: None,
             tun_verified: true,
             mihomo_exe_path: None,
             service_mode_root: true,

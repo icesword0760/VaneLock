@@ -201,7 +201,10 @@ fn discover_clash_macos() -> Option<ClashDiscovery> {
 
     let mut candidates: Vec<ClashDiscovery> = Vec::new();
 
-    if let Ok(out) = Command::new("ps").args(["-ww", "-eo", "pid,uid,args"]).output() {
+    if let Ok(out) = Command::new("ps")
+        .args(["-ww", "-eo", "pid,uid,args"])
+        .output()
+    {
         let text = String::from_utf8_lossy(&out.stdout);
         for line in text.lines() {
             let trimmed = line.trim();
@@ -235,7 +238,9 @@ fn discover_clash_macos() -> Option<ClashDiscovery> {
                 let p = PathBuf::from(sock_str);
                 if let Ok(meta) = std::fs::metadata(&p) {
                     if meta.file_type().is_socket()
-                        && (current_uid.is_none() || meta.uid() == current_uid.unwrap() || meta.uid() == 0)
+                        && (current_uid.is_none()
+                            || meta.uid() == current_uid.unwrap()
+                            || meta.uid() == 0)
                     {
                         endpoint = Some(ClashEndpoint::UnixSocket(p));
                     }
@@ -284,11 +289,18 @@ fn extract_flag_value(args: &str, flag: &str) -> Option<String> {
     let idx = args.find(&needle)?;
     let rest = args[idx + needle.len()..].trim_start();
     // Stop before next known mihomo flag token
-    let end = [" -d ", " -f ", " -ext-ctl ", " -ext-ctl-unix ", " -ext-ui ", " -m "]
-        .iter()
-        .filter_map(|f| rest.find(f))
-        .min()
-        .unwrap_or(rest.len());
+    let end = [
+        " -d ",
+        " -f ",
+        " -ext-ctl ",
+        " -ext-ctl-unix ",
+        " -ext-ui ",
+        " -m ",
+    ]
+    .iter()
+    .filter_map(|f| rest.find(f))
+    .min()
+    .unwrap_or(rest.len());
     let val = rest[..end].trim();
     (!val.is_empty()).then_some(val.to_string())
 }
@@ -316,7 +328,10 @@ fn discover_clash_fallback() -> Option<ClashDiscovery> {
             }
         }
         if let Some(val) = s.strip_prefix("secret:") {
-            let sec = val.trim().trim_matches(|c| c == '\'' || c == '"').to_string();
+            let sec = val
+                .trim()
+                .trim_matches(|c| c == '\'' || c == '"')
+                .to_string();
             if !sec.is_empty() {
                 secret = Some(sec);
             }
@@ -513,7 +528,11 @@ fn parse_http_response_with_status(raw: &[u8], accepted: &[u16]) -> Result<Vec<u
         decode_chunked_bytes(body)
     } else if let Some(cl) = content_length {
         if body.len() < cl {
-            return Err(anyhow!("truncated HTTP body: got {} expected {}", body.len(), cl));
+            return Err(anyhow!(
+                "truncated HTTP body: got {} expected {}",
+                body.len(),
+                cl
+            ));
         }
         Ok(body[..cl].to_vec())
     } else {
@@ -532,8 +551,7 @@ pub fn decode_chunked_bytes(input: &[u8]) -> Result<Vec<u8>> {
         let size_str = std::str::from_utf8(&rest[..crlf])
             .map_err(|_| anyhow!("invalid UTF-8 in chunk size"))?;
         let hex = size_str.split(';').next().unwrap_or("").trim();
-        let len = usize::from_str_radix(hex, 16)
-            .map_err(|_| anyhow!("invalid chunk size hex"))?;
+        let len = usize::from_str_radix(hex, 16).map_err(|_| anyhow!("invalid chunk size hex"))?;
         rest = &rest[crlf + 2..];
         if len == 0 {
             break;
@@ -606,9 +624,35 @@ pub async fn query_mihomo_dns_answers(endpoint: &ClashEndpoint) -> Option<usize>
     let v = mihomo_get_json::<serde_json::Value>(endpoint, "/dns/query?name=example.com&type=A")
         .await
         .ok()?;
-    v.get("Answer")
-        .and_then(|a| a.as_array())
-        .map(|arr| arr.len())
+    valid_dns_a_answers(&v)
+}
+
+fn valid_dns_a_answers(v: &serde_json::Value) -> Option<usize> {
+    if v.get("Status")
+        .or_else(|| v.get("status"))
+        .and_then(|v| v.as_u64())
+        .is_some_and(|status| status != 0)
+    {
+        return Some(0);
+    }
+    v.get("Answer").and_then(|a| a.as_array()).map(|arr| {
+        arr.iter()
+            .filter(|answer| {
+                answer.get("type").and_then(|t| t.as_u64()) == Some(1)
+                    && answer
+                        .get("data")
+                        .and_then(|v| v.as_str())
+                        .and_then(|v| v.parse::<std::net::Ipv4Addr>().ok())
+                        .is_some_and(|ip| {
+                            !ip.is_unspecified()
+                                && !ip.is_multicast()
+                                && !ip.is_broadcast()
+                                && !ip.is_loopback()
+                                && !ip.is_link_local()
+                        })
+            })
+            .count()
+    })
 }
 
 /// Lightweight read-only `/connections` snapshot used right after an active HTTP probe
@@ -707,6 +751,15 @@ pub fn same_controller_instance(expected: &ClashDiscovery, current: &ClashDiscov
 pub fn revalidate_controller_instance(expected: &ClashDiscovery) -> Option<ClashDiscovery> {
     let current = discover_clash()?;
     same_controller_instance(expected, &current).then_some(current)
+}
+
+impl LocalTopologyFingerprint {
+    pub fn retain_groups(&mut self, groups: &[String]) {
+        let global = self.mode.eq_ignore_ascii_case("global");
+        self.group_choices.retain(|(name, _)| {
+            groups.contains(name) || (global && name.eq_ignore_ascii_case("GLOBAL"))
+        });
+    }
 }
 
 /// Cached local control-plane sampler. System route/proxy auditing stays with
@@ -827,29 +880,35 @@ fn topology_fingerprint(
 pub async fn matches_live_topology(
     expected: &LocalTopologyFingerprint,
     discovery: &ClashDiscovery,
+    groups: &[String],
 ) -> bool {
     let Some(current) = revalidate_controller_instance(discovery) else {
         return false;
     };
-    let (cfg, prox) = tokio::join!(
+    let (cfg, prox, rules) = tokio::join!(
         mihomo_get_json::<serde_json::Value>(&current.endpoint, "/configs"),
         mihomo_get_json::<MihomoProxiesResp>(&current.endpoint, "/proxies"),
+        mihomo_get_json::<MihomoRulesResp>(&current.endpoint, "/rules"),
     );
-    match (cfg, prox) {
-        (Ok(raw_cfg), Ok(prox)) => {
+    match (cfg, prox, rules) {
+        (Ok(raw_cfg), Ok(prox), Ok(rules)) => {
             let Ok(config_key) = serde_json::to_string(&raw_cfg) else {
                 return false;
             };
             let Ok(cfg) = serde_json::from_value(raw_cfg) else {
                 return false;
             };
-            topology_fingerprint(
+            let mut fresh = topology_fingerprint(
                 cfg,
                 prox,
                 &config_key,
                 current.mihomo_pid,
-                expected.rules_fingerprint,
-            ) == *expected
+                hash_rules(&rules.rules),
+            );
+            fresh.retain_groups(groups);
+            let mut expected = expected.clone();
+            expected.retain_groups(groups);
+            fresh == expected
         }
         _ => false,
     }
@@ -928,3 +987,19 @@ fn windows_controller_identity(port: u16) -> Option<(u32, String)> {
 #[cfg(test)]
 #[path = "clash/v030_tests.rs"]
 mod v030_tests;
+
+#[cfg(test)]
+mod v050_dns_tests {
+    use super::*;
+    #[test]
+    fn v050_dns_requires_real_a_records() {
+        let answers = serde_json::json!({"Answer": [{"type": 5, "data": "example.com"}, {"type": 1, "data": "0.0.0.0"}, {"type": 1, "data": "224.0.0.1"}, {"type": 1, "data": "192.0.2.34"}]});
+        assert_eq!(valid_dns_a_answers(&answers), Some(1));
+        assert_eq!(
+            valid_dns_a_answers(
+                &serde_json::json!({"Status": 3, "Answer": [{"type": 1, "data": "192.0.2.34"}]})
+            ),
+            Some(0)
+        );
+    }
+}

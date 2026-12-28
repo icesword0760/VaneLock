@@ -15,7 +15,12 @@ pub struct MacPfFirewallDriver;
 static LAST_PF_PERMISSION_DENIED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-fn elevated(action: &'static str, keep: bool, rules: &str) -> Result<String> {
+fn elevated(
+    action: &'static str,
+    keep: bool,
+    rules: &str,
+    expected_identity: Option<u64>,
+) -> Result<String> {
     // Re-read the open, unlinked descriptor and check its contents before elevation.
     // AppleScript quotes the entire program as one argument. Root never opens a temporary path.
     let path = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
@@ -38,30 +43,39 @@ fn elevated(action: &'static str, keep: bool, rules: &str) -> Result<String> {
         .context("缺少脚本标记")?;
     let (_, suffix) = rest.split_once("# END_INSTALL").context("缺少回滚标记")?;
     let manager = format!("{prefix}{suffix}");
-    let tun_index = parse_bound_tun(rules).and_then(|dev| interface_index(&dev));
+    let tun_index = expected_identity;
     let body = script
         .replace(
             "@TUN_INDEX@",
             &tun_index.map(|index| index.to_string()).unwrap_or_default(),
         )
         .replace("@RULES@", rules.trim_end())
-        .replace("@MANAGER@", &manager);
+        .replace("@MANAGER@", &manager)
+        .replace("@EXPECTED_LAN@", &LAN.join("\n"));
+    let remaining = COMMAND_DEADLINE
+        .with(|slot| slot.get())
+        .map(|d| d.saturating_duration_since(std::time::Instant::now()))
+        .unwrap_or(std::time::Duration::from_secs(10));
+    ensure!(!remaining.is_zero(), "防火墙操作已过期，未请求授权");
+    let expires = (std::time::SystemTime::now() + remaining)
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs()
+        .to_string();
     let out = if unsafe { libc::geteuid() } == 0 {
         // The service executes only the fixed embedded program, never an installed script.
-        Command::new("/bin/sh")
-            .env_clear()
-            .env("LC_ALL", "C")
-            .args(["-c", &body, "vanelock", action, policy])
-            .output()?
+        bounded_command(
+            Command::new("/bin/sh")
+                .env_clear()
+                .env("LC_ALL", "C")
+                .args(["-c", &body, "vanelock", action, policy, &expires]),
+        )?
     } else {
         let command = format!(
             r#"on run argv
-return do shell script "/bin/sh -c " & quoted form of (item 1 of argv) & " vanelock {action} {policy}" with administrator privileges
+return do shell script "/bin/sh -c " & quoted form of (item 1 of argv) & " vanelock {action} {policy} {expires}" with administrator privileges
 end run"#
         );
-        Command::new("/usr/bin/osascript")
-            .args(["-e", &command, &body])
-            .output()?
+        bounded_command(Command::new("/usr/bin/osascript").args(["-e", &command, &body]))?
     };
     ensure!(
         out.status.success(),
@@ -91,10 +105,7 @@ fn permission_denied(stderr: &str) -> bool {
 fn pf(args: &[&str]) -> Result<String> {
     use std::sync::atomic::Ordering;
     LAST_PF_PERMISSION_DENIED.store(false, Ordering::Relaxed);
-    let out = Command::new("/sbin/pfctl")
-        .env("LC_ALL", "C")
-        .args(args)
-        .output()?;
+    let out = bounded_command(Command::new("/sbin/pfctl").env("LC_ALL", "C").args(args))?;
     if !out.status.success() {
         let detail = String::from_utf8_lossy(&out.stderr).trim().to_owned();
         LAST_PF_PERMISSION_DENIED.store(permission_denied(&detail), Ordering::Relaxed);
@@ -133,9 +144,11 @@ fn stateless_policy(rules: &str) -> bool {
     }
     seen_pass
 }
-fn kernel() -> Result<String> {
+fn kernel_with_binding(require_live: bool) -> Result<String> {
     ensure!(records_intact(), "PF 保护记录不完整或不属于本次启动");
-    if mode()? == FirewallState::ArmedVerified {
+    if mode()? == FirewallState::ArmedVerified
+        && (require_live || saved_interface_currently_present())
+    {
         ensure!(
             binding_identity_matches(),
             "PF 绑定网卡身份无法确认，请重新绑定或解锁重建"
@@ -144,9 +157,11 @@ fn kernel() -> Result<String> {
     let rules = pf(&["-a", "com.vanelock", "-sr"])?;
     ensure!(
         pf(&["-s", "info"])?.contains("Status: Enabled")
-            && pf(&["-sr"])?.contains("anchor \"com.vanelock\"")
+            && safe_anchor_position(&pf(&["-sr"])?)
+            && installed_tun_matches(&rules, &read("vanelock.anchor.conf")?)
             && stateless_policy(&rules)
-            && rules.trim() == read("kernel.rules")?,
+            && rules.trim() == read("kernel.rules")?
+            && physical_lan_table_matches(&pf(&["-a", "com.vanelock", "-t", "lan", "-T", "show"])?),
         "PF 规则不匹配"
     );
     Ok(rules)
@@ -154,6 +169,13 @@ fn kernel() -> Result<String> {
 impl MacPfFirewallDriver {
     fn apply(&self, c: &FirewallArmConfig, hard: bool) -> Result<FirewallState> {
         let rules = render_macos_pf_anchor_rules(c, hard)?;
+        if !hard {
+            ensure!(
+                c.expected_tun_identity.is_some()
+                    && tun_identity(&c.tun_device) == c.expected_tun_identity,
+                "TUN 身份与检测报告不一致，请重新检测"
+            );
+        }
         if !hard {
             ensure!(
                 interface_index(&c.tun_device).is_some(),
@@ -164,10 +186,16 @@ impl MacPfFirewallDriver {
         if keep && unsafe { libc::geteuid() } != 0 {
             write_rescue_file()?;
         }
-        elevated(if hard { "hard_blocked" } else { "armed" }, keep, &rules)?;
+        elevated(
+            if hard { "hard_blocked" } else { "armed" },
+            keep,
+            &rules,
+            c.expected_tun_identity,
+        )?;
         if !hard {
             ensure!(
-                binding_identity_matches(),
+                binding_identity_matches()
+                    && tun_identity(&c.tun_device) == c.expected_tun_identity,
                 "TUN 身份在安装期间改变，保护规则已保留，请重新绑定"
             );
         }
@@ -182,6 +210,9 @@ impl FirewallDriver for MacPfFirewallDriver {
     fn driver_name(&self) -> &'static str {
         "macOS pf (com.vanelock)"
     }
+    fn has_protection_records(&self) -> bool {
+        has_local_records()
+    }
     fn inspect_status(&self) -> FirewallState {
         let dir = Path::new(DIR);
         if !dir.join("mode.state").exists() {
@@ -189,11 +220,7 @@ impl FirewallDriver for MacPfFirewallDriver {
                 return FirewallState::RecoveryFailed;
             }
             return match (pf(&["-a", "com.vanelock", "-sr"]), pf(&["-sr"])) {
-                (Ok(rules), Ok(main))
-                    if rules.trim().is_empty() && !main.contains("anchor \"com.vanelock\"") =>
-                {
-                    FirewallState::Disabled
-                }
+                (Ok(rules), Ok(_main)) if rules.trim().is_empty() => FirewallState::Disabled,
                 (Err(anchor), Err(main))
                     if is_permission_denied(&anchor) && is_permission_denied(&main) =>
                 {
@@ -215,7 +242,6 @@ impl FirewallDriver for MacPfFirewallDriver {
         if !binding_boot_matches(saved_boot.as_deref(), boot.as_deref()) {
             if !Path::new(PLIST).exists()
                 && pf(&["-a", "com.vanelock", "-sr"]).is_ok_and(|rules| rules.trim().is_empty())
-                && pf(&["-sr"]).is_ok_and(|main| !main.contains("anchor \"com.vanelock\""))
             {
                 return FirewallState::Disabled;
             }
@@ -227,7 +253,7 @@ impl FirewallDriver for MacPfFirewallDriver {
         if mode().ok() == Some(FirewallState::ArmedVerified) && !binding_identity_matches() {
             return FirewallState::ResidualArmed;
         }
-        match kernel() {
+        match kernel_with_binding(true) {
             Ok(_) => mode().unwrap_or(FirewallState::RecoveryFailed),
             Err(error) if is_permission_denied(&error) => {
                 residual_status(read("mode.state").ok().as_deref())
@@ -274,7 +300,7 @@ impl FirewallDriver for MacPfFirewallDriver {
         self.apply(&FirewallArmConfig::emergency(p), true)
     }
     fn disarm(&self) -> Result<FirewallState> {
-        elevated("clear", false, "")?;
+        elevated("clear", false, "", None)?;
         ensure!(
             self.inspect_status() == FirewallState::Disabled,
             "PF 撤防后仍有残留"
@@ -287,9 +313,9 @@ impl FirewallDriver for MacPfFirewallDriver {
     }
     fn verify_kernel_rules(&self) -> Result<String> {
         ensure!(records_intact(), "PF 保护记录不完整或不属于本次启动");
-        let rules = match kernel() {
+        let rules = match kernel_with_binding(true) {
             Err(e) if is_permission_denied(&e) && unsafe { libc::geteuid() } != 0 => {
-                elevated("verify", false, "")?
+                elevated("verify", false, "", None)?
             }
             result => result?,
         };
@@ -300,23 +326,44 @@ impl FirewallDriver for MacPfFirewallDriver {
                 "PF 绑定网卡身份无法确认，请重新绑定或解锁重建"
             );
         }
-        let lan = if rules.contains("<lan>") {
+        let config = read("vanelock.anchor.conf")?;
+        let lan = if config
+            .lines()
+            .any(|line| line.starts_with("pass out quick to <lan>"))
+        {
             "允许，阻止私网 DNS 53/853"
         } else {
             "关闭"
         };
-        let config = read("vanelock.anchor.conf")?;
         let dns = company_dns_summary(&config);
         let tun = parse_bound_tun(&config).unwrap_or_else(|| "关闭".to_owned());
         Ok(format!(
             "com.vanelock · TUN {tun} · LAN {lan} · DNS 例外 {dns}\n{rules}"
         ))
     }
+    fn verify_offline_kernel_rules(&self) -> Result<String> {
+        let rules = match kernel_with_binding(false) {
+            Err(e) if is_permission_denied(&e) && unsafe { libc::geteuid() } != 0 => {
+                elevated("verify", false, "", None)
+            }
+            result => result,
+        }?;
+        ensure!(records_intact(), "PF 保护事务尚未完成");
+        ensure!(
+            !saved_interface_currently_present() || binding_identity_matches(),
+            "TUN 名称已被不同身份复用"
+        );
+        Ok(rules)
+    }
+    fn verify_offline_kernel_rules_passive(&self) -> Result<String> {
+        // Deliberately do not fall back to elevated(): postflight cannot prompt.
+        kernel_with_binding(false)
+    }
     fn offline_rescue_commands(&self) -> Vec<String> {
         vec![
             format!("sudo rm -f '{PLIST}'"),
             format!(
-                "if [ -f '{DIR}/manage.sh' ]; then sudo /bin/sh '{DIR}/manage.sh' clear; else sudo pfctl -a com.vanelock -F all && sudo pfctl -f /etc/pf.conf; fi"
+                "if [ -f '{DIR}/manage.sh' ]; then sudo /bin/sh '{DIR}/manage.sh' clear; else sudo pfctl -a com.vanelock -F all; fi"
             ),
         ]
     }
@@ -362,6 +409,7 @@ fn has_local_records() -> bool {
             "vanelock.anchor.conf",
             "pf.wrapper.conf",
             "manage.sh",
+            "transaction.pending",
         ]
         .iter()
         .any(|name| Path::new(DIR).join(name).symlink_metadata().is_ok())
@@ -371,15 +419,58 @@ pub(crate) fn service_can_uninstall() -> Result<()> {
         unsafe { libc::geteuid() } == 0,
         "服务卸载检查需要管理员权限"
     );
-    ensure!(!has_local_records(), "保护记录仍存在，请先解锁并撤防");
+    // Only a privileged kernel read can authorize deleting stale bookkeeping.
     ensure!(
         pf(&["-a", "com.vanelock", "-sr"])?.trim().is_empty(),
         "PF 保护规则仍存在"
     );
+    ensure!(!Path::new(PLIST).exists(), "重启保护仍存在，请先撤防");
+    let names = [
+        "mode.state",
+        "pf.token",
+        "boot.id",
+        "binding.boot.id",
+        "tun.index",
+        "kernel.rules",
+        "vanelock.anchor.conf",
+        "pf.wrapper.conf",
+        "manage.sh",
+        "transaction.pending",
+    ];
+    for name in names {
+        match Path::new(DIR).join(name).symlink_metadata() {
+            Ok(meta) => ensure!(
+                meta.is_file() && !meta.file_type().is_symlink(),
+                "保护记录类型异常，已保留"
+            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    if binding_boot_matches(
+        read("boot.id").ok().as_deref(),
+        current_boot_id().as_deref(),
+    ) {
+        if let Ok(token) = read("pf.token") {
+            ensure!(
+                !token.is_empty() && token.bytes().all(|b| b.is_ascii_digit()),
+                "PF 引用记录无效，已保留"
+            );
+            pf(&["-X", &token])?;
+        }
+    }
+    for name in names {
+        match fs::remove_file(Path::new(DIR).join(name)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
     ensure!(
-        !pf(&["-sr"])?.contains("anchor \"com.vanelock\""),
-        "PF 保护入口仍存在"
+        pf(&["-a", "com.vanelock", "-sr"])?.trim().is_empty(),
+        "PF 保护规则仍存在"
     );
+
     Ok(())
 }
 fn records_intact() -> bool {
@@ -399,6 +490,9 @@ fn records_intact() -> bool {
     })
 }
 fn records_intact_with(current_boot: Option<&str>, get: impl Fn(&str) -> Option<String>) -> bool {
+    if get("transaction.pending").is_some() {
+        return false;
+    }
     let Some(mode) = get("mode.state") else {
         return false;
     };
@@ -517,7 +611,7 @@ mod tests {
     }
 }
 
-fn interface_index(device: &str) -> Option<u32> {
+pub(super) fn interface_index(device: &str) -> Option<u32> {
     use std::ffi::CString;
     unsafe extern "C" {
         fn if_nametoindex(name: *const std::ffi::c_char) -> u32;
@@ -591,10 +685,9 @@ fn current_boot_id() -> Option<String> {
     if let Some(boot) = BOOT.get() {
         return Some(boot.clone());
     }
-    let out = Command::new("/usr/sbin/sysctl")
-        .args(["-n", "kern.bootsessionuuid"])
-        .output()
-        .ok()?;
+    let out =
+        bounded_command(Command::new("/usr/sbin/sysctl").args(["-n", "kern.bootsessionuuid"]))
+            .ok()?;
     if !out.status.success() {
         return None;
     }
@@ -714,5 +807,159 @@ mod record_tests {
                 "{key}={bad}"
             );
         }
+    }
+}
+
+fn safe_anchor_position(main: &str) -> bool {
+    main.lines()
+        .find(|line| !line.trim().is_empty())
+        .is_some_and(|line| {
+            matches!(
+                line.trim(),
+                "anchor \"com.vanelock\"" | "anchor \"com.vanelock\" all"
+            )
+        })
+}
+fn installed_tun_matches(kernel: &str, source: &str) -> bool {
+    // Kernel output may add "all" defaults, but its interface must equal the saved policy.
+    let expected = parse_bound_tun(source);
+    let actual: Vec<_> = kernel
+        .lines()
+        .filter_map(|line| {
+            let words: Vec<_> = line.split_whitespace().collect();
+            (words.len() >= 4
+                && words[..3] == ["pass", "quick", "on"]
+                && words[3].starts_with("utun"))
+            .then(|| words[3].to_owned())
+        })
+        .collect();
+    match expected {
+        Some(dev) => actual == [dev],
+        None => actual.is_empty(),
+    }
+}
+
+#[cfg(test)]
+mod transaction_tests {
+    use super::*;
+    #[test]
+    fn policy_snapshot_cannot_hide_a_different_tun_or_an_earlier_bypass() {
+        assert!(installed_tun_matches(
+            "pass quick on utun42 all no state",
+            "pass quick on utun42 all no state"
+        ));
+        assert!(!installed_tun_matches(
+            "pass quick on utun43 all no state",
+            "pass quick on utun42 all no state"
+        ));
+        assert!(!installed_tun_matches(
+            "pass quick on utun42 all no state",
+            "block out all"
+        ));
+        assert!(safe_anchor_position(
+            "anchor \"com.vanelock\" all\nanchor \"system/*\" all"
+        ));
+        assert!(!safe_anchor_position("anchor \"comXvanelock\" all"));
+        assert!(!safe_anchor_position("anchor \"com.vanelock\" out"));
+        assert!(!safe_anchor_position(
+            "pass out quick all\nanchor \"com.vanelock\" all"
+        ));
+        assert!(!safe_anchor_position(
+            "anchor \"other/*\" all\nanchor \"com.vanelock\" all"
+        ));
+        assert!(!records_intact_with(Some("boot-a"), |key| (key
+            == "transaction.pending")
+            .then(|| "pending".into())));
+    }
+}
+
+fn saved_interface_currently_present() -> bool {
+    read("vanelock.anchor.conf")
+        .ok()
+        .and_then(|s| parse_bound_tun(&s))
+        .and_then(|dev| interface_index(&dev))
+        .is_some()
+}
+
+fn normalized_networks(text: &str) -> Option<std::collections::BTreeSet<String>> {
+    use std::net::IpAddr;
+    text.lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            let entry = line.trim();
+            let (address, prefix) = entry
+                .split_once('/')
+                .map_or((entry, None), |(a, p)| (a, Some(p)));
+            match address.parse::<IpAddr>().ok()? {
+                IpAddr::V4(ip) => {
+                    let prefix = prefix.map_or(Some(32), |s| s.parse::<u32>().ok())?;
+                    if prefix > 32 {
+                        return None;
+                    }
+                    let mask = if prefix == 0 {
+                        0
+                    } else {
+                        u32::MAX << (32 - prefix)
+                    };
+                    Some(format!(
+                        "{}/{}",
+                        std::net::Ipv4Addr::from(u32::from(ip) & mask),
+                        prefix
+                    ))
+                }
+                IpAddr::V6(ip) => {
+                    let prefix = prefix.map_or(Some(128), |s| s.parse::<u32>().ok())?;
+                    if prefix > 128 {
+                        return None;
+                    }
+                    let mask = if prefix == 0 {
+                        0
+                    } else {
+                        u128::MAX << (128 - prefix)
+                    };
+                    Some(format!(
+                        "{}/{}",
+                        std::net::Ipv6Addr::from(u128::from(ip) & mask),
+                        prefix
+                    ))
+                }
+            }
+        })
+        .collect()
+}
+
+fn physical_lan_table_matches(members: &str) -> bool {
+    // LAN is compiled into the application. Mutable source/snapshot files never
+    // define the expected table addresses for either online or offline checks.
+    let expected = normalized_networks(&LAN.join("\n"));
+    normalized_networks(members).is_some_and(|actual| Some(actual) == expected)
+}
+
+#[cfg(test)]
+mod lan_table_tests {
+    use super::*;
+    #[test]
+    fn physical_lan_table_uses_canonical_addresses_and_exact_compiled_members() {
+        assert!(physical_lan_table_matches(&LAN.join("\n")));
+        let expanded = LAN
+            .join("\n")
+            .replace("fc00::/7", "FC00:0000:0000:0000:0000:0000:0000:0000/7");
+        assert!(physical_lan_table_matches(&expanded));
+        assert!(physical_lan_table_matches(&format!(
+            "  {}\n",
+            expanded.replace("\n", "\n  ")
+        )));
+        assert!(!physical_lan_table_matches(
+            &LAN.join("\n").replace("10.0.0.0/8", "11.0.0.0/8")
+        ));
+        assert!(!physical_lan_table_matches(&format!(
+            "{}\n0.0.0.0/0",
+            LAN.join("\n")
+        )));
+        assert!(!physical_lan_table_matches(&format!(
+            "{}\ninvalid",
+            LAN.join("\n")
+        )));
+        assert!(!physical_lan_table_matches(""));
     }
 }

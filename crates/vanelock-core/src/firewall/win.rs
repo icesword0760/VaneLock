@@ -95,9 +95,25 @@ impl Drop for Engine {
     }
 }
 impl Engine {
+    fn session() -> Result<FWPM_SESSION0> {
+        ensure_command_deadline()?;
+        let remaining = COMMAND_DEADLINE
+            .with(|slot| slot.get())
+            .map(|limit| {
+                limit
+                    .saturating_duration_since(std::time::Instant::now())
+                    .as_millis()
+            })
+            .unwrap_or(5000)
+            .clamp(1, 5000) as u32;
+        Ok(FWPM_SESSION0 {
+            txnWaitTimeoutInMSec: remaining,
+            ..Default::default()
+        })
+    }
     fn open_if_permitted() -> Result<Option<Self>> {
         let mut h = null_mut();
-        let code = unsafe { FwpmEngineOpen0(null(), 10, null(), null(), &mut h) };
+        let code = unsafe { FwpmEngineOpen0(null(), 10, null(), &Self::session()?, &mut h) };
         if is_access_denied(code) {
             return Ok(None);
         }
@@ -107,14 +123,23 @@ impl Engine {
     fn open() -> Result<Self> {
         let mut h = null_mut();
         unsafe {
-            check(FwpmEngineOpen0(null(), 10, null(), null(), &mut h))?;
+            check(FwpmEngineOpen0(
+                null(),
+                10,
+                null(),
+                &Self::session()?,
+                &mut h,
+            ))?;
         }
         Ok(Self(h))
     }
     fn transaction(&self, op: impl FnOnce() -> Result<()>) -> Result<()> {
         unsafe {
+            ensure_command_deadline()?;
             check(FwpmTransactionBegin0(self.0, 0))?;
-            let result = op().and_then(|_| check(FwpmTransactionCommit0(self.0)));
+            let result = op()
+                .and_then(|_| ensure_command_deadline())
+                .and_then(|_| check(FwpmTransactionCommit0(self.0)));
             if result.is_err() {
                 FwpmTransactionAbort0(self.0);
             }
@@ -150,12 +175,15 @@ impl Engine {
     }
     fn clear(&self) -> Result<()> {
         let mut ids = vec![];
+        ensure_command_deadline()?;
         self.filters(|f| {
             ids.push(f.filterId);
             Ok(())
         })?;
         unsafe {
+            ensure_command_deadline()?;
             for id in ids {
+                ensure_command_deadline()?;
                 check(FwpmFilterDeleteById0(self.0, id))?;
             }
             let code = FwpmSubLayerDeleteByKey0(self.0, &VANELOCK_WFP_SUBLAYER_GUID);
@@ -202,10 +230,12 @@ impl Engine {
             sub.flags = FWPM_SUBLAYER_FLAG_PERSISTENT;
         }
         unsafe {
+            ensure_command_deadline()?;
             check(FwpmProviderAdd0(self.0, &provider, null_mut()))?;
             check(FwpmSubLayerAdd0(self.0, &sub, null_mut()))?;
         }
         for rule in &plan.filters {
+            ensure_command_deadline()?;
             let mut weight = rule.weight;
             let mut filter = FWPM_FILTER0 {
                 providerKey: &mut provider.providerKey,
@@ -330,6 +360,9 @@ impl Engine {
         }
     }
     fn inspect(&self) -> Result<(FirewallState, String)> {
+        self.inspect_policy(true)
+    }
+    fn inspect_policy(&self, require_live: bool) -> Result<(FirewallState, String)> {
         unsafe {
             let mut provider = Owned(null_mut());
             let mut sub = Owned(null_mut());
@@ -394,25 +427,32 @@ impl Engine {
                         f.numFilterConditions as usize,
                     );
                     if let Destination::Interface(dev) = &expected[idx].destination {
-                        let mut live_luid = NET_LUID_LH::default();
-                        check(ConvertInterfaceAliasToLuid(
-                            wide(dev).as_ptr(),
-                            &mut live_luid,
-                        ))?;
-                        let binding = conditions
-                            .iter()
-                            .find(|condition| {
-                                same(condition.fieldKey, FWPM_CONDITION_IP_LOCAL_INTERFACE)
-                            })
-                            .context("WFP 缺少 TUN 绑定")?;
-                        ensure!(
-                            binding.conditionValue.r#type == FWP_UINT64
-                                && !binding.conditionValue.Anonymous.uint64.is_null()
-                                && *binding.conditionValue.Anonymous.uint64 == live_luid.Value,
-                            "WFP 绑定的 TUN 身份已变化，请重新绑定或解锁重建"
-                        );
+                        if require_live || interface_luid(dev).is_some() {
+                            let mut live_luid = NET_LUID_LH::default();
+                            check(ConvertInterfaceAliasToLuid(
+                                wide(dev).as_ptr(),
+                                &mut live_luid,
+                            ))?;
+                            let binding = conditions
+                                .iter()
+                                .find(|condition| {
+                                    same(condition.fieldKey, FWPM_CONDITION_IP_LOCAL_INTERFACE)
+                                })
+                                .context("WFP 缺少 TUN 绑定")?;
+                            ensure!(
+                                binding.conditionValue.r#type == FWP_UINT64
+                                    && !binding.conditionValue.Anonymous.uint64.is_null()
+                                    && *binding.conditionValue.Anonymous.uint64 == live_luid.Value,
+                                "WFP 绑定的 TUN 身份已变化，请重新绑定或解锁重建"
+                            );
+                        }
                     }
                     let actual = condition_bytes(conditions)?;
+                    ensure!(
+                        actual
+                            == expected_condition_bytes(&expected[idx], c.expected_tun_identity)?,
+                        "WFP 条件偏离预期策略"
+                    );
                     ensure!(
                         actual
                             == std::slice::from_raw_parts(
@@ -436,7 +476,7 @@ impl Engine {
                     "Windows WFP · VaneLock Sublayer · {count} 条 · TUN {} · LAN {} · DNS {}",
                     if hard { "关闭" } else { &c.tun_device },
                     if c.prefs.allow_lan { "开" } else { "关" },
-                    if !c.prefs.allow_lan || c.prefs.company_dns.is_empty() {
+                    if hard || !c.prefs.allow_lan || c.prefs.company_dns.is_empty() {
                         "无例外"
                     } else {
                         &c.prefs.company_dns
@@ -530,6 +570,13 @@ fn action(r: &WfpFilter) -> u32 {
 }
 impl WinWfpFirewallDriver {
     fn apply(&self, c: &FirewallArmConfig, hard: bool) -> Result<FirewallState> {
+        if !hard {
+            ensure!(
+                c.expected_tun_identity.is_some()
+                    && interface_luid(&c.tun_device) == c.expected_tun_identity,
+                "TUN 身份与检测报告不一致"
+            );
+        }
         let plan = build_windows_wfp_plan(c, hard)?;
         let e = Engine::open()?;
         let expected = if hard {
@@ -552,18 +599,31 @@ impl WinWfpFirewallDriver {
                 _ => Some("unknown".into()),
             });
         // Save possible-residual evidence before the transaction can commit.
+        ensure_command_deadline()?;
         write_marker(if hard { "hard_blocked" } else { "armed" })?;
         let result = execute_firewall_update(
-            || unsafe { check(FwpmTransactionBegin0(e.0, 0)) },
+            || unsafe {
+                ensure_command_deadline()?;
+                check(FwpmTransactionBegin0(e.0, 0))
+            },
             || {
                 e.clear()?;
                 e.install(c, hard, &plan)
             },
             || {
                 ensure!(e.inspect()?.0 == expected, "WFP 内核核验失败");
+                if !hard {
+                    ensure!(
+                        interface_luid(&c.tun_device) == c.expected_tun_identity,
+                        "TUN 身份在安装期间改变"
+                    );
+                }
                 Ok(())
             },
-            || unsafe { check(FwpmTransactionCommit0(e.0)) },
+            || unsafe {
+                ensure_command_deadline()?;
+                check(FwpmTransactionCommit0(e.0))
+            },
             || unsafe {
                 FwpmTransactionAbort0(e.0);
             },
@@ -588,6 +648,9 @@ impl WinWfpFirewallDriver {
 impl FirewallDriver for WinWfpFirewallDriver {
     fn driver_name(&self) -> &'static str {
         "Windows WFP"
+    }
+    fn has_protection_records(&self) -> bool {
+        read_marker().is_some()
     }
     fn inspect_status(&self) -> FirewallState {
         // Access denied cannot distinguish an absent policy from a persistent policy.
@@ -644,6 +707,11 @@ impl FirewallDriver for WinWfpFirewallDriver {
         ensure!(state != FirewallState::Disabled, "未武装");
         Ok(s)
     }
+    fn verify_offline_kernel_rules(&self) -> Result<String> {
+        let (state, summary) = Engine::open()?.inspect_policy(false)?;
+        ensure!(state != FirewallState::Disabled, "未武装");
+        Ok(summary)
+    }
     fn offline_rescue_commands(&self) -> Vec<String> {
         let exe = std::env::current_exe().unwrap_or_else(|_| "VaneLock.exe".into());
         vec![format!("$p = Start-Process -Verb RunAs -Wait -PassThru -FilePath '{}' -ArgumentList '--clear-firewall'\nif ($p.ExitCode -ne 0) {{ throw 'WFP 撤防失败' }}",exe.display().to_string().replace('\'',"''"))]
@@ -675,5 +743,151 @@ mod tests {
             residual_status(Some("hard_blocked")),
             FirewallState::ResidualHardBlocked
         );
+    }
+}
+
+pub(super) fn interface_luid(name: &str) -> Option<u64> {
+    let mut luid = NET_LUID_LH::default();
+    (unsafe { ConvertInterfaceAliasToLuid(wide(name).as_ptr(), &mut luid) } == 0)
+        .then(|| unsafe { luid.Value })
+}
+/// Derive expected typed values from the policy, independently of filter construction
+/// and its providerData copy. No live alias lookup is needed for an offline drill.
+fn expected_condition_bytes(rule: &WfpFilter, identity: Option<u64>) -> Result<Vec<u8>> {
+    let mut fields = Vec::<Vec<u8>>::new();
+    let mut add = |key: GUID, ty: i32, value: Vec<u8>| {
+        let mut bytes = key.data1.to_le_bytes().to_vec();
+        bytes.extend(key.data2.to_le_bytes());
+        bytes.extend(key.data3.to_le_bytes());
+        bytes.extend(key.data4);
+        bytes.extend(ty.to_le_bytes());
+        bytes.extend(value);
+        fields.push(bytes);
+    };
+    match &rule.destination {
+        Destination::Network(cidr) => {
+            let (ip, prefix) = cidr.split_once('/').context("缺少地址前缀")?;
+            if rule.v6 {
+                let mut value = ip.parse::<std::net::Ipv6Addr>()?.octets().to_vec();
+                value.push(prefix.parse::<u8>()?);
+                add(FWPM_CONDITION_IP_REMOTE_ADDRESS, FWP_V6_ADDR_MASK, value);
+            } else {
+                let bits = prefix.parse::<u32>()?;
+                ensure!(bits <= 32, "无效前缀");
+                let mut value = u32::from(ip.parse::<Ipv4Addr>()?).to_le_bytes().to_vec();
+                value.extend(
+                    (if bits == 0 {
+                        0
+                    } else {
+                        u32::MAX << (32 - bits)
+                    })
+                    .to_le_bytes(),
+                );
+                add(FWPM_CONDITION_IP_REMOTE_ADDRESS, FWP_V4_ADDR_MASK, value);
+            }
+        }
+        Destination::Interface(_) => add(
+            FWPM_CONDITION_IP_LOCAL_INTERFACE,
+            FWP_UINT64,
+            identity
+                .context("旧规则没有可独立核验的 TUN 身份，请重绑")?
+                .to_le_bytes()
+                .to_vec(),
+        ),
+        Destination::App(path) => unsafe {
+            let mut app = Owned(null_mut());
+            check(FwpmGetAppIdFromFileName0(wide(path).as_ptr(), &mut app.0))?;
+            let blob = &*app.0;
+            ensure!(blob.size > 0 && !blob.data.is_null(), "无效 AppID");
+            add(
+                FWPM_CONDITION_ALE_APP_ID,
+                FWP_BYTE_BLOB_TYPE,
+                std::slice::from_raw_parts(blob.data, blob.size as usize).to_vec(),
+            );
+        },
+        Destination::Any => {}
+    }
+    if let Some(port) = rule.port {
+        add(
+            FWPM_CONDITION_IP_REMOTE_PORT,
+            FWP_UINT16,
+            port.to_le_bytes().to_vec(),
+        );
+    }
+    if let Some(protocol) = rule.protocol {
+        add(FWPM_CONDITION_IP_PROTOCOL, FWP_UINT8, vec![protocol]);
+    }
+    fields.sort();
+    Ok(fields.concat())
+}
+pub(crate) fn cleanup_stale_records() -> Result<()> {
+    ensure!(
+        Engine::open()?.inspect_policy(false)?.0 == FirewallState::Disabled,
+        "WFP 保护仍存在，请先撤防"
+    );
+    remove_marker()
+}
+
+#[cfg(test)]
+mod policy_condition_tests {
+    use super::*;
+    #[test]
+    fn independent_policy_values_reject_matching_but_wrong_encoder_copy() {
+        let rule = WfpFilter {
+            weight: 99,
+            permit: false,
+            v6: false,
+            destination: Destination::Network("10.0.0.0/8".into()),
+            port: Some(853),
+            protocol: Some(17),
+        };
+        let mut address = FWP_V4_ADDR_AND_MASK {
+            addr: u32::from(Ipv4Addr::new(10, 0, 0, 0)),
+            mask: 0xff000000,
+        };
+        let mut conditions = [
+            FWPM_FILTER_CONDITION0 {
+                fieldKey: FWPM_CONDITION_IP_REMOTE_ADDRESS,
+                matchType: FWP_MATCH_EQUAL,
+                conditionValue: FWP_CONDITION_VALUE0 {
+                    r#type: FWP_V4_ADDR_MASK,
+                    Anonymous: FWP_CONDITION_VALUE0_0 {
+                        v4AddrMask: &mut address,
+                    },
+                },
+            },
+            FWPM_FILTER_CONDITION0 {
+                fieldKey: FWPM_CONDITION_IP_REMOTE_PORT,
+                matchType: FWP_MATCH_EQUAL,
+                conditionValue: FWP_CONDITION_VALUE0 {
+                    r#type: FWP_UINT16,
+                    Anonymous: FWP_CONDITION_VALUE0_0 { uint16: 853 },
+                },
+            },
+            FWPM_FILTER_CONDITION0 {
+                fieldKey: FWPM_CONDITION_IP_PROTOCOL,
+                matchType: FWP_MATCH_EQUAL,
+                conditionValue: FWP_CONDITION_VALUE0 {
+                    r#type: FWP_UINT8,
+                    Anonymous: FWP_CONDITION_VALUE0_0 { uint8: 17 },
+                },
+            },
+        ];
+        let expected = expected_condition_bytes(&rule, None).unwrap();
+        assert_eq!(unsafe { condition_bytes(&conditions).unwrap() }, expected);
+        conditions[1].conditionValue.Anonymous.uint16 = 854;
+        let wrong_encoder_copy = unsafe { condition_bytes(&conditions).unwrap() };
+        assert_ne!(wrong_encoder_copy, expected);
+        conditions.reverse();
+        assert_eq!(
+            unsafe { condition_bytes(&conditions).unwrap() },
+            wrong_encoder_copy
+        );
+        let interface = WfpFilter {
+            destination: Destination::Interface("Tunnel".into()),
+            ..rule
+        };
+        assert!(expected_condition_bytes(&interface, None).is_err());
+        assert!(expected_condition_bytes(&interface, Some(42)).is_ok());
     }
 }

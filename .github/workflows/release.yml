@@ -7,20 +7,55 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.4.4)"
+        description: "Release tag (e.g. v0.5.0)"
         required: true
-        default: "v0.4.4"
+        default: "v0.5.0"
 
 permissions:
   contents: write
 
 jobs:
+  resolve:
+    name: Resolve immutable release source
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.source.outputs.tag }}
+      commit: ${{ steps.source.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ inputs.tag || github.ref }}
+      - name: Verify tag, commit and source versions
+        id: source
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          TAG="${INPUT_TAG:-${GITHUB_REF#refs/tags/}}"
+          COMMIT="$(python3 scripts/verify-release.py "$TAG")"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "commit=$COMMIT" >> "$GITHUB_OUTPUT"
+
   build-macos:
     name: Build (macOS arm64 + x64)
+    needs: resolve
     runs-on: macos-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.commit }}
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Verify immutable release source
+        env:
+          RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+          RELEASE_COMMIT: ${{ needs.resolve.outputs.commit }}
+        run: python scripts/verify-release.py "$RELEASE_TAG" --commit "$RELEASE_COMMIT"
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -58,10 +93,24 @@ jobs:
           APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
           APPLE_API_KEY_PATH: ${{ secrets.APPLE_API_KEY_PATH }}
         run: |
+          bash scripts/sign-release-dmg.sh --check
           if [ -z "${APPLE_CERTIFICATE:-}" ]; then
             unset APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID APPLE_API_KEY APPLE_API_ISSUER APPLE_API_KEY_PATH
           fi
           pnpm tauri build --bundles app,dmg --target aarch64-apple-darwin
+
+      - name: Sign and notarize Apple Silicon DMG container when configured
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY_PATH: ${{ secrets.APPLE_API_KEY_PATH }}
+        run: bash scripts/sign-release-dmg.sh target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
 
       - name: Verify Apple Silicon DMG sidecar & signature
         env:
@@ -80,10 +129,24 @@ jobs:
           APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
           APPLE_API_KEY_PATH: ${{ secrets.APPLE_API_KEY_PATH }}
         run: |
+          bash scripts/sign-release-dmg.sh --check
           if [ -z "${APPLE_CERTIFICATE:-}" ]; then
             unset APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID APPLE_API_KEY APPLE_API_ISSUER APPLE_API_KEY_PATH
           fi
           pnpm tauri build --bundles app,dmg --target x86_64-apple-darwin
+
+      - name: Sign and notarize Intel DMG container when configured
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY_PATH: ${{ secrets.APPLE_API_KEY_PATH }}
+        run: bash scripts/sign-release-dmg.sh target/x86_64-apple-darwin/release/bundle/dmg/*.dmg
 
       - name: Verify Intel DMG sidecar & signature
         env:
@@ -97,14 +160,30 @@ jobs:
           path: |
             target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
             target/x86_64-apple-darwin/release/bundle/dmg/*.dmg
+            target/aarch64-apple-darwin/release/bundle/dmg/verification-*.json
+            target/x86_64-apple-darwin/release/bundle/dmg/verification-*.json
           if-no-files-found: error
 
   build-windows:
     name: Build (Windows x64)
+    needs: resolve
     runs-on: windows-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.commit }}
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Verify immutable release source
+        env:
+          RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+          RELEASE_COMMIT: ${{ needs.resolve.outputs.commit }}
+        run: python scripts/verify-release.py $env:RELEASE_TAG --commit $env:RELEASE_COMMIT
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -147,124 +226,72 @@ jobs:
           if-no-files-found: error
 
   publish:
-    name: Publish GitHub Release
-    needs: [build-macos, build-windows]
+    name: Publish verified GitHub Release
+    needs: [resolve, build-macos, build-windows]
     runs-on: ubuntu-latest
     steps:
-      - name: Download all build artifacts
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.commit }}
+          fetch-depth: 0
+
+      - name: Download build artifacts
         uses: actions/download-artifact@v4
         with:
           path: release-assets
           merge-multiple: true
 
-      - name: Resolve release tag
-        id: tag
+      - name: Verify source and assemble exact release assets
         env:
-          INPUT_TAG: ${{ inputs.tag }}
-        run: |
-          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
-            echo "name=${GITHUB_REF#refs/tags/}" >> "$GITHUB_OUTPUT"
-          else
-            echo "name=${INPUT_TAG}" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Flatten release assets, compute SHA256SUMS.txt & generate latest.json
-        env:
-          RELEASE_TAG: ${{ steps.tag.outputs.name }}
+          RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+          RELEASE_COMMIT: ${{ needs.resolve.outputs.commit }}
           REPO: ${{ github.repository }}
         run: |
-          mkdir -p dist-release
-          find release-assets -type f \( -name "*.dmg" -o -name "*.exe" -o -name "*.msi" \) -exec cp {} dist-release/ \;
-          cd dist-release
-          ls -lh
-          sha256sum VaneLock_* > SHA256SUMS.txt
-          python3 - << 'PY'
-          import datetime, hashlib, json, os, pathlib
+          git fetch origin "refs/tags/$RELEASE_TAG:refs/tags/$RELEASE_TAG" --force
+          mkdir dist-release
+          python3 - <<'PYCODE'
+          import pathlib, shutil
+          for path in pathlib.Path("release-assets").rglob("*"):
+              if path.is_file():
+                  destination = pathlib.Path("dist-release") / path.name
+                  if destination.exists():
+                      raise SystemExit("Duplicate release asset filename")
+                  shutil.copyfile(path, destination)
+          PYCODE
+          python3 scripts/verify-release.py "$RELEASE_TAG" --commit "$RELEASE_COMMIT" --assets dist-release --repo "$REPO"
 
-          tag = os.environ["RELEASE_TAG"]
-          version = tag.lstrip("vV")
-          repo = os.environ["REPO"]
-          base = f"https://github.com/{repo}/releases/download/{tag}"
-
-          def asset_entry(pattern_suffix):
-              matches = sorted(pathlib.Path(".").glob(f"*{pattern_suffix}"))
-              if not matches:
-                  return None
-              p = matches[0]
-              h = hashlib.sha256(p.read_bytes()).hexdigest()
-              return {
-                  "fileName": p.name,
-                  "url": f"{base}/{p.name}",
-                  "size": p.stat().st_size,
-                  "sha256": h,
-              }
-
-          targets = {}
-          for key, suffix in [
-              ("macos-aarch64", "_aarch64.dmg"),
-              ("macos-x86_64", "_x64.dmg"),
-              ("windows-x86_64", "_x64-setup.exe"),
-          ]:
-              entry = asset_entry(suffix)
-              if entry:
-                  targets[key] = entry
-
-          manifest = {
-              "version": version,
-              "releaseDate": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-              "releasePageUrl": f"https://github.com/{repo}/releases/tag/{tag}",
-              "notes": [
-                  "修复 macOS 服务模式 IPC 握手报 EINVAL 导致服务明明在运行却显示「服务未运行」的问题（改用非阻塞 poll 截止时间替代 setsockopt SO_RCVTIMEO/SO_SNDTIMEO）",
-                  "macOS 后台服务使用标准 .bundle 目录封装（io.vanelock.service.bundle），并已完成 Apple Developer ID 签名与苹果官方公证，开箱即用无需 xattr",
-                  "硬核模式真实出口偏离锁存为待人工确认状态，保留偏离明细",
-              ],
-              "targets": targets,
-          }
-          pathlib.Path("latest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-          print(pathlib.Path("latest.json").read_text(encoding="utf-8"))
-          PY
-
-      - name: Write release notes
+      - name: Write evidence-based release notes
         env:
-          MACOS_SIGNED: ${{ secrets.APPLE_CERTIFICATE != '' && '1' || '0' }}
+          RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
         run: |
-          if [ "$MACOS_SIGNED" = "1" ]; then
-            MACOS_TIP="- **macOS**：已完成 Apple Developer ID 正式签名与苹果官方公证，下载后直接拖入「应用程序」即可运行（无需 \`xattr -cr\`，支持开箱即用「服务模式」）。"
-          else
-            MACOS_TIP="- **macOS**（未公证构建）：首次打开如遇系统拦截，在终端执行一次 \`xattr -cr /Applications/VaneLock.app\`。"
-          fi
-          cat << EOF > release-notes.md
-          ## VaneLock ${{ steps.tag.outputs.name }}
+          python3 - <<'PYCODE'
+          import json, os, pathlib
+          manifest = json.loads(pathlib.Path("dist-release/latest.json").read_text())
+          notes = "\n".join(manifest["notes"])
+          pathlib.Path("release-notes.md").write_text(f"""## VaneLock {os.environ['RELEASE_TAG']}
 
-          开源本地代理健康监控与底层防裸连工具（**Proxy Health & Kill-Switch**），支持 **macOS（Apple Silicon & Intel）** 与 **Windows（x64）**。
+          {notes}
 
-          ### 本次更新
-          - **修复 macOS 服务模式 IPC 握手失败**：macOS 内核在对端关闭 \`AF_UNIX\` 连接后调用 \`setsockopt(SO_RCVTIMEO)\` 会返回 \`EINVAL\`，导致服务端已完成回复但客户端读取失败并误报「服务未运行」；现已改用非阻塞 \`poll()\` 严格截止时间读写，彻底修复服务模式握手。
-          - **macOS 后台服务标准 \`.bundle\` 封装与苹果官方公证**：后台服务安装为 \`io.vanelock.service.bundle\` 并关联主应用 Bundle ID，主程序、内置服务与 \`.dmg\` 均带 Apple Developer ID 签名与苹果官方公证，下载即用无需 \`xattr -cr\`。
-          - **硬核模式漂移告警锁存**：硬核锁定期间一旦检测到真实出口偏离，停留为黄灯待确认并保留当时偏离明细。
+          更新清单包含且仅包含 macOS Apple Silicon、macOS Intel、Windows x64 三个目标。具体摘要、版本、源提交与验证项目见 verification-macos-*.json。
 
-          ### 安装包说明
-          - **macOS Apple Silicon (M1–M4)**：\`*_aarch64.dmg\`
-          - **macOS Intel**：\`*_x64.dmg\`
-          - **Windows 10 / 11 (x64)**：\`*_x64-setup.exe\`（推荐 NSIS 安装包）或 \`*_x64_en-US.msi\`
-          - **校验与更新清单**：\`SHA256SUMS.txt\`、\`latest.json\`
+          验证不包含用户机器上的特权服务安装、启动、真实防火墙行为或长时间运行，不能据此宣称这些场景已经通过验收。
 
-          ### 首次打开提示
-          ${MACOS_TIP}
-          - **Windows**：如遇 SmartScreen 提示，点击「更多信息」→「仍要运行」；默认按需授权需以管理员启动，或通过一次 UAC 安装服务模式。
-          EOF
+          Windows 提供未签名 NSIS 与 MSI 安装包；安装器中的服务已验证为同源构建产物。安装前可对照 SHA256SUMS.txt。
+          """)
+          PYCODE
 
-      - name: Create or update GitHub Release
+      - name: Create new release without overwriting existing assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+          RELEASE_COMMIT: ${{ needs.resolve.outputs.commit }}
+          REPO: ${{ github.repository }}
         run: |
-          TAG="${{ steps.tag.outputs.name }}"
-          REPO="${{ github.repository }}"
-          if gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then
-            gh release upload "$TAG" -R "$REPO" dist-release/* --clobber
-            gh release edit "$TAG" -R "$REPO" --notes-file release-notes.md
-          else
-            gh release create "$TAG" -R "$REPO" dist-release/* \
-              --title "VaneLock $TAG (macOS & Windows)" \
-              --notes-file release-notes.md
+          if gh release view "$RELEASE_TAG" -R "$REPO" >/dev/null 2>&1; then
+            echo "Release already exists; refusing to overwrite artifacts" >&2
+            exit 1
           fi
+          gh release create "$RELEASE_TAG" -R "$REPO" dist-release/* \
+            --verify-tag --target "$RELEASE_COMMIT" \
+            --title "VaneLock $RELEASE_TAG (macOS & Windows)" \
+            --notes-file release-notes.md

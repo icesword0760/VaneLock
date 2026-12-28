@@ -3674,9 +3674,10 @@ dependencies = [
 
 [[package]]
 name = "vanelock"
-version = "0.4.4"
+version = "0.5.0"
 dependencies = [
  "anyhow",
+ "libc",
  "objc2",
  "objc2-foundation",
  "serde",
@@ -3686,11 +3687,12 @@ dependencies = [
  "tokio",
  "vanelock-core",
  "windows",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "vanelock-core"
-version = "0.4.4"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3709,7 +3711,7 @@ dependencies = [
 
 [[package]]
 name = "vanelock-service"
-version = "0.4.4"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "vanelock-core",

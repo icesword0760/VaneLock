@@ -51,6 +51,9 @@ impl FirewallDriver for MockDriver {
     fn verification_unavailable(&self) -> bool {
         self.unavailable.load(Ordering::Relaxed)
     }
+    fn current_tun_identity(&self, _: &str) -> Option<u64> {
+        Some(self.index.load(Ordering::Relaxed) as u64)
+    }
     fn binding_identity(&self) -> Option<u32> {
         self.bound_tun_device()
             .map(|_| self.index.load(Ordering::Relaxed) as u32)

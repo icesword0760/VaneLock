@@ -277,7 +277,7 @@ fn reconnecting_holds_for_stabilization_and_ignores_old_scan() {
     eng.lock(false, None).unwrap();
     let stale = eng.begin_scan();
     eng.bump_network_generation();
-    assert_eq!(eng.probe_state(), ProbeState::Scanning);
+    assert_eq!(eng.probe_state(), ProbeState::Cancelled);
     assert!(!eng.apply_scan_report(make_report(stale, false, false, 1, 0, vec![]), Ok(vec![])));
     scan(&mut eng, "B");
     assert_eq!(eng.snapshot().network_state, NetworkState::Reconnecting);
@@ -295,6 +295,8 @@ fn t10_static_guess_timeout_or_one_new_ip_never_confirms_drift() {
     use crate::models::IpConfirmation;
     let mut eng = GuardEngine::new();
     only_claude(&mut eng);
+    eng.set_target_policy("claude", TargetPolicy::StableRegion)
+        .unwrap();
     let obs = |ip| make_obs("claude", EvidenceGrade::A, Some(ip), &["A"]);
     let ep = eng.begin_scan();
     eng.apply_scan_report(
@@ -327,6 +329,10 @@ fn t10_static_guess_timeout_or_one_new_ip_never_confirms_drift() {
 fn t07_t08_t09_direct_and_other_node_drift_are_both_visible_despite_blocking_issue() {
     let mut eng = GuardEngine::new();
     eng.toggle_target("antigravity").unwrap();
+    eng.set_target_policy("claude", TargetPolicy::RouteOnly)
+        .unwrap();
+    eng.set_target_policy("codex", TargetPolicy::RouteOnly)
+        .unwrap();
     let obs = |id, node| make_obs(id, EvidenceGrade::B, None, &[node]);
     let ep = eng.begin_scan();
     eng.apply_scan_report(
@@ -378,6 +384,13 @@ fn connection(id: &str, process: &str, node: &str) -> crate::clash::MihomoConnec
         rule_payload: String::new(),
         metadata: crate::clash::MihomoConnMetadata {
             process: process.into(),
+            process_path: if process.eq_ignore_ascii_case("claude.exe") {
+                r"C:\Program Files\Claude\Claude.exe".into()
+            } else if process.to_ascii_lowercase().contains("claude") {
+                format!("/Applications/Claude.app/Contents/MacOS/{process}")
+            } else {
+                String::new()
+            },
             host: "api.anthropic.com".into(),
             ..Default::default()
         },
@@ -424,7 +437,16 @@ fn t08_t11_mixed_connections_recheck_id_and_count_only_verified_disappearance() 
     }
     assert!(eng.observe_connections(&c, &conns).is_empty());
     let snap = eng.snapshot();
-    let counts = &snap.drifted[0].action;
+    let counts = snap.drifted.iter().fold(
+        crate::models::ConnectionAction::default(),
+        |mut total, item| {
+            total.requested += item.action.requested;
+            total.closed += item.action.closed;
+            total.still_present += item.action.still_present;
+            total.unknown += item.action.unknown;
+            total
+        },
+    );
     assert_eq!(
         (
             counts.requested,
@@ -492,6 +514,9 @@ fn unverified_refresh_does_not_erase_a_newer_live_direct_hit() {
     *d.state.lock().unwrap() = FirewallState::ResidualArmed;
     assert!(eng.refresh_firewall());
     assert_eq!(eng.session_state(), SessionState::TrippedDrift);
+    assert!(!eng.authorize_close(&pending, &controller(), &conns));
+    *d.state.lock().unwrap() = FirewallState::ArmedVerified;
+    assert!(eng.refresh_firewall());
     assert!(eng.authorize_close(&pending, &controller(), &conns));
 }
 
@@ -638,13 +663,15 @@ fn v031_conflict_lock_block_reason_names_offending_process_host_and_node() {
         Some("198.51.100.1"),
         &["exit-a", "AI-Group"],
     );
-    claude.live_connections.push(crate::models::TargetConnectionEvidence {
-        id: "chrome-tab".into(),
-        proxy_chain: vec!["exit-other".into(), "Other-Group".into()],
-        actionable: false,
-        process: "Google Chrome Helper".into(),
-        host: "claude.ai".into(),
-    });
+    claude
+        .live_connections
+        .push(crate::models::TargetConnectionEvidence {
+            id: "chrome-tab".into(),
+            proxy_chain: vec!["exit-other".into(), "Other-Group".into()],
+            actionable: false,
+            process: "Google Chrome Helper".into(),
+            host: "claude.ai".into(),
+        });
     let report = make_report(eng.begin_scan(), true, true, 0, 0, vec![claude]);
     eng.apply_scan_report(report, Ok(vec![]));
     let snap = eng.snapshot();
@@ -664,7 +691,12 @@ fn v031_locked_route_only_idle_target_stays_green_when_topology_intact_and_degra
     eng.toggle_target("codex").unwrap();
     eng.set_lock_level(LockLevel::Standard).unwrap();
 
-    let ag_active = make_obs("antigravity", EvidenceGrade::B, None, &["exit-a", "AI-Group"]);
+    let ag_active = make_obs(
+        "antigravity",
+        EvidenceGrade::B,
+        None,
+        &["exit-a", "AI-Group"],
+    );
     let mut first = make_report(eng.begin_scan(), true, true, 0, 0, vec![ag_active]);
     first.rules_fingerprint = Some(42);
     eng.apply_scan_report(first, Ok(vec![]));
@@ -672,7 +704,12 @@ fn v031_locked_route_only_idle_target_stays_green_when_topology_intact_and_degra
     assert_eq!(eng.session_state(), SessionState::LockedGreen);
 
     // 1. Temporarily idle (Grade C, 0 live conns) with intact group & unchanged rules/mode -> stays green!
-    let mut idle_ok = make_obs("antigravity", EvidenceGrade::C, None, &["exit-other", "Other-Group"]);
+    let mut idle_ok = make_obs(
+        "antigravity",
+        EvidenceGrade::C,
+        None,
+        &["exit-other", "Other-Group"],
+    );
     idle_ok.baseline_chain_intact = true;
     let mut second = make_report(eng.begin_scan(), true, true, 0, 0, vec![idle_ok.clone()]);
     second.rules_fingerprint = Some(42);
@@ -705,7 +742,10 @@ fn v031_unlocked_watched_proxy_groups_tracks_enabled_targets_only() {
     );
     let report = make_report(eng.begin_scan(), true, true, 0, 0, vec![claude]);
     eng.apply_scan_report(report, Ok(vec![]));
-    assert_eq!(eng.watched_proxy_groups(), Some(vec!["AI-Group".to_string()]));
+    assert_eq!(
+        eng.watched_proxy_groups(),
+        Some(vec!["AI-Group".to_string()])
+    );
 }
 
 #[test]
@@ -741,7 +781,7 @@ fn on_demand_permission_denial_keeps_only_this_sessions_verified_binding_green()
     *d.state.lock().unwrap() = FirewallState::Disabled;
     d.unavailable.store(false, Ordering::Relaxed);
     eng.refresh_firewall();
-    assert!(!eng.is_locked());
+    assert!(eng.is_locked());
     assert_eq!(eng.firewall_state(), FirewallState::Disabled);
 }
 
@@ -900,4 +940,328 @@ fn v041_hardcore_short_lived_drift_latches_until_confirmed_while_standard_auto_r
     scan(&mut std_eng, "A");
     assert_eq!(std_eng.session_state(), SessionState::LockedGreen);
     assert!(std_eng.snapshot().last_drift_incidents.is_empty());
+}
+
+#[test]
+fn ip_policy_grade_b_requires_bound_confirmation_and_stays_node_only() {
+    let (mut eng, _) = ready();
+    eng.set_target_policy("claude", TargetPolicy::StableRegion)
+        .unwrap();
+    scan(&mut eng, "A");
+    assert!(eng
+        .lock(false, None)
+        .unwrap_err()
+        .to_string()
+        .starts_with("NEEDS_WARN_CONFIRM:"));
+    assert!(eng.lock(true, None).is_err());
+    let id = eng.last_report.as_ref().unwrap().epoch.probe_id;
+    eng.lock(true, Some(id)).unwrap();
+    let ep = eng.begin_scan();
+    eng.apply_scan_report(
+        make_report(
+            ep,
+            true,
+            true,
+            0,
+            0,
+            vec![make_obs(
+                "claude",
+                EvidenceGrade::A,
+                Some("198.51.100.7"),
+                &["A"],
+            )],
+        ),
+        Ok(vec![]),
+    );
+    let snap = eng.snapshot();
+    assert_eq!(snap.session_state, SessionState::LockedWithWarnings);
+    assert_eq!(
+        snap.session.unwrap().baselines["claude"].evidence,
+        EvidenceGrade::B
+    );
+}
+
+#[test]
+fn no_trace_prefs_normalize_and_noop_settings_keep_scan() {
+    let mut eng = GuardEngine::new();
+    eng.apply_persisted_prefs(
+        LockLevel::Standard,
+        &["antigravity".into()],
+        &BTreeMap::new(),
+        &[(
+            "Custom".into(),
+            "example.org".into(),
+            TargetPolicy::StrictResidential,
+            true,
+        )],
+        &[],
+        FirewallPrefs::default(),
+    );
+    assert!(eng
+        .targets()
+        .iter()
+        .filter(|t| t.trace_url.is_none())
+        .all(|t| t.policy == TargetPolicy::RouteOnly));
+    assert!(eng
+        .add_custom_target(
+            "Bad".into(),
+            "example.net".into(),
+            TargetPolicy::StableRegion
+        )
+        .is_err());
+    let ep = eng.begin_scan();
+    assert!(!eng.set_lock_level(LockLevel::Standard).unwrap());
+    assert!(!eng
+        .set_target_policy("antigravity", TargetPolicy::RouteOnly)
+        .unwrap());
+    assert!(!eng.update_firewall_prefs(FirewallPrefs::default()).unwrap());
+    assert_eq!(eng.active_probe, Some(ep));
+    let mut prefs = FirewallPrefs::default();
+    prefs.company_dns = "8.8.8.8".into();
+    assert!(eng.update_firewall_prefs(prefs).is_err());
+}
+
+#[test]
+fn external_clear_retains_session_and_incident_history() {
+    let (mut eng, driver) = ready();
+    eng.lock(false, None).unwrap();
+    scan(&mut eng, "B");
+    *driver.state.lock().unwrap() = FirewallState::Disabled;
+    *driver.bound_tun.lock().unwrap() = None;
+    eng.refresh_firewall();
+    let snap = eng.snapshot();
+    assert!(snap.session.unwrap().manual_recovery_required);
+    assert_eq!(snap.last_drift_incidents.len(), 1);
+    assert_eq!(snap.firewall_severity, "danger");
+    assert!(!matches!(snap.session_state, SessionState::LockedGreen));
+}
+
+#[test]
+fn recovery_binds_incident_revision_and_latest_connection_failure() {
+    let (mut eng, _) = ready();
+    eng.lock(false, None).unwrap();
+    scan(&mut eng, "B");
+    scan(&mut eng, "A");
+    let id = eng.last_report.as_ref().unwrap().epoch.probe_id;
+    let revision = eng.incident_revision;
+    let epoch = eng.observation_epoch().unwrap();
+    assert!(eng.connection_read_failed(&epoch));
+    assert!(eng.confirm_manual_recover_bound(id, revision).is_err());
+    assert!(eng
+        .confirm_manual_recover_bound(id, eng.incident_revision)
+        .is_err());
+    assert!(eng
+        .snapshot()
+        .manual_recovery_blocked_reason
+        .unwrap()
+        .contains("连接列表"));
+    scan(&mut eng, "A");
+    eng.confirm_manual_recover_bound(
+        eng.last_report.as_ref().unwrap().epoch.probe_id,
+        eng.incident_revision,
+    )
+    .unwrap();
+}
+
+#[test]
+fn settling_collects_all_distinct_drift_events_without_disconnect() {
+    let mut eng = locked_controller(LockLevel::Hardcore);
+    eng.bump_network_generation();
+    let conns = vec![
+        connection("one", "claude", "B"),
+        connection("two", "claude", "DIRECT"),
+        connection("three", "claude", "C"),
+    ];
+    assert!(eng.observe_connections(&controller(), &conns).is_empty());
+    let snap = eng.snapshot();
+    assert_eq!(snap.last_drift_incidents.len(), 3);
+    assert!(snap
+        .last_drift_incidents
+        .iter()
+        .any(|d| d.kind == crate::models::DriftKind::Direct));
+    assert!(snap.session.unwrap().manual_recovery_required);
+}
+
+#[test]
+fn known_leaf_without_groups_differs_from_missing_observation() {
+    let (mut eng, _) = ready();
+    assert_eq!(eng.watched_proxy_groups(), Some(vec![]));
+    eng.last_report.as_mut().unwrap().observations.clear();
+    assert_eq!(eng.watched_proxy_groups(), None);
+}
+
+#[test]
+fn transient_interface_disappearance_preserves_verified_receipt_but_changed_index_does_not() {
+    let (mut eng, driver) = ready();
+    driver.deny_after_arm.store(true, Ordering::Relaxed);
+    eng.lock(false, None).unwrap();
+    let mut absent = driver.observe();
+    absent.bound = None;
+    absent.binding_identity = None;
+    absent.recorded = Some("utun4".into());
+    eng.apply_observation(absent, None);
+    assert_eq!(eng.verified_index, Some(42));
+    assert!(!eng.snapshot().rebind_required);
+    assert!(!eng.snapshot().session_verified);
+    eng.refresh_firewall();
+    assert!(eng.snapshot().session_verified);
+    driver.index.store(43, Ordering::Relaxed);
+    eng.refresh_firewall();
+    assert!(eng.snapshot().rebind_required);
+    assert!(eng.is_report_stale());
+}
+
+#[test]
+fn arm_rejects_stale_report_identity_before_driver_write() {
+    let (mut eng, driver) = ready();
+    driver.index.store(43, Ordering::Relaxed);
+    assert!(eng.lock(false, None).is_err());
+    assert_eq!(driver.arm_calls.load(Ordering::Relaxed), 0);
+    assert!(!eng.is_locked());
+}
+
+#[test]
+fn route_only_choice_never_creates_ip_baseline_or_ip_drift() {
+    let (mut eng, _) = ready();
+    let ep = eng.begin_scan();
+    eng.apply_scan_report(
+        make_report(
+            ep,
+            true,
+            true,
+            0,
+            0,
+            vec![make_obs(
+                "claude",
+                EvidenceGrade::A,
+                Some("198.51.100.7"),
+                &["A"],
+            )],
+        ),
+        Ok(vec![]),
+    );
+    eng.lock(false, None).unwrap();
+    assert_eq!(
+        eng.session.as_ref().unwrap().baselines["claude"].raw_ip,
+        None
+    );
+    let ep = eng.begin_scan();
+    let mut changed = make_obs("claude", EvidenceGrade::A, Some("198.51.100.8"), &["A"]);
+    changed.ip_confirmation = crate::models::IpConfirmation::Confirmed;
+    eng.apply_scan_report(make_report(ep, true, true, 0, 0, vec![changed]), Ok(vec![]));
+    assert!(eng.snapshot().drifted.is_empty());
+}
+
+#[test]
+fn incident_history_is_bounded_and_preserves_direct_when_node_churns() {
+    let mut eng = locked_controller(LockLevel::Hardcore);
+    eng.observe_connections(
+        &controller(),
+        &[connection("direct-event", "claude", "DIRECT")],
+    );
+    for n in 0..130 {
+        eng.observe_connections(
+            &controller(),
+            &[connection(
+                &format!("event-{n}"),
+                "claude",
+                &format!("exit-{n}"),
+            )],
+        );
+    }
+    let snap = eng.snapshot();
+    assert_eq!(snap.last_drift_incidents.len(), 100);
+    assert!(snap
+        .last_drift_incidents
+        .iter()
+        .any(|d| d.kind == crate::models::DriftKind::Direct));
+    assert!(snap
+        .last_drift_incidents
+        .iter()
+        .all(|d| d.first_seen_at.is_some() && d.last_seen_at.is_some() && d.observations > 0));
+}
+
+#[test]
+fn close_result_updates_original_event_after_current_connections_recover() {
+    let mut eng = locked_controller(LockLevel::Hardcore);
+    let conns = vec![connection("outgoing-event", "claude", "DIRECT")];
+    let candidate = eng.observe_connections(&controller(), &conns).remove(0);
+    assert!(eng.authorize_close(&candidate, &controller(), &conns));
+    scan(&mut eng, "A");
+    assert!(eng.snapshot().drifted.is_empty());
+    eng.record_close(&candidate, Some(false));
+    let history = eng.snapshot().last_drift_incidents;
+    assert_eq!(history[0].action.requested, 1);
+    assert_eq!(history[0].action.closed, 1);
+    eng.observe_connections(&controller(), &conns);
+    assert_eq!(eng.snapshot().last_drift_incidents[0].action.closed, 1);
+}
+
+#[test]
+fn residual_rules_do_not_authorize_manual_recovery_or_disconnect() {
+    let (mut eng, driver) = ready();
+    eng.lock(false, None).unwrap();
+    scan(&mut eng, "B");
+    scan(&mut eng, "A");
+    *driver.state.lock().unwrap() = FirewallState::ResidualArmed;
+    eng.refresh_firewall();
+    let snap = eng.snapshot();
+    assert_ne!(snap.session_state, SessionState::AwaitingManualRecover);
+    assert!(snap.manual_recovery_blocked_reason.is_some());
+    assert!(eng
+        .confirm_manual_recover_bound(
+            snap.last_report.unwrap().epoch.probe_id,
+            snap.incident_revision
+        )
+        .is_err());
+    assert!(eng
+        .observe_connections(&controller(), &[connection("other", "Claude", "DIRECT")])
+        .is_empty());
+}
+
+#[test]
+fn connection_id_reused_by_another_host_or_process_is_not_the_same_action() {
+    let mut eng = locked_controller(LockLevel::Hardcore);
+    let c = controller();
+    let initial = connection("same", "Claude", "B");
+    let candidate = eng
+        .observe_connections(&c, std::slice::from_ref(&initial))
+        .remove(0);
+    let mut changed = initial.clone();
+    changed.metadata.host = "claude.ai".into();
+    assert!(!eng.authorize_close(&candidate, &c, &[changed]));
+    assert!(eng.authorize_close(&candidate, &c, &[initial]));
+}
+
+#[test]
+fn two_current_events_survive_an_unrelated_firewall_recompute() {
+    let mut eng = locked_controller(LockLevel::Hardcore);
+    let c = controller();
+    eng.observe_connections(
+        &c,
+        &[
+            connection("direct", "Claude", "DIRECT"),
+            connection("node", "Claude", "B"),
+        ],
+    );
+    let before = eng.snapshot();
+    assert_eq!(before.drifted.len(), 2);
+    eng.recompute_session_state();
+    assert_eq!(eng.drifted.len(), 2);
+    assert_eq!(
+        eng.last_drift_incidents[0].observations,
+        before.last_drift_incidents[0].observations
+    );
+}
+
+#[test]
+fn stale_disk_records_are_visible_without_claiming_kernel_protection() {
+    let mut eng = GuardEngine::new();
+    let mut observation = eng.driver.observe();
+    observation.stale_records = true;
+    eng.accept_firewall_observation(observation);
+    let snap = eng.snapshot();
+    assert_eq!(snap.firewall_state, FirewallState::Disabled);
+    assert!(snap.firewall_label.contains("旧记录"));
+    assert_ne!(snap.firewall_severity, "success");
 }

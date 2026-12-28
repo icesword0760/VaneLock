@@ -109,8 +109,12 @@ impl EvidenceGrade {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TargetPolicy {
+    #[serde(alias = "StrictResidential", alias = "strictResidential")]
     StrictResidential,
+    CleanNonHosting,
+    #[serde(alias = "StableRegion", alias = "stableRegion")]
     StableRegion,
+    RouteOnly,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -153,6 +157,12 @@ pub struct WatchTarget {
     pub custom: bool,
 }
 
+impl WatchTarget {
+    pub fn requires_ip(&self) -> bool {
+        self.trace_url.is_some() && self.policy != TargetPolicy::RouteOnly
+    }
+}
+
 pub fn default_targets() -> Vec<WatchTarget> {
     vec![
         WatchTarget {
@@ -175,7 +185,11 @@ pub fn default_targets() -> Vec<WatchTarget> {
             domain: "chatgpt.com".to_string(),
             related_domains: vec!["api.openai.com".to_string(), "auth.openai.com".to_string()],
             trace_url: Some("https://chatgpt.com/cdn-cgi/trace".to_string()),
-            process_patterns: vec!["ChatGPT".to_string(), "Codex".to_string(), "codex".to_string()],
+            process_patterns: vec![
+                "ChatGPT".to_string(),
+                "Codex".to_string(),
+                "codex".to_string(),
+            ],
             app_bundle_names: vec!["ChatGPT".to_string(), "Codex".to_string()],
             policy: TargetPolicy::StableRegion,
             enabled: true,
@@ -190,7 +204,7 @@ pub fn default_targets() -> Vec<WatchTarget> {
             trace_url: None,
             process_patterns: vec!["Antigravity".to_string()],
             app_bundle_names: vec!["Antigravity".to_string()],
-            policy: TargetPolicy::StableRegion,
+            policy: TargetPolicy::RouteOnly,
             enabled: true,
             custom: false,
         },
@@ -211,7 +225,7 @@ pub enum RebootPolicy {
     KeepProtect,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct FirewallPrefs {
     pub allow_lan: bool,
@@ -467,7 +481,12 @@ pub struct BrowserAuditInfo {
     pub id: String,
     pub name: String,
     pub running: bool,
+    #[serde(default)]
+    pub running_unknown: bool,
     pub guarded: bool,
+    /// configured / unconfigured / permission_denied / unknown; empty legacy value means unknown.
+    #[serde(default)]
+    pub policy_read_state: String,
     pub readable: bool,
     pub hardened: bool,
     pub missing_policies: Vec<String>,
@@ -478,6 +497,10 @@ pub struct BrowserAuditInfo {
 #[serde(rename_all = "camelCase")]
 pub struct ScanReport {
     #[serde(skip)]
+    pub relevant_proxy_groups: Vec<String>,
+    #[serde(skip)]
+    pub connections_readable: bool,
+    #[serde(skip)]
     pub controller: Option<crate::clash::ClashDiscovery>,
     #[serde(skip)]
     pub rules_fingerprint: Option<u64>,
@@ -487,6 +510,11 @@ pub struct ScanReport {
     pub clash_version: Option<String>,
     pub clash_mode: Option<String>,
     pub tun_device: Option<String>,
+    #[serde(default)]
+    pub tun_index: Option<u32>,
+    // Keep the native 64-bit identity in Rust. JavaScript cannot represent every LUID.
+    #[serde(skip)]
+    pub tun_luid: Option<u64>,
     pub tun_verified: bool,
     #[serde(skip)]
     pub mihomo_exe_path: Option<String>,
@@ -533,7 +561,7 @@ pub struct ProtectionSession {
     pub manual_recovery_required: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DriftKind {
     Direct,
@@ -554,6 +582,16 @@ pub struct ConnectionAction {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DriftItem {
+    #[serde(default)]
+    pub process: String,
+    #[serde(default)]
+    pub host: String,
+    #[serde(default)]
+    pub first_seen_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub last_seen_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub observations: u64,
     pub kind: DriftKind,
     pub action: ConnectionAction,
     pub target_id: String,
@@ -605,6 +643,12 @@ pub struct IpRiskReport {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSnapshot {
+    #[serde(default)]
+    pub pure_ip_route_unconfirmed: bool,
+    #[serde(default)]
+    pub incident_revision: u64,
+    #[serde(default)]
+    pub manual_recovery_blocked_reason: Option<String>,
     pub snapshot_revision: u64,
     pub os: String,
     pub phase_notice: String,
@@ -642,4 +686,27 @@ pub struct AppSnapshot {
     pub last_report: Option<ScanReport>,
     pub network_generation: u64,
     pub target_revision: u64,
+}
+
+#[cfg(test)]
+mod policy_compatibility_tests {
+    use super::*;
+
+    #[test]
+    fn old_and_current_policy_names_decode_without_losing_a_preset() {
+        for (saved, canonical) in [
+            ("StrictResidential", "strict_residential"),
+            ("stable_region", "stable_region"),
+            ("StableRegion", "stable_region"),
+            ("clean_non_hosting", "clean_non_hosting"),
+            ("route_only", "route_only"),
+        ] {
+            let policy: TargetPolicy = serde_json::from_value(saved.into()).unwrap();
+            assert_eq!(serde_json::to_value(policy).unwrap(), canonical);
+        }
+        assert!(default_targets()
+            .iter()
+            .filter(|t| t.trace_url.is_none())
+            .all(|t| serde_json::to_value(t.policy).unwrap() == "route_only"));
+    }
 }

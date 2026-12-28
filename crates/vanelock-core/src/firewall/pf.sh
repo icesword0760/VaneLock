@@ -6,41 +6,121 @@ umask 022
 base='/Library/Application Support/VaneLock'
 dir="$base/pf"
 plist=/Library/LaunchDaemons/com.vanelock.pf.plist
+command_deadline=${3:-$(($(date +%s) + 8))}
+[ "$(date +%s)" -lt "$command_deadline" ] || exit 124
 for p in "$base" "$dir"; do
     if [ ! -e "$p" ]; then mkdir -m 755 "$p"; fi
     [ ! -L "$p" ] && [ -d "$p" ] && [ "$(stat -f '%u:%Lp' "$p")" = 0:755 ] || exit 1
 done
 cd "$dir"
-boot=$(sysctl -n kern.bootsessionuuid)
+# Each privileged PF command has a bounded lifetime, including commands invoked
+# after the authorization dialog. Rust separately enforces the request deadline.
+run_bounded() {
+    remaining=$((command_deadline - $(date +%s)))
+    [ "$remaining" -gt 0 ] || return 124
+    command "$@" &
+    command_pid=$!
+    ( sleep "$remaining"; kill -TERM "$command_pid" 2>/dev/null || :; sleep 1; kill -KILL "$command_pid" 2>/dev/null || : ) >/dev/null 2>&1 &
+    watchdog_pid=$!
+    rc=0
+    wait "$command_pid" || rc=$?
+    kill "$watchdog_pid" 2>/dev/null || :
+    wait "$watchdog_pid" 2>/dev/null || :
+    return "$rc"
+}
+run_pf() { run_bounded pfctl "$@"; }
+boot=$(run_bounded sysctl -n kern.bootsessionuuid)
 release() {
     if [ -s pf.token ] && [ "$(cat boot.id)" = "$boot" ]; then
-        pfctl -X "$(cat pf.token)" || return 1
+        run_pf -X "$(cat pf.token)" || return 1
     fi
     rm -f pf.token boot.id
 }
 clear_rules() {
+    [ "$(date +%s)" -lt "$command_deadline" ] || return 124
+    echo "$boot" > transaction.pending
     rm -f "$plist" || return 1
-    main=$(pfctl -sr) || return 1
-    pfctl -a com.vanelock -F rules || return 1
-    pfctl -a com.vanelock -F Tables || return 1
-    if echo "$main" | grep -q 'anchor "com.vanelock"'; then
-        pfctl -f /etc/pf.conf || return 1
-    fi
+    main=$(run_pf -sr) || return 1
+    run_pf -a com.vanelock -F rules || return 1
+    run_pf -a com.vanelock -F Tables || return 1
+    # Leave the now-empty entry in place; reloading the primary rules would discard other software state.
     release || return 1
-    rules=$(pfctl -a com.vanelock -sr) || return 1
-    main=$(pfctl -sr) || return 1
-    [ -z "$rules" ] && ! echo "$main" | grep -q 'anchor "com.vanelock"' || return 1
-    rm -f mode.state kernel.rules vanelock.anchor.conf pf.wrapper.conf manage.sh tun.index binding.boot.id
+    rules=$(run_pf -a com.vanelock -sr) || return 1
+    main=$(run_pf -sr) || return 1
+    [ -z "$rules" ] || return 1
+    rm -f mode.state kernel.rules vanelock.anchor.conf pf.wrapper.conf manage.sh tun.index binding.boot.id transaction.pending
 }
 verify() {
-    info=$(pfctl -s info)
+    info=$(run_pf -s info)
     echo "$info" | grep -Eq '^Status: Enabled'
-    main=$(pfctl -sr)
-    echo "$main" | grep -q 'anchor "com.vanelock"'
-    rules=$(pfctl -a com.vanelock -sr)
+    main=$(run_pf -sr)
+    echo "$main" | sed '/^[[:space:]]*$/d' | head -n 1 | grep -Eq '^anchor "com[.]vanelock"( all)?$'
+    rules=$(run_pf -a com.vanelock -sr)
+    # Compare physical table members with the compiled policy, not a disk copy.
+    # PF can print IPv6 compressed or expanded, and pads each member with spaces.
+    normalize_networks() {
+        awk '
+        function invalid() { exit 1 }
+        function component(text, max, base,    value, i, digit) {
+            if (text == "" || (base==16 && length(text)>4)) invalid()
+            value=0
+            for (i=1; i<=length(text); i++) {
+                digit=index("0123456789abcdef", tolower(substr(text,i,1)))-1
+                if (digit<0 || digit>=base) invalid()
+                value=value*base+digit
+            }
+            if (value>max) invalid()
+            return value
+        }
+        function masked(value, remaining, width,    factor) {
+            if (remaining<=0) return 0
+            if (remaining>=width) return value
+            factor=2^(width-remaining)
+            return int(value/factor)*factor
+        }
+        NF {
+            if (NF!=1) invalid()
+            count=split($1, parts, "/")
+            if (count>2 || parts[1]=="") invalid()
+            ipv6=index(parts[1], ":")>0
+            prefix=(count==1 ? (ipv6 ? 128 : 32) : parts[2])
+            if (prefix !~ /^[0-9]+$/ || prefix>(ipv6 ? 128 : 32)) invalid()
+            prefix+=0
+            if (!ipv6) {
+                if (split(parts[1], octets, ".")!=4) invalid()
+                for (i=1; i<=4; i++) values[i]=masked(component(octets[i],255,10),prefix-(i-1)*8,8)
+                printf "%d.%d.%d.%d/%d\n",values[1],values[2],values[3],values[4],prefix
+            } else {
+                text=parts[1]; gap=index(text,"::")
+                if (gap) {
+                    left=substr(text,1,gap-1); right=substr(text,gap+2)
+                    if (index(right,"::")) invalid()
+                    before=(left=="" ? 0 : split(left,a,":"))
+                    after=(right=="" ? 0 : split(right,b,":"))
+                    if (before+after>=8) invalid()
+                    for (i=1;i<=8;i++) words[i]="0"
+                    for (i=1;i<=before;i++) words[i]=a[i]
+                    for (i=1;i<=after;i++) words[8-after+i]=b[i]
+                } else {
+                    if (split(text,words,":")!=8) invalid()
+                }
+                for (i=1;i<=8;i++) {
+                    value=masked(component(words[i],65535,16),prefix-(i-1)*16,16)
+                    printf "%s%04x",(i==1 ? "" : ":"),value
+                }
+                printf "/%d\n",prefix
+            }
+        }'
+    }
+    table=$(run_pf -a com.vanelock -t lan -T show) || return 1
+    actual_lan=$(printf '%s\n' "$table" | normalize_networks) || return 1
+    expected_lan=$(printf '%s\n' '@EXPECTED_LAN@' | normalize_networks) || return 1
+    actual_lan=$(printf '%s\n' "$actual_lan" | LC_ALL=C sort -u)
+    expected_lan=$(printf '%s\n' "$expected_lan" | LC_ALL=C sort -u)
+    [ "$actual_lan" = "$expected_lan" ] || return 1
     echo "$rules" | grep -Eq '^block (drop )?out quick inet all'
     echo "$rules" | grep -Eq '^block (drop )?out quick inet6 all'
-    # pfctl expands protocol/port lists and prints users as "user = 0".
+    # run_pf expands protocol/port lists and prints users as "user = 0".
     # Check policy invariants against those compiled forms, not source formatting.
     echo "$rules" | awk '
         /^pass / {
@@ -54,7 +134,9 @@ verify() {
     if grep -q '^table <lan>' vanelock.anchor.conf; then
         echo "$rules" | grep -Eq '^block (drop )?out quick .*to <lan>.*port (= )?(53|domain)( |$)'
         echo "$rules" | grep -Eq '^block (drop )?out quick .*to <lan>.*port (= )?(853|domain-s)( |$)'
-        echo "$rules" | grep -Eq '^pass out quick .*to <lan>.*no state'
+        if grep -q '^pass out quick to <lan>' vanelock.anchor.conf; then
+            echo "$rules" | grep -Eq '^pass out quick .*to <lan>.*no state'
+        fi
     fi
     if [ "$1" = armed ]; then
         dev=$(awk '/^pass quick on utun[0-9]+ all( no state)?$/ {print $4}' vanelock.anchor.conf)
@@ -67,7 +149,7 @@ verify() {
 }
 case "$1" in
  clear) clear_rules; exit ;;
- verify) verify "$(cat mode.state)"; [ "$rules" = "$(cat kernel.rules)" ]; echo "$rules"; exit ;;
+ verify) [ ! -e transaction.pending ]; verify "$(cat mode.state)"; [ "$rules" = "$(cat kernel.rules)" ]; echo "$rules"; exit ;;
  boot) mode=$(cat mode.state);;
  armed|hard_blocked) mode=$1;;
  *) exit 1;;
@@ -75,8 +157,8 @@ esac
 # Snapshot before replacing any file. An update failure must restore the existing
 # anchor without flushing its rules, releasing its token, or reloading the main ruleset.
 had_protection=no
-previous_rules=$(pfctl -a com.vanelock -sr)
-main_rules=$(pfctl -sr)
+previous_rules=$(run_pf -a com.vanelock -sr)
+main_rules=$(run_pf -sr)
 if [ -n "$previous_rules" ] || [ -f mode.state ] || [ -f vanelock.anchor.conf ]; then had_protection=yes; fi
 backup=$(mktemp -d "$dir/rollback.XXXXXXXX")
 for file in mode.state kernel.rules vanelock.anchor.conf pf.wrapper.conf manage.sh tun.index binding.boot.id; do
@@ -91,12 +173,12 @@ rollback() {
         done
         if [ -f "$backup/plist" ]; then cp -p "$backup/plist" "$plist"; else rm -f "$plist"; fi
         if [ -f "$backup/vanelock.anchor.conf" ]; then
-            pfctl -a com.vanelock -f vanelock.anchor.conf || echo '恢复旧防护失败，现有拒绝规则未主动清除' >&2
+            run_pf -a com.vanelock -f vanelock.anchor.conf && rm -f transaction.pending || echo '恢复旧防护失败，现有拒绝规则未主动清除' >&2
         else
             # A pre-versioned installation may have no saved config. Preserve the
             # captured kernel rules rather than treating it as an initial arm.
             echo "$previous_rules" > "$backup/previous.rules"
-            pfctl -a com.vanelock -f "$backup/previous.rules" || echo '旧防护无法重载，规则未主动清除' >&2
+            run_pf -a com.vanelock -f "$backup/previous.rules" || echo '旧防护无法重载，规则未主动清除' >&2
         fi
     else
         clear_rules || echo '撤防失败，请执行离线急救命令' >&2
@@ -105,6 +187,8 @@ rollback() {
     exit 1
 }
 trap rollback EXIT
+# A crash at any later stage leaves an explicit unverified transaction.
+echo "$boot" > transaction.pending
 # BEGIN_INSTALL
 if [ "$1" != boot ]; then
     cat > manage.sh.new <<'END_MANAGER'
@@ -115,12 +199,15 @@ END_MANAGER
     cat > vanelock.anchor.conf.new <<'RULES'
 @RULES@
 RULES
-    cat > pf.wrapper.conf <<'WRAPPER'
-include "/etc/pf.conf"
-anchor "com.vanelock"
-load anchor "com.vanelock" from "/Library/Application Support/VaneLock/pf/vanelock.anchor.conf"
-WRAPPER
-    pfctl -n -a com.vanelock -f vanelock.anchor.conf.new
+    # Insert our entry before all filter/anchor rules, keeping system options first.
+    awk '
+        !inserted && $0 ~ /^[[:space:]]*(anchor|pass|block|antispoof)[[:space:]]/ {
+            print "anchor \"com.vanelock\""; inserted=1
+        }
+        { print }
+        END { if (!inserted) print "anchor \"com.vanelock\"" }
+    ' /etc/pf.conf > pf.wrapper.conf
+    run_pf -n -a com.vanelock -f vanelock.anchor.conf.new
     mv vanelock.anchor.conf.new vanelock.anchor.conf
     printf '%s\n' '@TUN_INDEX@' > tun.index
     echo "$boot" > binding.boot.id
@@ -128,21 +215,32 @@ fi
 # END_INSTALL
 if [ ! -s pf.token ] || [ "$(cat boot.id 2>/dev/null || :)" != "$boot" ]; then
     echo "$boot" > boot.id
-    result=$(pfctl -E 2>&1)
+    result=$(run_pf -E 2>&1)
     token=$(echo "$result" | awk '/Token/ {print $NF}')
     case "$token" in ''|*[!0-9]*) echo "无法取得 PF token" >&2; exit 1;; esac
     (umask 077; echo "$token" > pf.token)
 fi
-if [ "$had_protection" = yes ] && echo "$main_rules" | grep -q 'anchor "com.vanelock"'; then
-    pfctl -a com.vanelock -f vanelock.anchor.conf
+check_identity() {
+    [ "$mode" != armed ] && return 0
+    [ "$1" = boot ] && return 0
+    dev=$(awk '/^pass quick on utun[0-9]+ all no state$/ {print $4}' vanelock.anchor.conf)
+    expected=$(cat tun.index)
+    actual=$(run_bounded osascript -l JavaScript -e 'ObjC.bindFunction("if_nametoindex", ["unsigned int", ["char *"]]); function run(argv) { return $.if_nametoindex(argv[0]); }' "$dev")
+    [ -n "$expected" ] && [ "$expected" = "$actual" ]
+}
+check_identity "$1"
+if echo "$main_rules" | grep -Eq '^anchor "com[.]vanelock"( all)?$'; then
+    run_pf -a com.vanelock -f vanelock.anchor.conf
 else
-    pfctl -f pf.wrapper.conf
+    run_pf -f pf.wrapper.conf
+    run_pf -a com.vanelock -f vanelock.anchor.conf
 fi
+check_identity "$1"
 if [ "$mode" = hard_blocked ]; then
-    pfctl -k 0.0.0.0/0
-    pfctl -K 0.0.0.0/0
-    pfctl -k ::/0
-    pfctl -K ::/0
+    run_pf -k 0.0.0.0/0
+    run_pf -K 0.0.0.0/0
+    run_pf -k ::/0
+    run_pf -K ::/0
 fi
 verify "$mode"
 echo "$rules" > kernel.rules
@@ -160,5 +258,6 @@ PLIST
         chmod 444 "$plist"
     else rm -f "$plist"; fi
 fi
+rm -f transaction.pending
 trap - EXIT
 rm -rf "$backup"

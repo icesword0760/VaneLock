@@ -955,11 +955,11 @@ button:focus-visible, input:focus-visible, select:focus-visible {
   width: 6px;
   height: 6px;
   border-radius: 50%;
-  background: var(--green);
+  background: var(--red);
   flex-shrink: 0;
 }
 .update-chip.is-error .update-dot {
-  background: var(--red);
+  background: var(--amber);
 }
 
 .update-popover {

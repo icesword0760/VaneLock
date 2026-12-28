@@ -16,27 +16,41 @@ impl GuardEngine {
         self.apply_observation(self.driver.observe(), None)
     }
 
-    fn apply_observation(
+    pub(super) fn apply_observation(
         &mut self,
         observation: crate::firewall::FirewallObservation,
         authorized: Option<FirewallState>,
     ) -> bool {
         let crate::firewall::FirewallObservation {
             mut state,
+            stale_records,
             mut bound,
             recorded,
             binding_identity,
             verification_unavailable,
             service,
         } = observation;
+        let identity_changed = self.last_report.as_ref().is_some_and(|r| {
+            let expected = if cfg!(target_os = "windows") {
+                r.tun_luid
+            } else {
+                r.tun_index.map(u64::from)
+            };
+            r.tun_device.as_ref().is_some_and(|name| {
+                expected.is_some() && self.driver.current_tun_identity(name) != expected
+            })
+        });
+        if identity_changed && !self.report_stale {
+            self.bump_network_generation();
+        }
         let direct = service.state == ServiceState::NotInstalled;
         let same_install = direct
             && self.service_mode.state == ServiceState::NotInstalled
-            && self.session_verified
-            && self.firewall_state == ArmedVerified
+            && (self.session_verified
+                || self.firewall_state == ResidualArmed && self.bound_tun_device.is_none())
             && self.verified_index.is_some()
             && self.verified_index == binding_identity
-            && self.bound_tun_device == bound;
+            && (self.bound_tun_device == bound || self.recorded_tun_device == bound);
         let valid_binding = bound.is_some() && bound == recorded && binding_identity.is_some();
         let confirmed = authorized == Some(ArmedVerified);
         if state == ResidualArmed
@@ -57,19 +71,32 @@ impl GuardEngine {
                 other => other,
             };
         }
+        // A missing alias has no contradictory identity. A reused alias may
+        // deliberately have no bound device, so read its live index by recorded name.
+        let live_identity = recorded
+            .as_deref()
+            .and_then(|name| self.driver.current_tun_identity(name));
         let lost_index = !confirmed
             && direct
+            && self.verified_index.is_some_and(|expected| {
+                binding_identity.is_some_and(|i| i != expected)
+                    || live_identity.is_some_and(|i| i != u64::from(expected))
+            });
+        let transient = direct
+            && state == ResidualArmed
+            && bound.is_none()
+            && !lost_index
             && self.verified_index.is_some()
-            && binding_identity.is_some()
-            && self.verified_index != binding_identity;
+            && self.recorded_tun_device.is_some()
+            && self.recorded_tun_device == recorded;
         let lost = matches!(state, ArmedVerified | ResidualArmed | RecoveryFailed)
             && !matches!(
                 service.state,
                 ServiceState::Offline | ServiceState::VersionMismatch
             )
             && (lost_index
-                || (!confirmed && self.binding_lost && state != ArmedVerified)
-                || (self.is_locked() && recorded.is_some() && bound.is_none()));
+                || (!confirmed && self.binding_lost && self.verified_index.is_none())
+                || (self.is_locked() && !transient && recorded.is_some() && bound.is_none()));
         if lost {
             bound = None;
             if state == ArmedVerified {
@@ -83,19 +110,23 @@ impl GuardEngine {
                 service.state,
                 ServiceState::NotInstalled | ServiceState::Running
             );
-        let index = if verified && direct {
-            binding_identity
+        let index = if direct && !lost_index && (verified || transient) {
+            if verified {
+                binding_identity
+            } else {
+                self.verified_index
+            }
         } else {
             None
         };
-        let service_rules_lost = service.state == ServiceState::Running
-            && state == Disabled
+        let service_rules_lost = state == Disabled
             && (self.service_rules_lost
                 || matches!(self.firewall_state, ArmedVerified | HardBlocked)
                 || (self.is_locked() && self.lock_level == LockLevel::Hardcore));
         if state == self.firewall_state
             && self.bound_tun_device == bound
             && self.recorded_tun_device == recorded
+            && self.stale_records == stale_records
             && self.verification_unavailable == verification_unavailable
             && self.service_mode == service
             && self.session_verified == verified
@@ -108,20 +139,15 @@ impl GuardEngine {
         self.firewall_state = state;
         self.bound_tun_device = bound;
         self.recorded_tun_device = recorded;
+        self.stale_records = stale_records;
         self.verification_unavailable = verification_unavailable;
         self.service_mode = service;
         self.session_verified = verified;
         self.verified_index = index;
         self.binding_lost = lost;
         self.service_rules_lost = service_rules_lost;
-        if state == Disabled && direct && self.is_locked() && self.lock_level == LockLevel::Hardcore
-        {
-            // The on-demand offline rescue completed. Never reinstall from a watcher.
-            self.reset_session();
-        } else {
-            self.recompute_session_state();
-            self.bump_snapshot();
-        }
+        self.recompute_session_state();
+        self.bump_snapshot();
         true
     }
 
@@ -189,14 +215,32 @@ impl GuardEngine {
                 .ok_or_else(|| anyhow!("缺少 TUN 接口"))?,
             mihomo_exe_path: r.mihomo_exe_path.clone(),
             service_mode_root: r.service_mode_root,
+            expected_tun_identity: if cfg!(target_os = "windows") {
+                r.tun_luid
+            } else {
+                r.tun_index.map(u64::from)
+            },
         })
     }
 
     pub(super) fn arm_current(&mut self) -> Result<()> {
         let config = self.config()?;
+        ensure!(
+            config.expected_tun_identity.is_some(),
+            "缺少 TUN 网卡身份，请重新检测"
+        );
+        ensure!(
+            self.driver.current_tun_identity(&config.tun_device) == config.expected_tun_identity,
+            "TUN 网卡身份已变化，请重新检测"
+        );
         match self.driver.arm(&config) {
             Ok(ArmedVerified) => {
                 self.set_verified(ArmedVerified)?;
+                ensure!(
+                    self.driver.current_tun_identity(&config.tun_device)
+                        == config.expected_tun_identity,
+                    "授权期间 TUN 网卡身份已变化，规则已保留，请重新检测"
+                );
                 ensure!(
                     self.bound_tun_device.as_ref() == Some(&config.tun_device),
                     "无法确认防火墙绑定的网卡，规则已保留，请核验"
@@ -256,6 +300,12 @@ impl GuardEngine {
     }
 
     pub(super) fn has_stale_binding(&self) -> bool {
+        if self.firewall_state == ResidualArmed
+            && self.verified_index.is_some()
+            && self.bound_tun_device.is_none()
+        {
+            return false;
+        }
         if matches!(
             self.service_mode.state,
             ServiceState::Offline | ServiceState::VersionMismatch
@@ -312,9 +362,9 @@ impl GuardEngine {
             return (
                 "防裸连规则已失效".into(),
                 if protecting {
-                    "服务检测到系统防火墙规则已被清除。请暂停联网，解锁后重新锁定。"
+                    "系统防火墙规则已被清除。请暂停联网，解锁后重新锁定。"
                 } else {
-                    "服务检测到系统防火墙规则已被清除。请暂停联网，重新建立保护。"
+                    "系统防火墙规则已被清除。请暂停联网，重新建立保护。"
                 }
                 .into(),
                 "danger".into(),
@@ -349,6 +399,11 @@ impl GuardEngine {
             );
         } else {
             match self.firewall_state {
+                Disabled if self.stale_records => (
+                    "已撤防，留有旧记录",
+                    "已确认内核无拦截规则。可清除旧保护记录，卸载服务时也会复核并清理。",
+                    "warning",
+                ),
                 Disabled if self.verification_unavailable => (
                     "未发现保护记录",
                     "无权限核验旧版防火墙规则。如曾启用保护，请以管理员身份核验。",
@@ -380,6 +435,15 @@ impl GuardEngine {
                     "已核验紧急断流规则。请手动清除规则恢复网络。",
                     "danger",
                 ),
+                ResidualArmed
+                    if self.verified_index.is_some() && self.bound_tun_device.is_none() =>
+                {
+                    (
+                        "暂时看不到 TUN",
+                        "已暂停确认保护。原网卡和本次开机的完整保护记录恢复后会自动复核。",
+                        "warning",
+                    )
+                }
                 ResidualArmed if self.is_locked() => (
                     "有保护记录，内核未核验",
                     "出口监控仍在运行，当前无法核验防火墙。可在演练页手动核验。",
@@ -471,6 +535,7 @@ impl GuardEngine {
         self.service_rules_lost = false;
         self.bound_tun_device = None;
         self.recorded_tun_device = None;
+        self.stale_records = false;
         self.verification_unavailable = false;
         Ok(())
     }

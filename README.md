@@ -33,7 +33,7 @@
 
 VaneLock is a lightweight open-source desktop **Proxy Health Monitor & Kill-Switch** for macOS and Windows built for AI coding tools, cross-border workflows, and fixed-exit pipelines running Clash / Mihomo. It never replaces your proxy client and never edits a single line of your Clash config — it verifies your exit and leak posture before you lock, watches for route drift while locked, and uses OS firewall rules to restrict non-TUN outbound traffic while armed. Short Clash reloads keep those rules in place without automatically escalating to a whole-machine emergency block.
 
-> **Latest Release (`v0.4.0`)** — Prebuilt macOS (Apple Silicon & Intel) and Windows (x64) installers are available on [Releases](https://github.com/icesword0760/VaneLock/releases/latest), with built-in GitHub auto-updates.
+> **Source version `v0.5.0`**. See [Releases](https://github.com/icesword0760/VaneLock/releases/latest) for the published macOS (Apple Silicon and Intel) and Windows (x64) installers and their actual verification status.
 >
 > **Feedback**: Open an issue on [GitHub Issues](https://github.com/icesword0760/VaneLock/issues) (real-machine Windows WFP & Service Mode feedback is especially welcome).
 
@@ -59,7 +59,10 @@ VaneLock puts all of these checks and a real OS-level Kill-Switch into one calm,
 - Auto-discovers your running Mihomo controller (supports Clash Verge Rev Service Mode Unix sockets as well as loopback HTTP controllers).
 - **Never modifies your Clash configuration files (YAML/JS) and never asks for proxy passwords or subscription URLs.**
 - Standard Lock monitors and alerts. **Hardcore Lock may close confirmed drifted or `DIRECT` active connections through the local Mihomo controller** after validating each connection’s target, process, domain, and route. Custom domains, browser tabs, missing process identity, and ambiguous matches receive alerts only. It never terminates target processes.
-- Runs locally with no account, telemetry, or automatic diagnostic upload. Exit probes and IP intelligence still contact their configured external services.
+- Confirmed global or pure-IP DIRECT routing stops further automatic external probes. A confirmed DIRECT route for one target or related domain stops probes for that target. Network changes cancel superseded scans. Requests already sent cannot be recalled.
+- While locked, VaneLock samples local connections about every 600 ms, network topology every 2 seconds and full health every 45 seconds. Unlocked topology checks run every 10 seconds. During the 5-second settling period it keeps collecting incidents and defers automatic closes. Very short connections can still escape observation.
+- Hardcore Lock retains up to 100 distinct incidents per session, prioritizing DIRECT events. Recovery requires a fresh report, current connections, verified firewall binding and explicit confirmation. Unexpected disarming raises an alert and preserves the session and history. Standard Lock recovers automatically.
+- Checks run locally without accounts, telemetry or automatic diagnostic uploads. Exit probes and IP profiling contact external services.
 
 ### OS-Level Kill-Switch
 
@@ -72,7 +75,8 @@ VaneLock puts all of these checks and a real OS-level Kill-Switch into one calm,
 - A short reload, unavailable controller, or single trace timeout never automatically invokes emergency hard-blocking. If the original TUN returns with a valid firewall binding, monitoring resumes without reinstalling the firewall.
 - If the active TUN changes, VaneLock keeps existing protection and requires explicit rebinding or unlock/rebuild. It cannot show a healthy lock while the firewall remains bound to an old interface. A failed update must preserve existing protection.
 - Without the service, after a non-admin restart, a protection record is labeled **unverified**. A residual emergency block gets an urgent red warning and clear action. Firewall persistence does not restore the previous drift-monitoring session. Confirm a new baseline before locking again.
-- Emergency whole-machine hard-blocking is a manual action. Ordinary drift alerts never invoke it automatically.
+- Private DNS ports 53 and 853 remain blocked with LAN access disabled. With LAN enabled, one private, shared-address or link-local IPv4 DNS server can be allowed on port 53. A manual emergency block removes this exception.
+- Only the user can request a whole-machine emergency block. Drift alerts never trigger it automatically.
 
 ### Choosing an authorization mode
 
@@ -83,29 +87,30 @@ In **Settings → Firewall**, choose how VaneLock accesses the OS firewall. The 
 | **On demand (default)** | On macOS, approve arm, clear, rebind and manual verification individually. On Windows, start VaneLock as administrator to change WFP. | Protection was verified in this app session. An unprivileged Mac checks the boot records, TUN name and interface index. Changes made only in the kernel require a manual check in Drills. |
 | **Service (optional)** | Authorize installation, repair, upgrade or removal. A healthy service handles routine changes without another prompt. | The most recent PF or WFP read matched the expected rules. While the app runs, it checks every 15 seconds and on network changes. Changes between checks can go undetected until the next check. Quitting the app stops monitoring and notifications. |
 
-Only status, verify, arm, emergency block and clear are available over local IPC. The helper checks the installing account, executable, random credential and versions, then builds its own rules. It accepts no arbitrary commands, rule text or file operations. Windows service mode requires a supported Mihomo executable in a protected standard Program Files installation. Repair the service after moving the app and update it when the versions differ.
+Local protocol v2 exposes status, online verification, offline verification, arm, emergency block and clear. The helper builds its own rules and checks the caller, installing account, credential, protocol and version. The macOS helper is installed as a `.bundle`. Developer ID builds require matching valid team signatures. Upgrades retain rollback until startup and an authenticated status exchange succeed. Repair the service after moving the app and update it when versions differ.
 
 Unlock before changing modes and clear any residual rules before uninstalling. If the helper is unavailable or incompatible, a confirmed unlock can use a separate administrator prompt for emergency removal of protection. Uninstalling the service restores on-demand authorization. A failed check raises an alert without automatically replacing rules or blocking the whole machine.
 
-macOS uses explicit `no state` pass rules and outbound-only blocks. Normal arming and rebinding leave existing PF states intact, including states created by previous versions. Kernel verification alone cannot establish the behavior of those connections.
+macOS passes use `no state`. Normal arming and rebinding preserve existing PF states. First attachment of the dedicated anchor can reload the primary rules and affect other software’s dynamic rules. Disarming leaves an empty anchor. A missing TUN suspends verification until the original identity and intact records return. A reused name with a new interface ID requires a new scan and rebind. Service removal can clean stale records after confirming the kernel is clear.
 
-Silent update checks start five seconds after launch and repeat every four hours. They leave ongoing downloads, verified installers and installations alone.
+One desktop instance runs at a time. Silent checks start five seconds after launch and repeat every four hours. A red dot indicates an update. Downloads and redirects stay on approved HTTPS GitHub hosts. SHA-256 is checked after download and again before installation. Installation excludes new protection operations and checks that protection is off again at handoff. Automatic macOS replacement retains a backup until startup is acknowledged. The manifest has no independent signature. Unsigned Windows installers rely on HTTPS and the manifest digest.
 
 ### Built-In 3-Step Connectivity Drill
 
 The drill checks loaded rules and selected connectivity paths. A timeout or refused connection alone cannot prove that no packet left the physical interface.
 
 1. **Kernel Rule Verification** reads back actual rules when permissions allow.
-2. **Connectivity Probe After Pausing TUN** checks selected IPv4, IPv6, and DNS destinations.
+2. **Connectivity Probe After Pausing TUN** verifies the offline block policy before testing selected IPv4, IPv6 and DNS destinations. The original interface may be absent. A postflight that cannot recheck rules without another prompt stays unconfirmed.
 3. **Disarm & Residue Verification** removes VaneLock rules and checks for leftovers.
 
 Existing TCP/UDP sessions, TUN disappearance, sleep/wake, interface reuse, and network switching still require independent physical-interface packet capture on both macOS and Windows before a zero-leak claim is justified.
 
 ### 4-Level Multi-Target Evidence & IP Profiler
 
-- **Honest evidence grades**: Separates direct target-side IP echoes (`Grade A`), live `/connections` proxy-chain confirmation (`Grade B`, including route-only apps), and static rule inference (`Grade C`) — never fakes an IP it didn't measure.
-- **Flexible per-target policies**: Presets for Claude, OpenAI / Codex, and Google / Antigravity plus arbitrary custom domains, each switchable between *Strict Residential* and *Region Compliant* — or disable all targets for **Kill-Switch-Only mode**.
-- **Multi-Browser Leak Audit & Pure-IP Profiler**: Audits active or guarded browsers (Chrome, Edge, Brave, Arc, Vivaldi, Chromium, Firefox, Safari) for WebRTC / QUIC / DoH hardening plus Clash UDP blocking rules, paired with multi-source HTTPS IP intelligence (`ipquery.io`, `ipwho.is`, RDAP, RIPEstat).
+- Grade A requires a target IP echo on the same route. Grade B confirms only the node. Grade C indicates inference or idle traffic. Grade U means unknown. Each related domain is checked separately.
+- Echo-capable targets offer **Strict Residential, Clean Non-Hosting, Region Compliant and Route Only**. The three IP policies warn when Grade A is missing. A Grade B lock requires explicit consent. Later IP samples remain informational until you unlock, rescan and accept a new baseline.
+- Custom domains without an echo endpoint and Antigravity use Route Only. Disable every target to monitor just the OS firewall. Older preferences retain the target list, selections and applicable policies.
+- Browser checks distinguish idle, unknown process state, missing policy and denied access. Firefox combines profiles. Safari is informational. Only provably effective, correctly ordered rules earn a positive blocking result. IP profiling uses ipquery.io, ipwho.is, RDAP and RIPEstat over HTTPS.
 
 ---
 
@@ -115,17 +120,14 @@ Prebuilt installers and `SHA256SUMS.txt` are published on **[Releases](https://g
 
 | Platform | Installer | Verification Status |
 | :--- | :--- | :--- |
-| **macOS Apple Silicon (M1–M4)** | `VaneLock_*_aarch64.dmg` | Previous releases have local-machine coverage. v0.3.0 firewall and packet-capture acceptance remains pending. |
-| **macOS Intel** | `VaneLock_*_x64.dmg` | Previous release CI coverage. v0.3.0 real-machine acceptance remains pending. |
-| **Windows 10 / 11 (x64)** | `VaneLock_*_x64-setup.exe` (recommended) or `*.msi` | Build/unit tests do not establish WFP leak protection. v0.3.0 real-machine acceptance remains pending. |
+| **macOS Apple Silicon** | `VaneLock_*_aarch64.dmg` | Check the verification evidence for the published build. |
+| **macOS Intel** | `VaneLock_*_x64.dmg` | Each Mac architecture is checked separately. |
+| **Windows 10 / 11 (x64)** | `VaneLock_*_x64-setup.exe` or `*.msi` | Unsigned. Check the source and SHA-256. |
 
 ### First-Launch Notes
 
-1. **macOS** (unsigned open-source build): after dragging `VaneLock.app` into `/Applications`, run once if Gatekeeper prompts:
-   ```bash
-   xattr -cr /Applications/VaneLock.app
-   ```
-2. **Windows**: run the installer (choose **More info → Run anyway** if SmartScreen prompts); start as administrator for on-demand WFP changes or approve service installation once through UAC.
+1. **macOS** supports Apple Developer ID signing and notarization. The release workflow verifies the signatures of the DMG, app, main executable and embedded service, plus notarization tickets on the app and DMG. Builds without a certificate are explicitly marked unnotarized. Check release notes and system warnings before opening.
+2. **Windows** requires administrator rights for on-demand WFP changes. For service mode, select the all-users installation and keep VaneLock and the supported Mihomo executable under protected Program Files directories.
 3. Start Clash / Mihomo with TUN enabled, click the VaneLock dial to run a check, then click **Lock** to arm the seatbelt.
 
 ---

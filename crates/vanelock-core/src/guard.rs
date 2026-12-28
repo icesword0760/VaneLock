@@ -1,20 +1,21 @@
 mod drift;
 mod firewall_ops;
+mod operations;
 pub use drift::CloseCandidate;
 use std::time::{Duration, Instant};
 
 use crate::firewall::{FirewallArmConfig, FirewallDriver};
-use crate::service_protocol::{ServiceModeSnapshot, ServiceState};
-use std::sync::Arc;
 use crate::models::{
-    default_targets, is_valid_ipv4, mask_ip, normalize_valid_domain, short_ip_fingerprint,
-    AppSnapshot, DriftItem, EvidenceGrade, FirewallPrefs, FirewallState, LockLevel, NetworkState,
-    ProbeEpoch, ProbeState, ProtectionSession, RunningProcess, ScanReport, SessionState,
-    TargetBaseline, TargetPolicy, WatchTarget,
+    default_targets, mask_ip, normalize_valid_domain, short_ip_fingerprint, AppSnapshot, DriftItem,
+    EvidenceGrade, FirewallPrefs, FirewallState, LockLevel, NetworkState, ProbeEpoch, ProbeState,
+    ProtectionSession, RunningProcess, ScanReport, SessionState, TargetBaseline, TargetPolicy,
+    WatchTarget,
 };
+use crate::service_protocol::{ServiceModeSnapshot, ServiceState};
 use anyhow::{anyhow, Result};
 use chrono::{Duration as ChronoDuration, Utc};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use uuid::Uuid;
 
 /// Maximum report age (5 minutes) allowed for locking or claiming fresh verified status (Codex P0-02/NEW-P0-01).
@@ -31,11 +32,13 @@ pub struct PrefsStateBackup {
     active_probe: Option<ProbeEpoch>,
 }
 
+#[derive(Clone)]
 pub struct GuardEngine {
     driver: Arc<dyn FirewallDriver>,
     bound_tun_device: Option<String>,
     recorded_tun_device: Option<String>,
     verification_unavailable: bool,
+    stale_records: bool,
     // Never persisted. A name alone cannot authenticate a reused utun interface.
     verified_index: Option<u32>,
     session_verified: bool,
@@ -72,6 +75,12 @@ pub struct GuardEngine {
     /// do NOT silently break report matching (Codex NEW-P1-03!).
     target_revision: u64,
     next_probe_id: u64,
+    incident_revision: u64,
+    connection_evidence_failed: bool,
+}
+
+fn private_dns(value: &str) -> bool {
+    value.parse().is_ok_and(crate::firewall::private_dns_ipv4)
 }
 
 impl Default for GuardEngine {
@@ -105,6 +114,7 @@ impl GuardEngine {
             bound_tun_device: initial.bound,
             recorded_tun_device: initial.recorded,
             verification_unavailable: initial.verification_unavailable,
+            stale_records: initial.stale_records,
             verified_index: None,
             session_verified: false,
             binding_lost: false,
@@ -135,6 +145,8 @@ impl GuardEngine {
             network_generation: 1,
             target_revision: 1,
             next_probe_id: 1,
+            incident_revision: 0,
+            connection_evidence_failed: false,
         }
     }
 
@@ -158,15 +170,15 @@ impl GuardEngine {
         for t in &mut self.targets {
             if !t.custom {
                 t.enabled = enabled_preset_ids.iter().any(|id| id == &t.id);
-                if t.trace_url.is_some() {
-                    if let Some(&pol) = preset_policies.get(&t.id) {
-                        t.policy = pol;
-                    }
-                }
+                t.policy = if t.trace_url.is_none() {
+                    TargetPolicy::RouteOnly
+                } else {
+                    preset_policies.get(&t.id).copied().unwrap_or(t.policy)
+                };
             }
         }
         self.targets.retain(|t| !t.custom);
-        for (name, domain, policy, enabled) in custom_targets {
+        for (name, domain, _policy, enabled) in custom_targets {
             if let Some(norm_domain) = normalize_valid_domain(domain) {
                 let clean_name = name.trim();
                 if clean_name.is_empty() {
@@ -182,7 +194,7 @@ impl GuardEngine {
                     trace_url: None,
                     process_patterns: vec![],
                     app_bundle_names: vec![],
-                    policy: *policy,
+                    policy: TargetPolicy::RouteOnly,
                     enabled: *enabled,
                     custom: true,
                 });
@@ -192,7 +204,7 @@ impl GuardEngine {
         self.firewall_prefs = FirewallPrefs {
             allow_lan: firewall_prefs.allow_lan,
             reboot_policy: firewall_prefs.reboot_policy,
-            company_dns: if is_valid_ipv4(dns) {
+            company_dns: if private_dns(dns) {
                 dns.to_string()
             } else {
                 String::new()
@@ -230,6 +242,9 @@ impl GuardEngine {
             for base in sess.baselines.values() {
                 groups.extend(base.proxy_chain.iter().skip(1).cloned());
             }
+            if let Some(report) = &self.last_report {
+                groups.extend(report.relevant_proxy_groups.iter().cloned());
+            }
             groups.sort();
             groups.dedup();
             return Some(groups);
@@ -240,13 +255,16 @@ impl GuardEngine {
             return Some(vec![]);
         }
         for t in enabled {
-            if let Some(obs) = report.observations.get(&t.id) {
-                groups.extend(obs.proxy_chain.iter().skip(1).cloned());
+            let obs = report.observations.get(&t.id)?;
+            if obs.proxy_chain.is_empty() {
+                return None;
             }
+            groups.extend(obs.proxy_chain.iter().skip(1).cloned());
         }
+        groups.extend(report.relevant_proxy_groups.iter().cloned());
         groups.sort();
         groups.dedup();
-        (!groups.is_empty()).then_some(groups)
+        Some(groups)
     }
 
     pub fn is_locked(&self) -> bool {
@@ -317,9 +335,12 @@ impl GuardEngine {
         if self.is_locked() {
             if matches!(
                 self.session_state,
-                SessionState::LockedGreen | SessionState::LockedWithWarnings
+                SessionState::LockedGreen
+                    | SessionState::LockedWithWarnings
+                    | SessionState::AwaitingManualRecover
             ) {
-                self.degraded_targets = vec!["检测报告已超过 5 分钟有效期，等待重新核验".to_string()];
+                self.degraded_targets =
+                    vec!["检测报告已超过 5 分钟有效期，等待重新核验".to_string()];
                 self.session_state = SessionState::EvidenceInsufficient;
                 self.expiry_notified_probe_id = self.last_report.as_ref().map(|r| r.epoch.probe_id);
                 self.bump_snapshot();
@@ -352,15 +373,14 @@ impl GuardEngine {
     }
 
     pub fn connection_read_failed(&mut self, epoch: &ProbeEpoch) -> bool {
-        if self.observation_epoch().as_ref() != Some(epoch)
-            || !matches!(
-                self.session_state,
-                SessionState::LockedGreen | SessionState::LockedWithWarnings
-            )
-        {
+        if self.observation_epoch().as_ref() != Some(epoch) || self.connection_evidence_failed {
             return false;
         }
-        self.session_state = SessionState::EvidenceInsufficient;
+        self.connection_evidence_failed = true;
+        self.incident_revision += 1;
+        if self.drifted.is_empty() && self.network_state != NetworkState::Offline {
+            self.session_state = SessionState::EvidenceInsufficient;
+        }
         self.degraded_targets = vec!["本地控制器连接列表暂不可读".into()];
         self.bump_snapshot();
         true
@@ -420,7 +440,8 @@ impl GuardEngine {
         self.network_generation += 1;
         self.network_state = NetworkState::Reconnecting;
         self.settle_until = Some(Instant::now() + Duration::from_secs(5));
-        // Let in-flight work finish. Its old generation cannot authorize actions or green.
+        self.cancel_active_scan(true);
+        // Old generations cannot authorize actions or green.
         self.report_stale = true;
         self.confirming_targets.clear();
         // Immediately revoke stale green/warning-ok when local network/topology changes while locked
@@ -474,6 +495,7 @@ impl GuardEngine {
         self.probe_state = ProbeState::Completed;
         self.report_stale = false;
         self.expiry_notified_probe_id = None;
+        self.connection_evidence_failed = false;
         match processes {
             Ok(list) => {
                 self.running_processes = list;
@@ -491,25 +513,39 @@ impl GuardEngine {
         };
         self.live_incidents
             .retain(|_, seen| *seen >= report.epoch.probe_id);
+        self.connection_evidence_failed = report.clash_up && !report.connections_readable;
         self.last_report = Some(report);
         self.recompute_session_state();
+        // A status refresh is not a new observation. Count only newly sampled events.
+        let sampled: Vec<_> = self
+            .drifted
+            .iter()
+            .filter(|item| !self.live_incidents.contains_key(&item.target_id))
+            .cloned()
+            .collect();
+        self.record_hardcore_drift(&sampled);
         self.bump_snapshot();
         true
     }
 
     /// Changing lock level does NOT invalidate an already-fresh scan report (Codex NEW-P1-03).
-    pub fn set_lock_level(&mut self, level: LockLevel) -> Result<()> {
+    pub fn set_lock_level(&mut self, level: LockLevel) -> Result<bool> {
         if self.is_locked() {
             return Err(anyhow!("锁定期间保护等级已冻结，请先解锁后再修改"));
         }
+        if self.lock_level == level {
+            return Ok(false);
+        }
         self.lock_level = level;
         self.bump_snapshot();
-        Ok(())
+        Ok(true)
     }
 
     pub fn toggle_target(&mut self, target_id: &str) -> Result<()> {
         if self.is_locked() {
-            return Err(anyhow!("锁定期间不可增删守卫目标（防止假保护或绕过熔断），请先解锁"));
+            return Err(anyhow!(
+                "锁定期间不可增删守卫目标（防止假保护或绕过熔断），请先解锁"
+            ));
         }
         let target = self
             .targets
@@ -523,7 +559,7 @@ impl GuardEngine {
         Ok(())
     }
 
-    pub fn set_target_policy(&mut self, target_id: &str, policy: TargetPolicy) -> Result<()> {
+    pub fn set_target_policy(&mut self, target_id: &str, policy: TargetPolicy) -> Result<bool> {
         if self.is_locked() {
             return Err(anyhow!("锁定期间已冻结检测标准，请先解锁后再修改"));
         }
@@ -532,7 +568,7 @@ impl GuardEngine {
             .iter_mut()
             .find(|t| t.id == target_id)
             .ok_or_else(|| anyhow!("未找到目标 {target_id}"))?;
-        if !target.custom && target.trace_url.is_none() {
+        if target.trace_url.is_none() && policy != TargetPolicy::RouteOnly {
             return Err(anyhow!("该目标不回显公网 IP，仅支持纯路由守卫"));
         }
         if target.policy != policy {
@@ -540,8 +576,9 @@ impl GuardEngine {
             self.target_revision += 1;
             self.cancel_active_scan(true);
             self.bump_snapshot();
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 
     pub fn add_custom_target(
@@ -553,12 +590,16 @@ impl GuardEngine {
         if self.is_locked() {
             return Err(anyhow!("锁定期间已冻结设置，请先解锁后再添加目标"));
         }
+        if policy != TargetPolicy::RouteOnly {
+            return Err(anyhow!("自定义目标没有 IP 回显能力，仅支持纯路由守卫"));
+        }
         let clean_name = name.trim().to_string();
         if clean_name.is_empty() {
             return Err(anyhow!("请输入目标名称"));
         }
-        let norm_domain = normalize_valid_domain(&domain)
-            .ok_or_else(|| anyhow!("请输入合法的公网域名（例如 api.stripe.com，不含协议/路径/端口）"))?;
+        let norm_domain = normalize_valid_domain(&domain).ok_or_else(|| {
+            anyhow!("请输入合法的公网域名（例如 api.stripe.com，不含协议/路径/端口）")
+        })?;
         let short_name: String = clean_name.chars().take(10).collect();
         let target = WatchTarget {
             id: format!("custom_{}", Uuid::new_v4().simple()),
@@ -596,21 +637,27 @@ impl GuardEngine {
     }
 
     /// Changing Phase 2 firewall preferences does NOT invalidate the read-only scan report (Codex NEW-P1-03).
-    pub fn update_firewall_prefs(&mut self, prefs: FirewallPrefs) -> Result<()> {
+    pub fn update_firewall_prefs(&mut self, prefs: FirewallPrefs) -> Result<bool> {
         if self.is_locked() {
             return Err(anyhow!("锁定期间已冻结防火墙设置，请先解锁"));
         }
         let dns = prefs.company_dns.trim();
-        if !dns.is_empty() && !is_valid_ipv4(dns) {
-            return Err(anyhow!("公司内网 DNS 仅接受单个合法 IPv4 地址（例如 10.0.0.53）"));
+        if !dns.is_empty() && !private_dns(dns) {
+            return Err(anyhow!(
+                "公司内网 DNS 仅接受单个私有 IPv4 地址（例如 10.0.0.53）"
+            ));
         }
-        self.firewall_prefs = FirewallPrefs {
+        let normalized = FirewallPrefs {
             allow_lan: prefs.allow_lan,
             reboot_policy: prefs.reboot_policy,
             company_dns: dns.to_string(),
         };
+        if self.firewall_prefs == normalized {
+            return Ok(false);
+        }
+        self.firewall_prefs = normalized;
         self.bump_snapshot();
-        Ok(())
+        Ok(true)
     }
 
     /// Single source of truth for whether locking is currently allowed (shared by UI & `lock()`; Codex NEW-P1-02!).
@@ -622,7 +669,10 @@ impl GuardEngine {
             return Err("当前已处于锁定状态".to_string());
         }
         if self.lock_level == LockLevel::Hardcore
-            && matches!(self.service_mode.state, ServiceState::Offline | ServiceState::VersionMismatch)
+            && matches!(
+                self.service_mode.state,
+                ServiceState::Offline | ServiceState::VersionMismatch
+            )
         {
             return Err("系统服务不可用，请先在设置中更新、修复或卸载服务模式".into());
         }
@@ -655,7 +705,9 @@ impl GuardEngine {
             return Err("无法确认唯一的 Clash 内核，请检查控制器和服务模式".into());
         }
         if !report.clash_up || report.blocking_issues > 0 || !report.tun_verified {
-            return Err("存在阻塞级前提缺失（Clash 离线 / TUN 未接管 / IPv6 风险），禁止锁定".to_string());
+            return Err(
+                "存在阻塞级前提缺失（Clash 离线 / TUN 未接管 / IPv6 风险），禁止锁定".to_string(),
+            );
         }
 
         let mut baselines = BTreeMap::new();
@@ -739,10 +791,26 @@ impl GuardEngine {
                 t.id.clone(),
                 TargetBaseline {
                     target_id: t.id.clone(),
-                    evidence: obs.evidence,
-                    raw_ip: obs.raw_ip.clone(),
-                    masked_ip: obs.masked_ip.clone(),
-                    subnet_tag: obs.subnet_tag.clone(),
+                    evidence: if t.requires_ip() {
+                        obs.evidence
+                    } else {
+                        EvidenceGrade::B
+                    },
+                    raw_ip: if t.requires_ip() {
+                        obs.raw_ip.clone()
+                    } else {
+                        None
+                    },
+                    masked_ip: if t.requires_ip() {
+                        obs.masked_ip.clone()
+                    } else {
+                        None
+                    },
+                    subnet_tag: if t.requires_ip() {
+                        obs.subnet_tag.clone()
+                    } else {
+                        String::new()
+                    },
                     proxy_chain: obs.proxy_chain.clone(),
                 },
             );
@@ -757,18 +825,33 @@ impl GuardEngine {
             .evaluate_lock_eligibility()
             .map_err(|msg| anyhow!(msg))?;
         let report = self.last_report.as_ref().unwrap();
-        if report.warn_issues > 0 && allow_warnings && expected_probe_id.is_none() {
+        // Count a missing IP once. Also protect callers that built a report without its warning.
+        let missing_ip_count = self
+            .targets
+            .iter()
+            .filter(|t| {
+                t.enabled
+                    && t.requires_ip()
+                    && baselines
+                        .get(&t.id)
+                        .is_some_and(|b| b.evidence == EvidenceGrade::B)
+            })
+            .count();
+        let warnings = report.warn_issues.max(missing_ip_count);
+        if warnings > 0 && allow_warnings && expected_probe_id.is_none() {
             return Err(anyhow!("带告警锁定必须绑定已确认的体检报告编号"));
         }
         if let Some(exp_id) = expected_probe_id {
             if report.epoch.probe_id != exp_id {
-                return Err(anyhow!("确认期间检测报告已更新，请重新查看最新结果后再锁定"));
+                return Err(anyhow!(
+                    "确认期间检测报告已更新，请重新查看最新结果后再锁定"
+                ));
             }
         }
-        if report.warn_issues > 0 && !allow_warnings {
+        if warnings > 0 && !allow_warnings {
             return Err(anyhow!(
                 "NEEDS_WARN_CONFIRM:{}:{}",
-                report.warn_issues,
+                warnings,
                 report.epoch.probe_id
             ));
         }
@@ -780,7 +863,6 @@ impl GuardEngine {
             .map(|t| t.id.clone())
             .collect();
 
-        let warnings = report.warn_issues;
         let locked_rules_fingerprint = report.rules_fingerprint;
         let locked_mode = report.clash_mode.clone();
         if self.lock_level == LockLevel::Hardcore {
@@ -808,8 +890,65 @@ impl GuardEngine {
         Ok(())
     }
 
-    pub fn confirm_manual_recover(&mut self) -> Result<()> {
-        if self.probe_state == ProbeState::Scanning || self.report_stale || self.is_report_expired() {
+    pub fn confirm_manual_recover_bound(
+        &mut self,
+        expected_probe_id: u64,
+        expected_incident_revision: u64,
+    ) -> Result<()> {
+        if self.last_report.as_ref().map(|r| r.epoch.probe_id) != Some(expected_probe_id)
+            || self.incident_revision != expected_incident_revision
+        {
+            return Err(anyhow!("确认期间报告或异常记录已更新，请重新复核"));
+        }
+        self.finish_manual_recover()
+    }
+
+    fn manual_recovery_blocked_reason(&self) -> Option<String> {
+        if !self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.manual_recovery_required)
+        {
+            return None;
+        }
+        if !self.drifted.is_empty() {
+            return Some("仍有异常连接或出口偏离，请切回原出口后重检".into());
+        }
+        if self.network_state == NetworkState::Offline {
+            return Some("Clash 当前离线，请恢复后重新检测".into());
+        }
+        if self.connection_evidence_failed {
+            return Some("最新连接列表读取失败，请重新检测".into());
+        }
+        if self.probe_state == ProbeState::Scanning || self.report_stale || self.is_report_expired()
+        {
+            return Some("请先完成一次新鲜检测".into());
+        }
+        if self.firewall_state != FirewallState::ArmedVerified || !self.session_verified {
+            return Some("尚未核验当前网卡和防火墙规则，请先恢复保护并重检".into());
+        }
+        if self.session_state != SessionState::AwaitingManualRecover {
+            return Some(
+                self.degraded_targets
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "当前出口或防火墙前提仍未恢复".into()),
+            );
+        }
+        None
+    }
+
+    #[cfg(test)]
+    fn confirm_manual_recover(&mut self) -> Result<()> {
+        self.finish_manual_recover()
+    }
+
+    fn finish_manual_recover(&mut self) -> Result<()> {
+        if let Some(reason) = self.manual_recovery_blocked_reason() {
+            return Err(anyhow!(reason));
+        }
+        if self.probe_state == ProbeState::Scanning || self.report_stale || self.is_report_expired()
+        {
             return Err(anyhow!("请先完成一次新鲜检测确认当前状态后再恢复"));
         }
         let report = self
@@ -840,6 +979,7 @@ impl GuardEngine {
 
     fn reset_session(&mut self) {
         self.session = None;
+        self.connection_evidence_failed = false;
         self.handled_ids.clear();
         self.live_incidents.clear();
         self.drifted.clear();
@@ -887,7 +1027,18 @@ impl GuardEngine {
         };
         let (firewall_label, firewall_detail, firewall_severity) = self.firewall_copy();
         AppSnapshot {
-            firewall_label, firewall_detail, firewall_severity,
+            pure_ip_route_unconfirmed: !self.report_stale
+                && !self.is_report_expired()
+                && self.last_report.as_ref().is_some_and(|r| {
+                    r.shared_checks
+                        .iter()
+                        .any(|c| c.number == 5 && c.status == crate::models::CheckStatus::Warn)
+                }),
+            incident_revision: self.incident_revision,
+            manual_recovery_blocked_reason: self.manual_recovery_blocked_reason(),
+            firewall_label,
+            firewall_detail,
+            firewall_severity,
             service_mode: self.service_mode.clone(),
             session_verified: self.session_verified,
             bound_tun_device: self.bound_tun_device.clone(),
@@ -895,7 +1046,9 @@ impl GuardEngine {
             confirming_targets: self.confirming_targets.clone(),
             snapshot_revision: self.snapshot_revision,
             os: self.os.clone(),
-            phase_notice: "硬核锁定启用系统防火墙，并可关闭已确认异常的目标连接。标准锁定仅监控报警。".to_string(),
+            phase_notice:
+                "硬核锁定启用系统防火墙，并可关闭已确认异常的目标连接。标准锁定仅监控报警。"
+                    .to_string(),
             firewall_state: self.firewall_state,
             network_state: self.network_state,
             session_state: self.session_state,
@@ -927,7 +1080,12 @@ mod tests {
     use super::*;
     use crate::models::TargetObservation;
 
-    pub(super) fn make_obs(tid: &str, grade: EvidenceGrade, ip: Option<&str>, chain: &[&str]) -> TargetObservation {
+    pub(super) fn make_obs(
+        tid: &str,
+        grade: EvidenceGrade,
+        ip: Option<&str>,
+        chain: &[&str],
+    ) -> TargetObservation {
         TargetObservation {
             live_connections: if matches!(grade, EvidenceGrade::A | EvidenceGrade::B) {
                 vec![crate::models::TargetConnectionEvidence {
@@ -978,6 +1136,8 @@ mod tests {
             observations.insert(o.target_id.clone(), o);
         }
         ScanReport {
+            relevant_proxy_groups: vec![],
+            connections_readable: true,
             controller: clash_up.then(super::phase2_tests::controller),
             rules_fingerprint: clash_up.then_some(1),
             epoch,
@@ -986,6 +1146,8 @@ mod tests {
             clash_version: clash_up.then(|| "v1.19.35".to_string()),
             clash_mode: clash_up.then(|| "rule".to_string()),
             tun_device: tun_verified.then(|| "utun4".to_string()),
+            tun_index: tun_verified.then_some(42),
+            tun_luid: tun_verified.then_some(42),
             tun_verified,
             mihomo_exe_path: None,
             service_mode_root: clash_up,
@@ -1003,6 +1165,8 @@ mod tests {
     }
 
     pub(super) fn only_claude(eng: &mut GuardEngine) {
+        eng.set_target_policy("claude", TargetPolicy::RouteOnly)
+            .unwrap();
         eng.toggle_target("codex").unwrap();
         eng.toggle_target("antigravity").unwrap();
     }
@@ -1013,12 +1177,36 @@ mod tests {
         only_claude(&mut eng);
         let ep_a = eng.begin_scan();
         let ep_b = eng.begin_scan();
-        let r_a = make_report(ep_a.clone(), true, true, 0, 0, vec![make_obs("claude", EvidenceGrade::A, Some("198.51.100.1"), &["N1"])]);
+        let r_a = make_report(
+            ep_a.clone(),
+            true,
+            true,
+            0,
+            0,
+            vec![make_obs(
+                "claude",
+                EvidenceGrade::A,
+                Some("198.51.100.1"),
+                &["N1"],
+            )],
+        );
         assert!(!eng.apply_scan_report(r_a.clone(), Ok(vec![])));
         assert_eq!(eng.probe_state(), ProbeState::Scanning);
         assert!(eng.lock(false, None).is_err());
 
-        let r_b = make_report(ep_b, true, true, 0, 0, vec![make_obs("claude", EvidenceGrade::A, Some("198.51.100.2"), &["N1"])]);
+        let r_b = make_report(
+            ep_b,
+            true,
+            true,
+            0,
+            0,
+            vec![make_obs(
+                "claude",
+                EvidenceGrade::A,
+                Some("198.51.100.2"),
+                &["N1"],
+            )],
+        );
         assert!(eng.apply_scan_report(r_b, Ok(vec![])));
         assert_eq!(eng.probe_state(), ProbeState::Completed);
         assert!(!eng.apply_scan_report(r_a, Ok(vec![])));
@@ -1042,7 +1230,19 @@ mod tests {
         let mut eng = GuardEngine::new();
         only_claude(&mut eng);
         let ep = eng.begin_scan();
-        let mut expired_r = make_report(ep, true, true, 0, 0, vec![make_obs("claude", EvidenceGrade::A, Some("198.51.100.20"), &["N1"])]);
+        let mut expired_r = make_report(
+            ep,
+            true,
+            true,
+            0,
+            0,
+            vec![make_obs(
+                "claude",
+                EvidenceGrade::A,
+                Some("198.51.100.20"),
+                &["N1"],
+            )],
+        );
         expired_r.scanned_at = Utc::now() - ChronoDuration::seconds(MAX_REPORT_AGE_SECS + 10);
         eng.apply_scan_report(expired_r, Ok(vec![]));
         assert!(eng.is_report_expired());
@@ -1051,7 +1251,19 @@ mod tests {
 
         let ep_ok = eng.begin_scan();
         eng.apply_scan_report(
-            make_report(ep_ok, true, true, 0, 0, vec![make_obs("claude", EvidenceGrade::A, Some("198.51.100.20"), &["N1"])]),
+            make_report(
+                ep_ok,
+                true,
+                true,
+                0,
+                0,
+                vec![make_obs(
+                    "claude",
+                    EvidenceGrade::A,
+                    Some("198.51.100.20"),
+                    &["N1"],
+                )],
+            ),
             Ok(vec![]),
         );
         // Changing lock_level MUST NOT falsely invalidate the fresh report (NEW-P1-03)!
@@ -1059,7 +1271,12 @@ mod tests {
         assert!(eng.snapshot().can_lock);
 
         // Adding custom target without rescan -> stale & rejected!
-        eng.add_custom_target("Stripe".into(), "api.stripe.com".into(), TargetPolicy::StrictResidential).unwrap();
+        eng.add_custom_target(
+            "Stripe".into(),
+            "api.stripe.com".into(),
+            TargetPolicy::RouteOnly,
+        )
+        .unwrap();
         assert!(eng.lock(true, None).is_err());
 
         // C-grade target -> rejected & snapshot.can_lock == false (NEW-P1-02)!
@@ -1109,23 +1326,61 @@ mod tests {
     fn t10_t11_chain_drift_and_evidence_degradation() {
         let mut eng = GuardEngine::new();
         only_claude(&mut eng);
+        eng.set_target_policy("claude", TargetPolicy::StableRegion)
+            .unwrap();
         let ep1 = eng.begin_scan();
         eng.apply_scan_report(
-            make_report(ep1, true, true, 0, 0, vec![make_obs("claude", EvidenceGrade::A, Some("198.51.100.20"), &["NodeA", "Grp"])]),
+            make_report(
+                ep1,
+                true,
+                true,
+                0,
+                0,
+                vec![make_obs(
+                    "claude",
+                    EvidenceGrade::A,
+                    Some("198.51.100.20"),
+                    &["NodeA", "Grp"],
+                )],
+            ),
             Ok(vec![]),
         );
         eng.lock(false, None).unwrap();
 
         let ep2 = eng.begin_scan();
         eng.apply_scan_report(
-            make_report(ep2, true, true, 0, 0, vec![make_obs("claude", EvidenceGrade::A, Some("198.51.100.20"), &["NodeB", "Grp"])]),
+            make_report(
+                ep2,
+                true,
+                true,
+                0,
+                0,
+                vec![make_obs(
+                    "claude",
+                    EvidenceGrade::A,
+                    Some("198.51.100.20"),
+                    &["NodeB", "Grp"],
+                )],
+            ),
             Ok(vec![]),
         );
         assert_eq!(eng.session_state(), SessionState::TrippedDrift);
 
         let ep3 = eng.begin_scan();
         eng.apply_scan_report(
-            make_report(ep3, true, true, 0, 0, vec![make_obs("claude", EvidenceGrade::B, None, &["NodeA", "Grp"])]),
+            make_report(
+                ep3,
+                true,
+                true,
+                0,
+                0,
+                vec![make_obs(
+                    "claude",
+                    EvidenceGrade::B,
+                    None,
+                    &["NodeA", "Grp"],
+                )],
+            ),
             Ok(vec![]),
         );
         assert_eq!(eng.session_state(), SessionState::EvidenceInsufficient);
@@ -1135,9 +1390,23 @@ mod tests {
     fn t12_t13_hardcore_drift_survives_offline_and_warn_probe_id_binding() {
         let mut eng = GuardEngine::new();
         only_claude(&mut eng);
+        eng.set_target_policy("claude", TargetPolicy::StableRegion)
+            .unwrap();
         let ep1 = eng.begin_scan();
         eng.apply_scan_report(
-            make_report(ep1.clone(), true, true, 0, 1, vec![make_obs("claude", EvidenceGrade::A, Some("198.51.100.20"), &["NodeA"])]),
+            make_report(
+                ep1.clone(),
+                true,
+                true,
+                0,
+                1,
+                vec![make_obs(
+                    "claude",
+                    EvidenceGrade::A,
+                    Some("198.51.100.20"),
+                    &["NodeA"],
+                )],
+            ),
             Ok(vec![]),
         );
         // Omitted or wrong expected_probe_id MUST reject warn lock (NEW-P1-04)!
@@ -1156,7 +1425,14 @@ mod tests {
         only_claude(&mut eng_direct);
         let ep_d = eng_direct.begin_scan();
         eng_direct.apply_scan_report(
-            make_report(ep_d.clone(), true, true, 0, 0, vec![make_obs("claude", EvidenceGrade::B, None, &["DIRECT"])]),
+            make_report(
+                ep_d.clone(),
+                true,
+                true,
+                0,
+                0,
+                vec![make_obs("claude", EvidenceGrade::B, None, &["DIRECT"])],
+            ),
             Ok(vec![]),
         );
         assert!(!eng_direct.snapshot().can_lock);
@@ -1166,7 +1442,19 @@ mod tests {
         let mut eng_exp = GuardEngine::new();
         only_claude(&mut eng_exp);
         let ep_e = eng_exp.begin_scan();
-        let mut r_e = make_report(ep_e, true, true, 0, 0, vec![make_obs("claude", EvidenceGrade::A, Some("198.51.100.20"), &["NodeA"])]);
+        let mut r_e = make_report(
+            ep_e,
+            true,
+            true,
+            0,
+            0,
+            vec![make_obs(
+                "claude",
+                EvidenceGrade::A,
+                Some("198.51.100.20"),
+                &["NodeA"],
+            )],
+        );
         r_e.scanned_at = Utc::now() - ChronoDuration::seconds(MAX_REPORT_AGE_SECS + 5);
         eng_exp.apply_scan_report(r_e, Ok(vec![]));
         assert!(eng_exp.check_report_expiry());
@@ -1201,7 +1489,19 @@ mod tests {
 
         let ep4 = eng.begin_scan();
         eng.apply_scan_report(
-            make_report(ep4, true, true, 0, 0, vec![make_obs("claude", EvidenceGrade::A, Some("198.51.100.20"), &["NodeA"])]),
+            make_report(
+                ep4,
+                true,
+                true,
+                0,
+                0,
+                vec![make_obs(
+                    "claude",
+                    EvidenceGrade::A,
+                    Some("198.51.100.20"),
+                    &["NodeA"],
+                )],
+            ),
             Ok(vec![]),
         );
         // Hardcore drift MUST stay latched until the user explicitly confirms recovery.

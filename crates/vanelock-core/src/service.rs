@@ -109,10 +109,11 @@ mod desktop {
             let (service, status) = status_from(platform::exchange(&Request::Status));
             match status {
                 Some(s) => FirewallObservation {
+                    stale_records: s.stale_records,
                     state: s.firewall_state,
                     bound: s.bound_tun_device,
                     recorded: s.recorded_tun_device,
-                    binding_identity: None,
+                    binding_identity: s.binding_identity,
                     verification_unavailable: false,
                     service,
                 },
@@ -192,6 +193,18 @@ mod desktop {
         }
         fn verify_kernel_rules(&self) -> Result<String> {
             Ok(self.verified_snapshot()?.1)
+        }
+        fn verify_offline_kernel_rules(&self) -> Result<String> {
+            if !platform::installed() {
+                return self.direct.verify_offline_kernel_rules();
+            }
+            Ok(self.call(Request::VerifyOffline)?.kernel_summary)
+        }
+        fn verify_offline_kernel_rules_passive(&self) -> Result<String> {
+            if !platform::installed() {
+                return self.direct.verify_offline_kernel_rules_passive();
+            }
+            Ok(self.call(Request::VerifyOffline)?.kernel_summary)
         }
         fn verified_snapshot(&self) -> Result<(FirewallState, String)> {
             if !platform::installed() {

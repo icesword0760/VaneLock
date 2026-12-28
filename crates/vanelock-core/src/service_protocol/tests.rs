@@ -7,6 +7,7 @@ fn arm() -> FirewallArmConfig {
     FirewallArmConfig {
         prefs: FirewallPrefs::default(),
         tun_device: "utun4".into(),
+        expected_tun_identity: None,
         service_mode_root: !cfg!(windows),
         mihomo_exe_path: if cfg!(windows) {
             Some(r"C:\Program Files\Clash Verge\verge-mihomo.exe".into())
@@ -84,19 +85,31 @@ fn temporary_socket_round_trip_and_authentication_fail_closed() {
         "vl-{}",
         &uuid::Uuid::new_v4().simple().to_string()[..12]
     ));
-    let listener = UnixListener::bind(&path).unwrap();
+    let listener = match UnixListener::bind(&path) {
+        Ok(listener) => Some(listener),
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => None,
+        Err(error) => panic!("temporary listener failed: {error}"),
+    };
     let token = new_token().unwrap();
     let driver = MockDriver::default();
     let call = |key: &[u8; 32], request: Request| {
+        let (stream, server_stream) = if let Some(listener) = &listener {
+            let client = UnixStream::connect(&path).unwrap();
+            let (server, _) = listener.accept().unwrap();
+            (client, server)
+        } else {
+            UnixStream::pair().unwrap()
+        };
+        let driver = &driver;
+        let token = &token;
         std::thread::scope(|s| {
-            let server = s.spawn(|| {
-                let (stream, _) = listener.accept().unwrap();
+            let server = s.spawn(move || {
+                let stream = server_stream;
                 stream
                     .set_read_timeout(Some(Duration::from_secs(2)))
                     .unwrap();
-                serve_one(stream, &token, &driver)
+                serve_one(stream, token, driver)
             });
-            let stream = UnixStream::connect(&path).unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(2)))
                 .unwrap();
@@ -124,11 +137,15 @@ fn temporary_socket_round_trip_and_authentication_fail_closed() {
         assert_eq!(status.firewall_state, expected);
         if expected == FirewallState::ArmedVerified {
             assert_eq!(status.bound_tun_device.as_deref(), Some("utun4"));
+            assert_eq!(status.binding_identity, Some(42));
             assert_eq!(status.kernel_summary, "mock rules");
         }
     }
+    let pathname_bound = listener.is_some();
     drop(listener);
-    std::fs::remove_file(&path).unwrap();
+    if pathname_bound {
+        std::fs::remove_file(&path).unwrap();
+    }
     assert!(UnixStream::connect(&path).is_err());
 }
 

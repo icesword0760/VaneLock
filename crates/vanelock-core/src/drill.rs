@@ -181,6 +181,24 @@ fn verdict(probes: [Probe; 3], local: bool, verified: bool) -> DrillResult {
     }
     result("failed", "回环、探针或防火墙状态无法确认，不能判定通过")
 }
+fn postflight_verdict(probes: [Probe; 3], local: bool, postflight: Result<String>) -> DrillResult {
+    let verified = postflight.as_ref().is_ok_and(|s| !s.trim().is_empty());
+    let mut result = verdict(probes, local, verified);
+    if !verified {
+        let detail = postflight
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "内核回读为空".into());
+        let explanation =
+            "探测前已核验内核规则；探测后未能完成非提权复核，未再次请求授权，本次不能判定通过";
+        if result.status == "failed" {
+            result.message = explanation.into();
+        }
+        result.details.push(format!("{explanation}：{detail}"));
+    }
+    result
+}
+
 fn tun_gate(status: Tun) -> Option<DrillResult> {
     match status{
  Tun::On=>Some(result("need_clash_off","检测到 Clash TUN 仍在运行，发包会走代理。请在 Clash Verge 关闭 TUN 或退出 Clash，再点开始实测。")),
@@ -195,10 +213,14 @@ pub async fn run_drill_leak_probe(engine: &mut GuardEngine) -> Result<DrillResul
     }
     // This explicit drill is the only time an elevated read may be requested.
     // Residual disk records alone must never authorize a public probe.
-    let preflight = run_drill_verify_firewall(engine)?;
-    if preflight.status != "passed" || !protected(engine.firewall_state()) {
-        return Ok(preflight);
-    }
+    let summary = engine
+        .driver()
+        .verify_offline_kernel_rules()
+        .inspect_err(|_| engine.verification_failed())?;
+    ensure!(
+        !summary.trim().is_empty(),
+        "未取得完整离线规则，未向公网发包"
+    );
     if let Some(stop) = tun_gate(tun_status().await) {
         return Ok(stop);
     }
@@ -211,9 +233,16 @@ pub async fn run_drill_leak_probe(engine: &mut GuardEngine) -> Result<DrillResul
     let local = matches!(local, Ok(Ok(())));
     let outcomes = [v4.0, dns.0, v6.0];
     // Read passively after the drill. Do not prompt for a second elevation.
-    engine.refresh_firewall();
-    let verified = tun_status().await == Tun::Off && protected(engine.firewall_state());
-    let mut r = verdict(outcomes, local, verified);
+    let tun_still_off = tun_status().await == Tun::Off;
+    let postflight = if tun_still_off {
+        engine.driver().verify_offline_kernel_rules_passive()
+    } else {
+        Err(anyhow::anyhow!("探测结束时 TUN 已开启或状态无法确认"))
+    };
+    if !postflight.as_ref().is_ok_and(|s| !s.trim().is_empty()) {
+        engine.verification_failed();
+    }
+    let mut r = postflight_verdict(outcomes, local, postflight);
     for (name, (state, detail)) in [("IPv4 HTTPS", v4), ("UDP DNS", dns), ("IPv6 HTTPS", v6)] {
         r.details.push(format!(
             "{name} · {} · {detail}",
@@ -300,5 +329,33 @@ mod safety_tests {
         ] {
             assert!(!protected(state));
         }
+    }
+}
+
+#[cfg(test)]
+mod postflight_tests {
+    use super::*;
+    #[test]
+    fn preflight_success_cannot_substitute_for_missing_passive_postflight() {
+        for summary in [Err(anyhow::anyhow!("permission denied")), Ok(String::new())] {
+            let result = postflight_verdict([Probe::Blocked; 3], true, summary);
+            assert_eq!(result.status, "failed");
+            assert!(result.message.contains("探测前已核验"));
+            assert!(result.message.contains("未再次请求授权"));
+        }
+        assert_eq!(
+            postflight_verdict([Probe::Blocked; 3], true, Ok("verified".into())).status,
+            "passed"
+        );
+        // Missing postflight evidence must never hide a positively observed leak.
+        assert_eq!(
+            postflight_verdict(
+                [Probe::Reached, Probe::Blocked, Probe::Blocked],
+                true,
+                Err(anyhow::anyhow!("denied"))
+            )
+            .status,
+            "leaked"
+        );
     }
 }

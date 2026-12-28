@@ -20,6 +20,7 @@ type ActiveTab = "home" | "verify" | "drills" | "settings";
 type ModalKind =
   | null
   | { type: "force_lock"; warnCount: number; probeId: number }
+  | { type: "manual_recover"; probeId: number; incidentRevision: number }
   | { type: "unlock"; refreshError?: string }
   | { type: "clear"; drill: boolean }
   | { type: "offline_rescue" }
@@ -52,7 +53,7 @@ const drills = [
   [
     "run_drill_disarm_verify",
     "关闭防火墙，验证干净恢复原网",
-    "演习结束点这里：一键撤掉 VaneLock 写入的全部规则（如在锁定中会同时解锁），并复查系统零残留。",
+    "演习结束点这里：撤掉 VaneLock 保护及其残留记录（锁定中会同时解锁），回读结果以本次报告为准。macOS 撤防会清空专用锚点，其他网络软件的动态规则仍需单独核验。",
     "关闭并复查",
   ],
 ] as const;
@@ -74,8 +75,14 @@ const DIAL_TICKS = Array.from({ length: 72 }, (_, i) => {
   };
 });
 
+function formatIncidentTime(value: string | null | undefined): string {
+  if (!value) return "未记录";
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? "时间未知" : date.toLocaleString();
+}
+
 function isRouteOnlyTarget(t?: WatchTarget | null) {
-  return Boolean(t && !t.traceUrl && t.policy !== "strict_residential");
+  return t?.policy === "route_only";
 }
 
 function exitChipLabel(obs?: TargetObservation) {
@@ -130,7 +137,7 @@ export default function App() {
   const [addingCustom, setAddingCustom] = useState(false);
   const [customName, setCustomName] = useState("");
   const [customDomain, setCustomDomain] = useState("");
-  const [customPolicy, setCustomPolicy] = useState<TargetPolicy>("strict_residential");
+  const [customPolicy, setCustomPolicy] = useState<TargetPolicy>("route_only");
 
   // Local draft for companyDns (Codex P2-03)
   const [dnsDraft, setDnsDraft] = useState("");
@@ -475,10 +482,15 @@ export default function App() {
   };
 
   const handleConfirmManualRecover = async () => {
+    if (modal?.type !== "manual_recover") return;
     try {
-      const updated = await invoke<AppSnapshot>("confirm_manual_recover");
+      const updated = await invoke<AppSnapshot>("confirm_manual_recover", {
+        expectedProbeId: modal.probeId,
+        expectedIncidentRevision: modal.incidentRevision,
+      });
       acceptSnapshot(updated);
-      showToast("已确认复核并恢复基线监控");
+      setModal(null);
+      showToast("已收起历史提醒，继续绿灯监控");
     } catch (e) {
       showToast(String(e));
     }
@@ -509,7 +521,7 @@ export default function App() {
     try {
       const updated = await invoke<AppSnapshot>("set_target_policy", { targetId: id, policy });
       acceptSnapshot(updated);
-      showToast("检测标准已更新，请重新检测生效");
+      showToast("检测标准已更新，将按新标准复查");
     } catch (e) {
       showToast(String(e));
     }
@@ -612,9 +624,11 @@ export default function App() {
   const canLock = snap.canLock;
   const routeOnlyTargets = activeTargets.filter((t) => isRouteOnlyTarget(t));
   const ipDegradedToNode = activeTargets.some(
-    (t) => !isRouteOnlyTarget(t) && report?.observations[t.id]?.evidence === "b"
+    (t) => !isRouteOnlyTarget(t) && (snap.session
+      ? snap.session.baselines[t.id]?.evidence === "b"
+      : report?.observations[t.id]?.evidence === "b")
   );
-  const routeUnknown = report?.sharedChecks.some((c) => c.number === 5 && c.status === "info");
+  const routeUnconfirmed = snap.pureIpRouteUnconfirmed;
   const directHit = report?.sharedChecks.some((c) => c.number === 5 && c.blocking)
     || activeTargets.some((t) => report?.observations[t.id]?.directDetected);
 
@@ -651,7 +665,7 @@ export default function App() {
         break;
       case "awaiting_manual_recover":
         leftStatusLamp = "amber";
-        leftStatusTxt = "待手动复核";
+        leftStatusTxt = "曾有偏离";
         lockComboCls = "style-amber";
         break;
       case "locked_with_warnings":
@@ -739,7 +753,7 @@ export default function App() {
     centerSub = "请查看检测明细";
     guideCls = "gc-red";
     guideText = directHit
-      ? "检测到直连。请查看明细确认受影响的连接。"
+      ? "发现直连风险，已停止外部探测。请查看明细确认受影响的目标并修正规则。"
       : "检测到系统代理或 TUN 接管条件失效（已停止自动外网探测以防本工具自身直连）。";
   } else if (snap.sessionState === "tripped_drift") {
     dialCls = "dial-tripped";
@@ -747,13 +761,13 @@ export default function App() {
     dashOffset = 0;
     pillCls = "sp-red";
     pillIcon = "alertOctagon";
-    pillTxt = `${snap.drifted.length} 个目标出口偏离`;
+    pillTxt = `${new Set(snap.drifted.map((d) => d.targetId)).size} 个目标出口偏离`;
     if (snap.drifted[0]) {
       centerMain = snap.drifted[0].actualDisplay;
       centerSub = `${snap.drifted[0].targetName} 偏离基线 ${snap.drifted[0].expectedDisplay}`;
     }
     guideCls = "gc-red";
-    guideText = `检测到出口偏离。${snap.drifted.map((d) => `${d.targetName} (${d.expectedDisplay} → ${d.actualDisplay})`).join("、")}。`;
+    guideText = `检测到 ${snap.drifted.length} 条出口偏离记录。请暂停受影响的请求，并核对下方记录。`;
   } else if (snap.sessionState === "tripped_down") {
     dialCls = "dial-tripped";
     arcStroke = "#d1342c";
@@ -785,7 +799,7 @@ export default function App() {
     guideCls = "gc-amber";
     guideText =
       snap.degradedTargets.length > 0
-        ? `本次未拿到 ${snap.degradedTargets.join("、")} 的充分出口证据。可点圆盘重测，或等下轮自动复核。`
+        ? `${snap.degradedTargets.join("、")}。可点圆盘重测，或等下轮自动复核。`
         : "当前出口证据待复核。请点击圆盘重新检测，防火墙状态以页面提示为准。";
   } else if (snap.sessionState === "awaiting_manual_recover") {
     dialCls = "dial-locked-warn";
@@ -793,9 +807,9 @@ export default function App() {
     dashOffset = 0;
     pillCls = "sp-amber";
     pillIcon = "alertTriangle";
-    pillTxt = "曾检出出口偏离 · 待确认";
+    pillTxt = "曾有出口偏离 · 待确认";
     guideCls = "gc-amber";
-    guideText = "当前活跃连接已回到原基线，但本次硬核锁定期间曾检测到出口偏离。请核对下方偏离记录，确认已处理后点击「确认复核并恢复监控」（不会重装防火墙）。";
+    guideText = "保护仍在运行且当前出口已回到基线；核对下方异常记录后，点「已知晓，恢复绿灯」即可收起提醒（不会解锁或重装防火墙）。";
   } else if (isScanning) {
     dialCls = "dial-scanning";
     arcStroke = "#e55b0c";
@@ -822,7 +836,24 @@ export default function App() {
     pillIcon = "alertTriangle";
     pillTxt = "带告警监控中";
     guideCls = "gc-amber";
-    guideText = "当前仍存在未修复告警，保持黄灯提醒（绝不伪装无条件绿灯）。";
+    const warnSummaries: string[] = [];
+    if (report) {
+      for (const c of report.sharedChecks) {
+        if (c.status === "warn" || c.status === "fail") {
+          warnSummaries.push(`底座 · ${c.title}（${c.badge}）`);
+        }
+      }
+      for (const t of activeTargets) {
+        for (const c of report.perTargetChecks[t.id] ?? []) {
+          if (c.status === "warn" || c.status === "fail") {
+            warnSummaries.push(`${t.shortName} · ${c.title}（${c.badge}）`);
+          }
+        }
+      }
+    }
+    guideText = warnSummaries.length > 0
+      ? `出口未偏移，保护仍在生效，但有 ${warnSummaries.length} 项提醒：${warnSummaries.slice(0, 2).join("；")}${warnSummaries.length > 2 ? " 等" : ""}。不影响继续使用，点下方「查看检测明细」看一眼即可，无需立刻解锁。`
+      : "出口未偏移，保护仍在生效，但存在辅助检查提醒。不影响继续使用，点下方「查看检测明细」查看，无需立刻解锁。";
   } else if (snap.reportStale) {
     dialCls = "dial-warn";
     arcStroke = "#d99007";
@@ -852,7 +883,7 @@ export default function App() {
     guideCls = cleanAndLockable ? "gc-green" : blocked ? "gc-red" : "gc-amber";
     if (directHit) {
       pillTxt = "直连告警";
-      guideText = "检测到直连，已禁止锁定。请查看检测明细。";
+      guideText = "发现直连风险，已停止外部探测并禁止锁定。请查看检测明细。";
     } else if (cleanAndLockable) {
       pillTxt = ipDegradedToNode ? "可锁定代理链" : "全部体检通过";
       guideText = ipDegradedToNode
@@ -878,13 +909,50 @@ export default function App() {
     }
   }
 
-  if (routeUnknown && pillCls === "sp-green") {
+  if (routeUnconfirmed && !directHit && !isScanning && !snap.reportStale && !snap.reportExpired && (snap.sessionState === "locked_with_warnings" || snap.sessionState === "unlocked")) {
     pillCls = "sp-amber";
     pillIcon = "alertTriangle";
     arcStroke = "#d99007";
     guideCls = "gc-amber";
     pillTxt = "纯 IP 路由待确认";
-    guideText = "收到纯 IP 回显，但这次请求是否经过代理仍待确认。";
+    guideText = report?.sharedChecks.find((c) => c.number === 5)?.detail ?? "暂未确认纯 IP 请求是否经过代理。";
+  }
+
+  if (routeUnconfirmed && !directHit && (snap.sessionState === "unlocked" || snap.sessionState === "locked_with_warnings")) {
+    leftStatusLamp = "amber";
+    leftStatusTxt = "路由待确认";
+  }
+  // An IP sample from a later report never upgrades the user-approved baseline.
+  if (ipDegradedToNode && !directHit && !isScanning && !snap.reportStale && !snap.reportExpired && (pillCls === "sp-green" || snap.sessionState === "locked_with_warnings" || (snap.sessionState === "unlocked" && canLock))) {
+    dialCls = "dial-locked-warn";
+    arcStroke = "#d99007";
+    pillCls = "sp-amber";
+    pillIcon = "alertTriangle";
+    guideCls = "gc-amber";
+    pillTxt = isLocked ? "仅锁定节点 · 尚未锁定 IP" : "IP 未回显 · 需确认降级";
+    if (!routeUnconfirmed) guideText = isLocked
+      ? "后续测到的 IP 仅供参考。"
+      : "未取得独立 IP 样本。只能在确认后按节点锁定。";
+    if (isLocked && activeTargets.length === 1 && report?.observations[activeTargets[0].id]?.evidence === "a") {
+      centerSub = activeTargets[0].shortName + " · 本次实测，未锁定";
+    }
+  }
+  if (ipDegradedToNode && isLocked && (leftStatusLamp === "green" || snap.sessionState === "locked_with_warnings")) {
+    leftStatusLamp = "amber";
+    leftStatusTxt = "仅锁定节点";
+  }
+  if ((snap.reportStale || snap.reportExpired) && pillCls === "sp-green") {
+    dialCls = "dial-locked-warn";
+    arcStroke = "#d99007";
+    pillCls = "sp-amber";
+    pillIcon = "refresh";
+    guideCls = "gc-amber";
+    pillTxt = "旧报告 · 当前出口待复核";
+    guideText = "以下出口证据已过期或网络条件已变化，不能代表当前出口正常。请重新检测。";
+    if (leftStatusLamp === "green") {
+      leftStatusLamp = "amber";
+      leftStatusTxt = "出口待复核";
+    }
   }
 
   const service = snap.serviceMode;
@@ -915,7 +983,7 @@ export default function App() {
   const fwTone: LampTone = { neutral: "gray", warning: "amber", danger: "red", success: "green" }[snap.firewallSeverity] as LampTone;
   const rescue = (
     <div className="drill-rescue">
-      在{snap.os === "windows" ? " PowerShell " : "终端"}执行以下命令，仅清除 VaneLock 保护。
+      在{snap.os === "windows" ? " PowerShell " : "终端"}执行以下命令清除 VaneLock 保护。
       <pre className="prompt-pre">{firewallInfo?.commands.join("\n") || "暂时无法读取命令"}</pre>
       <button className="btn" disabled={!firewallInfo?.commands.length} onClick={() => {
         void navigator.clipboard.writeText(firewallInfo!.commands.join("\n")).then(() => showToast("急救命令已复制")).catch(() => showToast("请手动选择并复制命令"));
@@ -952,7 +1020,7 @@ export default function App() {
     arcStroke = "#d1342c";
     pillCls = "sp-red";
     pillIcon = "alertOctagon";
-    pillTxt = `${snap.drifted.length} 个目标出口偏离`;
+    pillTxt = `${new Set(snap.drifted.map((d) => d.targetId)).size} 个目标出口偏离`;
     leftStatusLamp = "red";
     leftStatusTxt = "漂移告警";
   } else if (isLocked && (snap.networkState === "reconnecting" || snap.confirmingTargets.length > 0 || snap.sessionState === "tripped_down" || snap.sessionState === "tripped_prerequisite")) {
@@ -978,7 +1046,7 @@ export default function App() {
     pillIcon = "alertTriangle";
     pillTxt = fwLabel;
   } else if (snap.firewallState === "armed_verified") {
-    guideText += ` ${snap.firewallDetail}`;
+    if (guideCls === "gc-green") guideText += ` ${snap.firewallDetail}`;
     if (pillCls === "sp-green") pillTxt = fwLabel;
   }
   if (snap.networkState === "reconnecting" || snap.confirmingTargets.length > 0) {
@@ -986,6 +1054,9 @@ export default function App() {
       leftStatusLamp = "amber";
       leftStatusTxt = snap.confirmingTargets.length > 0 ? "出口变化复核中" : "网络恢复观察中";
     }
+  }
+  if (ipDegradedToNode && isLocked) {
+    guideText += " 仅锁定节点，尚未锁定 IP。要锁定 IP，请解锁后重检并确认。";
   }
   const driftIds = new Set(snap.drifted.map((d) => d.targetId));
   const displayTargetId =
@@ -1001,6 +1072,8 @@ export default function App() {
   const refSharedChecks = report ? report.sharedChecks.filter((c) => c.number >= 7) : [];
   const sharedIssueCount = coreSharedChecks.filter((c) => c.status === "fail" || c.status === "warn").length;
   const sharedPendingCount = coreSharedChecks.filter((c) => c.status === "pending").length;
+  const sharedVerified = coreSharedChecks.length === 6 && coreSharedChecks.every((c) => c.status === "pass");
+  const reportOutdated = snap.reportStale || snap.reportExpired;
 
   const showTopbarUpdate =
     !!updateSnap &&
@@ -1056,7 +1129,7 @@ export default function App() {
                     : "应用更新"
                 }
               >
-                <Icon name="download" size={12} />
+                <Icon name={updateSnap.phase === "error" ? "alertTriangle" : "download"} size={12} />
                 <span>
                   {updateSnap.phase === "downloading"
                     ? `${updatePct}%`
@@ -1310,15 +1383,18 @@ export default function App() {
                     !!snap.session?.baselines[t.id];
                   const isHealthyReady =
                     obs?.evidence === "a" || (routeOnly && obs?.evidence === "b") || lockedIdle;
-                  const isIpDegraded = !routeOnly && obs?.evidence === "b";
+                  const isIpDegraded = !routeOnly && (snap.session
+                    ? snap.session.baselines[t.id]?.evidence === "b" : obs?.evidence === "b");
                   const cls = isStaleData
                     ? "stale"
                     : isDrift || hasFail
                       ? "err"
-                      : hasWarn || (!isHealthyReady && !isIpDegraded)
+                      : hasWarn || isIpDegraded || !isHealthyReady
                         ? "warn"
                         : "ok";
-                  const val = lockedIdle
+                  const val = isIpDegraded && isLocked
+                    ? "仅节点 · IP 未锁定"
+                    : lockedIdle
                     ? (snap.session!.baselines[t.id].proxyChain[0] ?? exitChipLabel(obs))
                     : exitChipLabel(obs);
                   return (
@@ -1350,10 +1426,8 @@ export default function App() {
                         <Lamp tone="gray" size={9} />
                       ) : isDrift || hasFail ? (
                         <Lamp tone="red" size={9} />
-                      ) : hasWarn || (!isHealthyReady && !isIpDegraded) ? (
+                      ) : hasWarn || isIpDegraded || !isHealthyReady ? (
                         <Lamp tone="amber" size={9} />
-                      ) : isIpDegraded ? (
-                        <Lamp tone="gray" size={9} />
                       ) : isLocked ? (
                         <Icon name="lock" size={12} />
                       ) : (
@@ -1367,18 +1441,25 @@ export default function App() {
               </div>
             )}
 
-            <div className={`guide-card ${guideCls}`}>{guideText}</div>
+            {!(snap.sessionState === "awaiting_manual_recover"
+              && snap.session?.manualRecoveryRequired
+              && (snap.lastDriftIncidents?.length ?? 0) > 0
+              && guideCls === "gc-amber") && (
+              <div className={`guide-card ${guideCls}`}>{guideText}</div>
+            )}
 
             {snap.drifted.length > 0 && (
               <section className="drift-action-card" aria-label="出口漂移处置" aria-live="polite">
                 <h2><Icon name="alertOctagon" size={15} />出口变化需要处理</h2>
                 {snap.drifted.map((drift) => (
-                  <div className="drift-action-item" key={drift.targetId}>
+                  <div className="drift-action-item" key={`${drift.targetId}-${drift.process}-${drift.host}-${drift.kind}-${drift.firstSeenAt}-${drift.actualDisplay}`}>
                     <strong>{drift.targetName}{drift.kind === "direct" ? " 命中 DIRECT 直连" : drift.kind === "probe_ip" || drift.kind === "unstable_ip" ? " 探针出口发生变化" : " 使用了其他节点"}</strong>
                     <div className="drift-route"><span>原来 {drift.expectedDisplay}</span><Icon name="arrowRight" size={12} /><span>现在 {drift.actualDisplay}</span></div>
                     <p>{drift.reason}</p>
+                    <p>进程：{drift.process || "未知"} · 目标：{drift.host || "未知"}</p>
+                    <p>首次 {formatIncidentTime(drift.firstSeenAt)} · 最近 {formatIncidentTime(drift.lastSeenAt)} · 已观察 {drift.observations ?? 1} 次</p>
                     {drift.action.requested > 0 ? (
-                      <p>已请求切断 {drift.action.requested} 条异常连接，确认关闭 {drift.action.closed} 条。其他软件与网页未受影响。
+                      <p>已请求切断 {drift.action.requested} 条异常连接，确认关闭 {drift.action.closed} 条；仅针对已复核的异常连接请求止损。
                         {drift.action.stillPresent > 0 && `仍有 ${drift.action.stillPresent} 条连接存在。`}
                         {drift.action.unknown > 0 && `另有 ${drift.action.unknown} 条无法确认关闭结果。`}
                       </p>
@@ -1395,22 +1476,23 @@ export default function App() {
               </section>
             )}
 
-            {snap.drifted.length === 0 &&
-              snap.sessionState === "awaiting_manual_recover" &&
+            {snap.session?.manualRecoveryRequired &&
               (snap.lastDriftIncidents?.length ?? 0) > 0 && (
                 <section className="drift-action-card is-history" aria-label="本次锁定期间的历史偏离记录" aria-live="polite">
-                  <h2><Icon name="alertTriangle" size={15} />刚才曾检测到出口偏离（已恢复）</h2>
+                  <h2><Icon name="alertTriangle" size={15} />刚才抓到过出口偏离（现已恢复 · 保护未中断）</h2>
                   {(snap.lastDriftIncidents ?? []).map((drift) => (
-                    <div className="drift-action-item" key={drift.targetId}>
+                    <div className="drift-action-item" key={`${drift.targetId}-${drift.process}-${drift.host}-${drift.kind}-${drift.firstSeenAt}-${drift.actualDisplay}`}>
                       <strong>{drift.targetName}{drift.kind === "direct" ? " 曾命中 DIRECT 直连" : drift.kind === "probe_ip" || drift.kind === "unstable_ip" ? " 探针出口曾发生变化" : " 曾使用了其他节点"}</strong>
                       <div className="drift-route"><span>基线 {drift.expectedDisplay}</span><Icon name="arrowRight" size={12} /><span>曾偏离至 {drift.actualDisplay}</span></div>
                       <p>{drift.reason}</p>
+                      <p>进程：{drift.process || "未知"} · 目标：{drift.host || "未知"}</p>
+                      <p>首次 {formatIncidentTime(drift.firstSeenAt)} · 最近 {formatIncidentTime(drift.lastSeenAt)} · 已观察 {drift.observations ?? 1} 次</p>
                       {drift.action.requested > 0 && (
                         <p>当时已请求切断 {drift.action.requested} 条异常连接，确认关闭 {drift.action.closed} 条。</p>
                       )}
                     </div>
                   ))}
-                  <p className="drift-action-note">当前活跃连接已正常。如是短命进程或临时切节点导致，请确认规则已补齐后再点下方「确认复核并恢复监控」。</p>
+                  <p className="drift-action-note">{snap.manualRecoveryBlockedReason ?? "监控与防裸连全程仍在运行。看完记录（或补齐 Clash 规则）后，点下方「已知晓，恢复绿灯」收起本次提醒即可；不会解锁，也不会重装防火墙。"}</p>
                 </section>
               )}
 
@@ -1418,10 +1500,10 @@ export default function App() {
               {snap.rebindRequired && (
                 <button className="btn btn-amber" disabled={!!busy || isScanning} onClick={() => setModal({ type: "rebind" })}>重新绑定当前 TUN</button>
               )}
-              {snap.sessionState === "awaiting_manual_recover" && (
-                <button className="btn btn-green" onClick={handleConfirmManualRecover}>
+              {snap.session?.manualRecoveryRequired && (
+                <button className="btn btn-amber" disabled={!!busy || isScanning || !!snap.manualRecoveryBlockedReason || snap.sessionState !== "awaiting_manual_recover" || !report} title={snap.manualRecoveryBlockedReason ?? undefined} onClick={() => report && setModal({ type: "manual_recover", probeId: report.epoch.probeId, incidentRevision: snap.incidentRevision })}>
                   <Icon name="check" size={13} />
-                  <span>确认复核并恢复监控</span>
+                  <span>已知晓，恢复绿灯</span>
                 </button>
               )}
               {(snap.sessionState === "tripped_drift" ||
@@ -1512,12 +1594,13 @@ export default function App() {
                       const routeOnly = isRouteOnlyTarget(t);
                       const isStaleData = snap.reportExpired || snap.reportStale;
                       const isVerified = obs && (obs.evidence === "a" || obs.evidence === "b");
+                      const nodeOnlyBaseline = !routeOnly && snap.session?.baselines[t.id]?.evidence === "b";
                       const tone: LampTone =
                         !clashUp || !hasList || isStaleData || (hasPending && !issueCount)
                           ? "gray"
                           : hasFail
                             ? "red"
-                            : hasWarn || !isVerified
+                            : hasWarn || nodeOnlyBaseline || !isVerified
                               ? "amber"
                               : obs.evidence === "b" && !routeOnly ? "gray" : "green";
                       const statusLabel =
@@ -1531,7 +1614,7 @@ export default function App() {
                                 ? "暂无流量"
                                 : routeOnly
                                   ? "路由正常"
-                                  : obs.evidence === "b" ? "节点正常" : "实测出口";
+                                  : nodeOnlyBaseline ? "IP 尚未锁定" : obs.evidence === "b" ? "仅节点已确认" : "实测出口";
                       return (
                         <button
                           key={t.id}
@@ -1561,6 +1644,8 @@ export default function App() {
                         className={`tag ${
                           displayed?.directDetected
                             ? "tag-fail"
+                            : snap.reportStale || snap.reportExpired || (displayTargetId && !isRouteOnlyTarget(displayedTarget) && snap.session?.baselines[displayTargetId]?.evidence === "b")
+                              ? "tag-warn"
                             : displayed?.evidence === "a" ||
                                 (isRouteOnlyTarget(displayedTarget) && displayed?.evidence === "b")
                               ? "tag-pass"
@@ -1577,12 +1662,14 @@ export default function App() {
                           ? "纯路由守卫（不测 IP，只核验代理链与防直连）"
                           : displayedTarget.policy === "strict_residential"
                             ? "严格住宅（本土宽带 ASN + 非机房/代理）· 可在设置中切换"
-                            : "地区合规（支持区 + 0 直连不漂移）· 可在设置中切换"}
+                            : displayedTarget.policy === "clean_non_hosting"
+                              ? "干净非机房（非机房且无代理风险标记）· 可在设置中切换"
+                              : "地区合规（支持区 + 0 直连不漂移）· 可在设置中切换"}
                       </div>
                     )}
-                    {!isRouteOnlyTarget(displayedTarget) && displayed?.evidence === "b" && !displayed.directDetected && (
+                    {!isRouteOnlyTarget(displayedTarget) && (displayed?.evidence === "b" || (displayTargetId && snap.session?.baselines[displayTargetId]?.evidence === "b")) && !displayed?.directDetected && (
                       <div className="trow-sub">
-                        本目标当前暂未拿到公网 IP 回显，仅已确认代理链。
+                        {displayTargetId && snap.session?.baselines[displayTargetId]?.evidence === "b" ? "本目标仅锁定节点，尚未锁定 IP。此处即使显示新的实测 IP，也不能用于比较 IP 漂移；请解锁、重检并确认后建立新的 IP 基线。" : "本目标当前暂未拿到公网 IP 回显，仅已确认代理链。"}
                       </div>
                     )}
                     {(report.perTargetChecks[displayTargetId] ?? []).length === 0 ? (
@@ -1605,18 +1692,22 @@ export default function App() {
                     </span>
                     <span
                       className={`tag ${
-                        sharedIssueCount > 0
+                        reportOutdated
+                          ? "tag-pending"
+                          : sharedIssueCount > 0
                           ? "tag-fail"
-                          : sharedPendingCount > 0 || routeUnknown
+                          : sharedPendingCount > 0 || !sharedVerified
                             ? "tag-pending"
                             : "tag-pass"
                       }`}
                     >
-                      {sharedIssueCount > 0
+                      {reportOutdated
+                        ? "旧报告 · 请复核"
+                        : sharedIssueCount > 0
                         ? `${sharedIssueCount} 项异常`
                         : sharedPendingCount > 0
                           ? `${sharedPendingCount} 项待恢复`
-                          : routeUnknown ? "纯 IP 路由待确认" : "底座正常"}
+                          : sharedVerified ? "本次检查通过" : "证据范围见明细"}
                     </span>
                   </div>
                   {coreSharedChecks.map((item) => (
@@ -1629,9 +1720,9 @@ export default function App() {
                     <div className="sec-box-hd">
                       <span className="sec-box-hd-title">
                         <Icon name="clipboard" size={14} />
-                        <span>浏览器分身参考（不计入异常）</span>
+                        <span>浏览器与补充检查</span>
                       </span>
-                      <span className="tag tag-info">仅供参考</span>
+                      <span className="tag tag-info">以逐项结论为准</span>
                     </div>
                     {refSharedChecks.map((item) => (
                       <CheckRow key={item.number} item={item} />
@@ -1847,7 +1938,7 @@ export default function App() {
               )}
             </div>
             <div className="policy-legend">
-              检测标准可按目标自由切换：<strong>严格住宅</strong>（本土宽带 ASN + 非机房/代理）｜<strong>地区合规</strong>（支持区 + 0 直连不漂移）｜<strong>纯路由</strong>（不回显 IP，只盯代理链）。
+              检测标准可按目标自由切换：<strong>严格住宅</strong>（本土宽带 ASN + 非机房/代理）｜<strong>干净非机房</strong>（非机房且无代理风险标记）｜<strong>地区合规</strong>（支持区 + 0 直连不漂移）｜<strong>纯路由</strong>（不回显 IP，只盯代理链）。
             </div>
 
             {addingCustom && !isLocked && (
@@ -1875,8 +1966,7 @@ export default function App() {
                     value={customPolicy}
                     onChange={(e) => setCustomPolicy(e.target.value as TargetPolicy)}
                   >
-                    <option value="strict_residential">严格：住宅网络特征 + 不漂移</option>
-                    <option value="stable_region">标准：支持区稳定不漂移</option>
+                    <option value="route_only">纯路由：仅核验代理链，不测 IP</option>
                   </select>
                   <button className="btn btn-green" onClick={handleAddCustom}>
                     保存并启用
@@ -1901,9 +1991,9 @@ export default function App() {
                             <span>基线 {drift.expectedDisplay} → 偏离 {drift.actualDisplay}</span>
                           </span>
                         ) : base ? (
-                          <span className="tag tag-pass">
+                          <span className={`tag ${!isRouteOnlyTarget(t) && base.evidence === "b" ? "tag-warn" : "tag-pass"}`}>
                             <Icon name="lock" size={10.5} />
-                            <span>已锁{isRouteOnlyTarget(t) ? "路由" : "基线"} {base.maskedIp ?? base.proxyChain[0] ?? "代理链"}</span>
+                            <span>{!isRouteOnlyTarget(t) && base.evidence === "b" ? "仅锁定节点 · 尚未锁定 IP" : `已锁${isRouteOnlyTarget(t) ? "路由" : "基线"} ${base.maskedIp ?? base.proxyChain[0] ?? "代理链"}`}</span>
                           </span>
                         ) : obs ? (
                           <span className="tag tag-info">
@@ -1912,7 +2002,7 @@ export default function App() {
                         ) : null}
                       </div>
                       <div className="trow-sub" style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 6, marginTop: 4 }}>
-                        {t.traceUrl || t.custom ? (
+                        {t.traceUrl ? (
                           <select
                             className="select-field select-compact"
                             disabled={isLocked}
@@ -1921,7 +2011,9 @@ export default function App() {
                             onChange={(e) => void handleSetTargetPolicy(t.id, e.target.value as TargetPolicy)}
                           >
                             <option value="strict_residential">严格住宅</option>
+                            <option value="clean_non_hosting">干净非机房</option>
                             <option value="stable_region">地区合规</option>
+                            <option value="route_only">纯路由</option>
                           </select>
                         ) : (
                           <span>纯路由守卫（不测 IP）</span>
@@ -1952,7 +2044,7 @@ export default function App() {
             <div className="sec-box">
               {!report || (report.browsers ?? []).length === 0 ? (
                 <div className="trow-sub" style={{ padding: "6px 0" }}>
-                  暂未扫描到已安装的主流浏览器（支持 Chrome / Edge / Brave / Arc / Firefox / Safari）。
+                  本次未获得浏览器清单；不能据此确认没有运行中的浏览器或防漏已通过。
                 </div>
               ) : (
                 (report.browsers ?? []).map((b) => {
@@ -1962,18 +2054,19 @@ export default function App() {
                       <div style={{ flex: 1 }}>
                         <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 5 }}>
                           <strong>{b.name}</strong>
-                          {b.running && <span className="tag tag-info">运行中</span>}
+                          {reportOutdated && <span className="tag tag-pending">旧结果</span>}
+                          {b.runningUnknown ? <span className="tag tag-warn">运行状态未知</span> : b.running ? <span className="tag tag-info">运行中</span> : <span className="tag tag-pending">未运行</span>}
                           {!b.readable ? (
-                            <span className="tag tag-pending">系统受限</span>
-                          ) : b.hardened ? (
+                            <span className="tag tag-pending">{b.id === "safari" ? "只读参考" : b.policyReadState === "permission_denied" ? "权限受限" : "策略读取不完整"}</span>
+                          ) : b.hardened && !b.runningUnknown && !reportOutdated ? (
                             <span className="tag tag-pass">已加固</span>
                           ) : (
-                            <span className="tag tag-warn">缺防漏策略</span>
+                            <span className="tag tag-warn">{reportOutdated ? "当前状态待复核" : b.runningUnknown ? "证据不足" : "缺防漏策略"}</span>
                           )}
                         </div>
                         <div className="trow-sub">{b.note}</div>
                       </div>
-                      {b.readable ? (
+                      {b.id !== "safari" && b.id !== "unknown" ? (
                         <button
                           className={`sw ${isGuarded ? "on" : ""}`}
                           disabled={isLocked}
@@ -2015,7 +2108,7 @@ export default function App() {
                 <div>
                   <strong>允许本机与当前局域网设备通信</strong>
                   <div className="trow-sub">
-                    允许私网通信，拦截私网 53 和 853 端口。公司 DNS 仅例外放行 53。
+                    关闭 LAN 仍会拦截私网 DNS 的 53 和 853 端口。开启 LAN 时可例外放行指定公司 DNS 的 53 端口，紧急断流不保留这条例外。
                   </div>
                 </div>
                 <button
@@ -2055,7 +2148,7 @@ export default function App() {
                 <div>
                   <strong>公司内网专用 DNS（绝大多数人留空即可）</strong>
                   <div className="trow-sub">
-                    输入完整 IPv4 后点击「保存」（例如 10.0.0.53）。
+                    仅接受私网、运营商共享或链路本地 IPv4 地址。填写后点击「保存」。
                   </div>
                 </div>
                 <div style={{ display: "flex", gap: 6 }}>
@@ -2082,8 +2175,8 @@ export default function App() {
 
             <div className="sec-box sec-box-danger drill-card">
               <strong>紧急恢复联网</strong>
-              <div>仅移除 VaneLock 的规则并解锁。不卸载软件，不改动 Clash 配置。关闭窗口后保护仍可继续运行。</div>
-              <button className="btn btn-danger" disabled={!!busy} onClick={() => setModal({ type: "clear", drill: false })}>清除全部防火墙规则（恢复系统默认网络）</button>
+              <div>撤除 VaneLock 防线并解锁，不卸载软件、不改动 Clash 配置。macOS 首次挂载可能重载 PF 主规则，影响其他网络软件的动态规则。撤防会保留空锚点。</div>
+              <button className="btn btn-danger" disabled={!!busy} onClick={() => setModal({ type: "clear", drill: false })}>清除 VaneLock 保护及残留记录</button>
             </div>
 
             <div className="sec-hd">4. 关于、更新与开源项目</div>
@@ -2326,6 +2419,17 @@ export default function App() {
                 </div>
               </>
             )}
+            {modal.type === "manual_recover" && (
+              <>
+                <div className="modal-title modal-title-amber"><Icon name="alertTriangle" size={16} />收起历史偏离提醒，恢复绿灯？</div>
+                <div className="modal-body">确认你已查看并处理刚才的异常记录。本次操作<strong>不会解锁、不会断网、也不会重装防火墙</strong>，只是把黄灯提醒收起来继续保持当前锁定。<p className="trow-sub">绑定报告 #{modal.probeId} · 事件版本 #{modal.incidentRevision}；如有新偏离会再次提醒。</p>{snap.manualRecoveryBlockedReason && <p>{snap.manualRecoveryBlockedReason}</p>}</div>
+                {(report?.epoch.probeId !== modal.probeId || snap.incidentRevision !== modal.incidentRevision) && <p className="trow-sub">报告或事件已更新，请关闭此窗口后重新确认。</p>}
+                <div className="modal-actions">
+                  <button className="btn" onClick={() => setModal(null)}>取消</button>
+                  <button className="btn btn-amber" disabled={!!busy || isScanning || !!snap.manualRecoveryBlockedReason || report?.epoch.probeId !== modal.probeId || snap.incidentRevision !== modal.incidentRevision || snap.sessionState !== "awaiting_manual_recover"} onClick={handleConfirmManualRecover}>已知晓，恢复绿灯</button>
+                </div>
+              </>
+            )}
             {modal.type === "force_lock" && (
               <>
                 <div className="modal-title modal-title-amber">
@@ -2334,7 +2438,8 @@ export default function App() {
                 </div>
                 <div className="modal-body">
                   {snap.phaseNotice}<br />
-                  带告警锁定后，圆盘与托盘会持续保持<strong>黄色告警状态（绝不伪装无条件绿灯）</strong>。本次确认绑定当前体检报告 #{modal.probeId}，若后台产出新报告将自动要求重新确认。
+                  {ipDegradedToNode && <p><strong>仅锁定节点，尚未锁定 IP。</strong>IP 回显恢复后也不会自动建立 IP 基线；需要解锁后重新检测并确认。</p>}
+                  带告警锁定后，圆盘与托盘会保持<strong>黄色提醒</strong>直到告警消除。本次确认绑定当前体检报告 #{modal.probeId}，若后台产出新报告将自动要求重新确认。
                 </div>
                 <div className="modal-actions">
                   <button className="btn" onClick={() => setModal(null)}>
@@ -2397,7 +2502,7 @@ export default function App() {
                 <div className="modal-body">
                   {rescueNotice && <p>{rescueNotice}</p>}
                   <p style={{ marginTop: 0, marginBottom: 8 }}>
-                    仅清除 VaneLock 写入的系统规则并解除锁定，<strong>不会改动 Clash 配置</strong>。撤防后请自行确认 Clash 的 TUN 和分流规则，当前出口是否安全仍需复核。
+                    清除 VaneLock 保护并解除锁定，<strong>不会改动 Clash 配置</strong>。撤防后请自行确认 Clash 的 TUN 和分流规则，当前出口是否安全仍需复核。
                   </p>
                   <p style={{ marginTop: 0, marginBottom: 0 }}>
                     <strong>注意：</strong>关闭后相当于解开安全带——万一后续 Clash 断开、崩溃或重启，系统不会再帮你自动断网兜底。如果接下来要关 Clash 或换节点，请先退出 Claude 等敏感应用。

@@ -27,7 +27,8 @@ const LEGACY_HELPER: &str = "/Library/PrivilegedHelperTools/io.vanelock.service"
 // Install inside a `.bundle` with Info.plist and plain executable name `vanelock-service`.
 const HELPER_BUNDLE: &str = "/Library/PrivilegedHelperTools/io.vanelock.service.bundle";
 const HELPER_CONTENTS: &str = "/Library/PrivilegedHelperTools/io.vanelock.service.bundle/Contents";
-const HELPER_MACOS: &str = "/Library/PrivilegedHelperTools/io.vanelock.service.bundle/Contents/MacOS";
+const HELPER_MACOS: &str =
+    "/Library/PrivilegedHelperTools/io.vanelock.service.bundle/Contents/MacOS";
 const HELPER_PLIST: &str =
     "/Library/PrivilegedHelperTools/io.vanelock.service.bundle/Contents/Info.plist";
 const HELPER: &str =
@@ -186,10 +187,193 @@ fn process_path(pid: libc::pid_t) -> Result<PathBuf> {
         .context("客户端程序路径无效")?;
     Ok(PathBuf::from(std::str::from_utf8(&buffer[..end])?))
 }
+// Check the running code object, not just the executable bytes on disk. A
+// debugger/injected/invalid guest must not inherit trust from a matching path.
+mod signing {
+    use super::*;
+    use std::ffi::c_void;
+    type Ref = *const c_void;
+    #[link(name = "Security", kind = "framework")]
+    unsafe extern "C" {
+        fn SecCodeCopySelf(flags: u32, code: *mut Ref) -> i32;
+        fn SecRequirementCreateWithString(text: Ref, flags: u32, requirement: *mut Ref) -> i32;
+        fn SecStaticCodeCreateWithPath(path: Ref, flags: u32, code: *mut Ref) -> i32;
+        fn SecStaticCodeCheckValidity(code: Ref, flags: u32, requirement: Ref) -> i32;
+        fn SecCodeCopyGuestWithAttributes(
+            host: Ref,
+            attributes: Ref,
+            flags: u32,
+            code: *mut Ref,
+        ) -> i32;
+        fn SecCodeCheckValidity(code: Ref, flags: u32, requirement: Ref) -> i32;
+        fn SecCodeCopySigningInformation(code: Ref, flags: u32, info: *mut Ref) -> i32;
+        static kSecGuestAttributePid: Ref;
+        static kSecCodeInfoTeamIdentifier: Ref;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFNumberCreate(allocator: Ref, kind: isize, value: *const c_void) -> Ref;
+        fn CFStringCreateWithCString(allocator: Ref, text: *const i8, encoding: u32) -> Ref;
+        fn CFURLCreateFromFileSystemRepresentation(
+            allocator: Ref,
+            bytes: *const u8,
+            length: isize,
+            directory: bool,
+        ) -> Ref;
+        fn CFDictionaryCreate(
+            allocator: Ref,
+            keys: *const Ref,
+            values: *const Ref,
+            count: isize,
+            key_callbacks: Ref,
+            value_callbacks: Ref,
+        ) -> Ref;
+        fn CFDictionaryGetValue(dictionary: Ref, key: Ref) -> Ref;
+        fn CFStringGetCString(value: Ref, buffer: *mut i8, size: isize, encoding: u32) -> bool;
+        fn CFRelease(value: Ref);
+    }
+    struct Owned(Ref);
+    impl Drop for Owned {
+        fn drop(&mut self) {
+            unsafe { CFRelease(self.0) }
+        }
+    }
+    fn owned(value: Ref) -> Result<Owned> {
+        ensure!(!value.is_null(), "无法读取运行时代码签名");
+        Ok(Owned(value))
+    }
+    unsafe fn team(code: Ref, runtime: bool) -> Result<Option<String>> {
+        let validity = if runtime {
+            SecCodeCheckValidity(code, 0, std::ptr::null())
+        } else {
+            SecStaticCodeCheckValidity(code, 1 << 4, std::ptr::null())
+        };
+        if validity == -67062 {
+            // Local development builds may be unsigned in either Cargo profile.
+            // Invalid signatures fail below; never downgrade a broken signature.
+            return Ok(None);
+        }
+        ensure!(validity == 0, "运行时代码签名无效 ({validity})");
+        let mut raw = std::ptr::null();
+        ensure!(
+            SecCodeCopySigningInformation(code, 2, &mut raw) == 0,
+            "无法读取签名身份"
+        );
+        let info = owned(raw)?;
+        let value = CFDictionaryGetValue(info.0, kSecCodeInfoTeamIdentifier);
+        if value.is_null() {
+            return Ok(None);
+        }
+
+        let mut bytes = [0i8; 256];
+        ensure!(
+            CFStringGetCString(value, bytes.as_mut_ptr(), bytes.len() as isize, 0x08000100),
+            "签名身份无效"
+        );
+        let text = std::ffi::CStr::from_ptr(bytes.as_ptr())
+            .to_str()?
+            .to_owned();
+        ensure!(!text.is_empty(), "签名发布者为空");
+        // A self-signed certificate can copy a Team string. Require an Apple
+        // signing chain as well, before trusting any non-development identity.
+        let anchor = owned(CFStringCreateWithCString(
+            std::ptr::null(),
+            c"anchor apple generic".as_ptr(),
+            0x08000100,
+        ))?;
+        let mut raw = std::ptr::null();
+        ensure!(
+            SecRequirementCreateWithString(anchor.0, 0, &mut raw) == 0,
+            "无法建立发布者信任要求"
+        );
+        let requirement = owned(raw)?;
+        let anchored = if runtime {
+            SecCodeCheckValidity(code, 0, requirement.0)
+        } else {
+            SecStaticCodeCheckValidity(code, 1 << 4, requirement.0)
+        };
+        ensure!(anchored == 0, "签名未通过 Apple 发布者信任校验");
+        Ok(Some(text))
+    }
+    pub(super) fn file(path: &Path) -> Result<()> {
+        use std::os::unix::ffi::OsStrExt;
+        let mut magic = [0u8; 4];
+        File::open(path)?.read_exact(&mut magic)?;
+        ensure!(
+            matches!(
+                magic,
+                [0xcf, 0xfa, 0xed, 0xfe]
+                    | [0xfe, 0xed, 0xfa, 0xcf]
+                    | [0xce, 0xfa, 0xed, 0xfe]
+                    | [0xfe, 0xed, 0xfa, 0xce]
+                    | [0xca, 0xfe, 0xba, 0xbe]
+                    | [0xbe, 0xba, 0xfe, 0xca]
+                    | [0xca, 0xfe, 0xba, 0xbf]
+                    | [0xbf, 0xba, 0xfe, 0xca]
+            ),
+            "安装程序不是 Mach-O 可执行文件"
+        );
+        unsafe {
+            let bytes = path.as_os_str().as_bytes();
+            let url = owned(CFURLCreateFromFileSystemRepresentation(
+                std::ptr::null(),
+                bytes.as_ptr(),
+                bytes.len() as isize,
+                false,
+            ))?;
+            let mut raw = std::ptr::null();
+            ensure!(
+                SecStaticCodeCreateWithPath(url.0, 0, &mut raw) == 0,
+                "无法验证安装程序签名"
+            );
+            let installed = owned(raw)?;
+            let mut raw = std::ptr::null();
+            ensure!(SecCodeCopySelf(0, &mut raw) == 0, "无法验证当前程序签名");
+            let me = owned(raw)?;
+            ensure!(
+                team(me.0, true)? == team(installed.0, false)?,
+                "安装程序与应用的签名发布者不一致"
+            );
+        }
+        Ok(())
+    }
+    pub(super) fn peer(pid: libc::pid_t) -> Result<()> {
+        unsafe {
+            let mut raw = std::ptr::null();
+            ensure!(SecCodeCopySelf(0, &mut raw) == 0, "无法验证服务签名");
+            let me = owned(raw)?;
+            let number = owned(CFNumberCreate(
+                std::ptr::null(),
+                3,
+                (&pid as *const i32).cast(),
+            ))?;
+            let key = kSecGuestAttributePid;
+            let attributes = owned(CFDictionaryCreate(
+                std::ptr::null(),
+                &key,
+                &number.0,
+                1,
+                std::ptr::null(),
+                std::ptr::null(),
+            ))?;
+            let mut raw = std::ptr::null();
+            ensure!(
+                SecCodeCopyGuestWithAttributes(std::ptr::null(), attributes.0, 0, &mut raw) == 0,
+                "无法验证对端运行时代码"
+            );
+            let guest = owned(raw)?;
+            ensure!(
+                team(me.0, true)? == team(guest.0, true)?,
+                "服务与应用的签名发布者不一致"
+            );
+        }
+        Ok(())
+    }
+}
 fn allowed_uid(peer_uid: u32, owner_uid: u32) -> bool {
     peer_uid == 0 || peer_uid == owner_uid
 }
-fn authorize(stream: &UnixStream, uid: u32, expected: &Path) -> Result<()> {
+fn authorize(stream: &UnixStream, uid: u32, expected: &Path) -> Result<bool> {
     let (actual_uid, pid) = peer(stream)?;
     ensure!(allowed_uid(actual_uid, uid), "客户端用户不匹配");
     no_symlinks(expected, uid)?;
@@ -198,12 +382,17 @@ fn authorize(stream: &UnixStream, uid: u32, expected: &Path) -> Result<()> {
         "客户端路径不是规范路径"
     );
     let actual = process_path(pid)?;
-    ensure!(
-        actual == expected && fs::canonicalize(&actual)? == expected,
-        "客户端程序不匹配"
-    );
-    Ok(())
+    let desktop = actual == expected && fs::canonicalize(&actual)? == expected;
+    let installer =
+        actual_uid == 0 && actual == Path::new(HELPER) && fs::canonicalize(&actual)? == actual;
+    ensure!(desktop || installer, "客户端程序不匹配");
+    if installer {
+        regular(&actual, 0, 0o755)?;
+    }
+    signing::peer(pid)?;
+    Ok(desktop)
 }
+
 struct Deadline {
     stream: UnixStream,
     read: Instant,
@@ -245,7 +434,22 @@ impl Deadline {
             if ready == 0 {
                 return Err(io::Error::new(io::ErrorKind::TimedOut, message));
             }
-            return Ok(());
+            if poll.revents & libc::POLLNVAL != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid service descriptor",
+                ));
+            }
+            // POLLIN may accompany HUP: drain already buffered reply bytes first.
+            if poll.revents & events != 0
+                || (events == libc::POLLIN && poll.revents & libc::POLLHUP != 0)
+            {
+                return Ok(());
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "service peer closed",
+            ));
         }
     }
 }
@@ -357,7 +561,12 @@ fn connect(path: &Path) -> Result<UnixStream> {
 pub fn exchange(
     request: &crate::service_protocol::Request,
 ) -> Result<crate::service_protocol::Reply> {
-    let uid = unsafe { libc::geteuid() };
+    exchange_for_uid(unsafe { libc::geteuid() }, request)
+}
+fn exchange_for_uid(
+    uid: u32,
+    request: &crate::service_protocol::Request,
+) -> Result<crate::service_protocol::Reply> {
     // owner.uid and allowed_client.path intentionally remain root-only. A desktop
     // client proves ownership by reading its 0600 token, then verifies the peer UID.
     no_symlinks(Path::new(STORE), 0)?;
@@ -377,8 +586,13 @@ pub fn exchange(
         "服务 socket 不可信"
     );
     let stream = connect(Path::new(SOCKET)).context("无法连接 VaneLock 服务，请修复服务")?;
-    let (server_uid, _) = peer(&stream)?;
+    let (server_uid, server_pid) = peer(&stream)?;
     ensure!(server_uid == 0, "拒绝连接非 root 服务");
+    ensure!(
+        process_path(server_pid)? == Path::new(HELPER),
+        "服务程序路径不匹配"
+    );
+    signing::peer(server_pid)?;
     let now = Instant::now();
     crate::service_protocol::client_exchange(
         Deadline::new(
@@ -409,6 +623,7 @@ pub fn manage(install: bool) -> Result<()> {
     let client = fs::canonicalize(std::env::current_exe()?)?;
     no_symlinks(&client, uid)?;
     let helper = crate::service_protocol::helper_path()?;
+    signing::file(&helper)?;
     let bytes = fs::read(&helper)?;
     let digest: String = Sha256::digest(bytes)
         .iter()
@@ -431,28 +646,31 @@ pub fn manage(install: bool) -> Result<()> {
         "do shell script {} with administrator privileges",
         serde_json::to_string(&shell)?
     );
-    let status = Command::new("/usr/bin/osascript")
-        .arg("-e")
-        .arg(apple)
-        .status()?;
-    ensure!(status.success(), "服务管理取消或失败");
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let response = crate::firewall::with_command_deadline(deadline, || {
+        crate::firewall::bounded_command(Command::new("/usr/bin/osascript").arg("-e").arg(apple))
+    })?;
+    ensure!(
+        response.status.success(),
+        "服务管理取消或失败，请复核当前服务状态"
+    );
     if install {
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(10) {
-            if token(uid).is_ok()
-                && fs::symlink_metadata(SOCKET).is_ok()
-                && connect(Path::new(SOCKET)).is_ok()
+            if exchange(&crate::service_protocol::Request::Status)
+                .and_then(crate::service_protocol::require_ready)
+                .is_ok()
             {
                 return Ok(());
             }
             std::thread::sleep(Duration::from_millis(100));
         }
-        let launch_info = Command::new("/bin/launchctl")
-            .args(["print", &format!("system/{LABEL}")])
-            .output()
-            .ok()
-            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-            .unwrap_or_default();
+        let launch_info = crate::firewall::bounded_command(
+            Command::new("/bin/launchctl").args(["print", &format!("system/{LABEL}")]),
+        )
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
         if launch_info.contains("OS_REASON_EXEC") {
             bail!(
                 "macOS 安全策略拦截了未公证签名的后台服务（OS_REASON_EXEC）。请使用带 Apple Developer ID 签名与公证的正式版，或点击「卸载服务模式」改用按需授权模式"
@@ -529,7 +747,7 @@ fn write_atomic(path: &Path, bytes: &[u8], uid: u32, mode: u32) -> Result<()> {
     result
 }
 fn launchctl(args: &[&str]) -> Result<()> {
-    let output = Command::new("/bin/launchctl").args(args).output()?;
+    let output = crate::firewall::bounded_command(Command::new("/bin/launchctl").args(args))?;
     ensure!(
         output.status.success(),
         "launchctl 操作失败: {}",
@@ -539,9 +757,7 @@ fn launchctl(args: &[&str]) -> Result<()> {
 }
 fn stop_existing() -> Result<bool> {
     let service = format!("system/{LABEL}");
-    if Command::new("/bin/launchctl")
-        .args(["print", &service])
-        .output()?
+    if crate::firewall::bounded_command(Command::new("/bin/launchctl").args(["print", &service]))?
         .status
         .success()
     {
@@ -566,9 +782,48 @@ fn remove_socket() -> Result<()> {
     }
     Ok(())
 }
+fn wait_ready(uid: u32) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(12);
+    loop {
+        let output = crate::firewall::with_command_deadline(deadline, || {
+            crate::firewall::bounded_command(
+                Command::new(HELPER).args(["--check-service", &uid.to_string()]),
+            )
+        });
+        if output.is_ok_and(|o| o.status.success()) {
+            return Ok(());
+        }
+        ensure!(Instant::now() < deadline, "服务未完成认证、版本与状态握手");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
 fn install_root(uid: u32, client: &Path) -> Result<()> {
+    let directories = [STORE, HELPER_BUNDLE, HELPER_CONTENTS, HELPER_MACOS, RUNTIME];
+    let absent: Vec<_> = directories
+        .into_iter()
+        .filter(|p| fs::symlink_metadata(p).is_err_and(|e| e.kind() == io::ErrorKind::NotFound))
+        .collect();
+    let result = install_root_transaction(uid, client);
+    if result.is_err() {
+        // Empty directories created by this attempt are safe to remove; never
+        // recurse into unrelated content or touch the shared firewall directory.
+        for path in absent.iter().rev() {
+            if *path == RUNTIME {
+                let _ = remove_socket();
+            }
+            if let Ok(m) = fs::symlink_metadata(path) {
+                if m.is_dir() && m.uid() == 0 && !m.file_type().is_symlink() {
+                    let _ = fs::remove_dir(path);
+                }
+            }
+        }
+    }
+    result
+}
+fn install_root_transaction(uid: u32, client: &Path) -> Result<()> {
     ensure!(uid != 0, "安装用户必须是普通用户");
     no_symlinks(client, uid)?;
+    signing::file(client)?;
     ensure!(
         client.is_file()
             && fs::canonicalize(client)? == client
@@ -646,12 +901,24 @@ fn install_root(uid: u32, client: &Path) -> Result<()> {
         for (path, bytes, owner, mode) in &files {
             write_atomic(path, bytes, *owner, *mode)?;
         }
-        launchctl(&["bootstrap", "system", PLIST])
+        launchctl(&["bootstrap", "system", PLIST])?;
+        wait_ready(uid)?;
+        // Cleanup is inside the transaction: failure must restore the old helper.
+        if let Ok(m) = fs::symlink_metadata(LEGACY_HELPER) {
+            ensure!(
+                m.is_file() && !m.file_type().is_symlink() && m.uid() == 0 && m.nlink() == 1,
+                "旧服务文件不可信"
+            );
+            fs::remove_file(LEGACY_HELPER)?;
+        }
+        Ok(())
     })();
     if let Err(error) = install {
         // Restore the old credentials, binary and plist as one logical unit.
         // Do not touch the independently installed PF anchor or its boot policy.
         let rollback = (|| -> Result<()> {
+            stop_existing()?;
+            remove_socket()?;
             for ((path, _, owner, mode), old) in files.iter().zip(previous) {
                 if let Some(bytes) = old {
                     write_atomic(path, &bytes, *owner, *mode)?;
@@ -669,13 +936,95 @@ fn install_root(uid: u32, client: &Path) -> Result<()> {
         }
         return Err(error);
     }
-    // Remove legacy bare Mach-O helper from v0.4.1/v0.4.2 if present.
-    if let Ok(m) = fs::symlink_metadata(LEGACY_HELPER) {
-        if m.is_file() && !m.file_type().is_symlink() && m.uid() == 0 {
-            let _ = fs::remove_file(LEGACY_HELPER);
+
+    Ok(())
+}
+fn uninstall_manifest(uid: u32) -> Result<Vec<PathBuf>> {
+    let known = [
+        Path::new(STORE).join("client.token"),
+        Path::new(STORE).join("owner.uid"),
+        Path::new(STORE).join("allowed_client.path"),
+        PathBuf::from(HELPER),
+        PathBuf::from(HELPER_PLIST),
+        PathBuf::from(LEGACY_HELPER),
+        PathBuf::from(PLIST),
+    ];
+    let directories = [STORE, HELPER_BUNDLE, HELPER_CONTENTS, HELPER_MACOS, RUNTIME];
+    let mut files = Vec::new();
+    for path in &known {
+        match fs::symlink_metadata(path) {
+            Ok(m) => {
+                ensure!(
+                    m.is_file()
+                        && !m.file_type().is_symlink()
+                        && m.nlink() == 1
+                        && (m.uid() == 0 || m.uid() == uid),
+                    "拒绝删除不可信服务文件"
+                );
+                no_symlinks(path, m.uid())?;
+                files.push(path.clone());
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
         }
     }
-    Ok(())
+    for directory in directories {
+        match fs::symlink_metadata(directory) {
+            Ok(m) => {
+                ensure!(m.is_dir(), "服务目录不可信");
+                no_symlinks(Path::new(directory), 0)?;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        }
+        for entry in fs::read_dir(directory)? {
+            let path = entry?.path();
+            if known.contains(&path) || directories.iter().any(|d| path == Path::new(d)) {
+                continue;
+            }
+            if path == Path::new(RUNTIME).join("control.sock") {
+                use std::os::unix::fs::FileTypeExt;
+                let m = fs::symlink_metadata(&path)?;
+                ensure!(
+                    m.file_type().is_socket() && m.uid() == 0,
+                    "服务 socket 不可信"
+                );
+                continue;
+            }
+            ensure!(
+                is_known_stage(&path, &known),
+                "服务目录含未知文件，尚未删除任何服务文件"
+            );
+            let m = fs::symlink_metadata(&path)?;
+            ensure!(
+                m.is_file()
+                    && !m.file_type().is_symlink()
+                    && m.nlink() == 1
+                    && (m.uid() == 0 || m.uid() == uid)
+                    && m.mode() & 0o022 == 0,
+                "服务临时文件不可信"
+            );
+            no_symlinks(&path, m.uid())?;
+            files.push(path);
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+fn is_known_stage(path: &Path, known: &[PathBuf]) -> bool {
+    known.iter().any(|base| {
+        if path.parent() != base.parent() {
+            return false;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            return false;
+        };
+        let Some(stem) = base.file_stem().and_then(|n| n.to_str()) else {
+            return false;
+        };
+        name.strip_prefix(&format!("{stem}.stage-"))
+            .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+    })
 }
 fn uninstall_root(uid: u32) -> Result<()> {
     let owner_file = format!("{STORE}/owner.uid");
@@ -683,6 +1032,7 @@ fn uninstall_root(uid: u32) -> Result<()> {
         let owner = std::str::from_utf8(&small(&owner_file, 0)?)?.parse::<u32>()?;
         ensure!(owner == uid, "服务属于另一用户");
     }
+    let files = uninstall_manifest(uid)?;
     // Check before stopping to preserve a healthy daemon when residual rules
     // exist, then repeat after stopping to close the concurrent-arm window.
     crate::firewall::macos_service_can_uninstall()?;
@@ -693,30 +1043,13 @@ fn uninstall_root(uid: u32) -> Result<()> {
         }
         return Err(error);
     }
-    for path in [
-        format!("{STORE}/client.token"),
-        format!("{STORE}/owner.uid"),
-        format!("{STORE}/allowed_client.path"),
-        HELPER.into(),
-        HELPER_PLIST.into(),
-        LEGACY_HELPER.into(),
-        PLIST.into(),
-    ] {
-        match fs::symlink_metadata(&path) {
-            Ok(m) => {
-                ensure!(
-                    m.is_file()
-                        && !m.file_type().is_symlink()
-                        && m.nlink() == 1
-                        && (m.uid() == 0 || m.uid() == uid),
-                    "拒绝删除不可信服务文件"
-                );
-                no_symlinks(Path::new(&path), m.uid())?;
-                fs::remove_file(path)?;
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
-        }
+    // Re-check the full manifest after shutdown, before deleting any file.
+    ensure!(
+        uninstall_manifest(uid)? == files,
+        "服务文件清单在卸载期间发生变化"
+    );
+    for path in files {
+        fs::remove_file(path)?;
     }
     for dir_path in [HELPER_MACOS, HELPER_CONTENTS, HELPER_BUNDLE] {
         if Path::new(dir_path).exists() {
@@ -740,11 +1073,35 @@ fn uninstall_root(uid: u32) -> Result<()> {
 pub fn run() -> Result<()> {
     ensure!(unsafe { libc::geteuid() } == 0, "服务必须由 root 运行");
     let args: Vec<_> = std::env::args().skip(1).collect();
+    let _management_lock = if args
+        .first()
+        .is_some_and(|a| a == "--install-service" || a == "--uninstall-service")
+    {
+        let shared = Path::new("/Library/Application Support/VaneLock");
+        directory(shared)?;
+        let lock = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(shared)?;
+        ensure!(
+            unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0,
+            "另一项服务管理操作正在进行"
+        );
+        Some(lock)
+    } else {
+        None
+    };
     match args.as_slice() {
         [action, uid, path] if action == "--install-service" => {
             return install_root(uid.parse()?, Path::new(path))
         }
         [action, uid] if action == "--uninstall-service" => return uninstall_root(uid.parse()?),
+        [action, uid] if action == "--check-service" => {
+            return crate::service_protocol::require_ready(exchange_for_uid(
+                uid.parse()?,
+                &crate::service_protocol::Request::Status,
+            )?);
+        }
         [] => {}
         _ => bail!("无效服务参数"),
     }
@@ -758,9 +1115,13 @@ pub fn run() -> Result<()> {
     let count = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming() {
         let stream = stream?;
-        if count.load(Ordering::Acquire) >= 8 || authorize(&stream, uid, &client).is_err() {
+        let accepted = Instant::now();
+        if count.load(Ordering::Acquire) >= 8 {
             continue;
         }
+        let Ok(desktop) = authorize(&stream, uid, &client) else {
+            continue;
+        };
         count.fetch_add(1, Ordering::AcqRel);
         let count = count.clone();
         let driver = driver.clone();
@@ -772,15 +1133,20 @@ pub fn run() -> Result<()> {
                 }
             }
             let _slot = Slot(count);
-            let now = Instant::now();
             let Ok(io) = Deadline::new(
                 stream,
-                now + Duration::from_secs(3),
-                now + Duration::from_secs(18),
+                accepted + Duration::from_secs(3),
+                accepted + Duration::from_secs(15),
             ) else {
                 return;
             };
-            let _ = crate::service_protocol::serve_one(io, &credential, driver.as_ref());
+            let _ = crate::service_protocol::serve_authorized_before(
+                io,
+                &credential,
+                driver.as_ref(),
+                desktop,
+                accepted + crate::service_protocol::OPERATION_TIMEOUT,
+            );
         });
     }
     Ok(())
@@ -789,6 +1155,24 @@ pub fn run() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn temporary_pair(path: &Path) -> (UnixStream, UnixStream, bool) {
+        match UnixListener::bind(path) {
+            Ok(listener) => {
+                let client = connect(path).unwrap();
+                let (server, _) = listener.accept().unwrap();
+                (client, server, true)
+            }
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                // The restricted test environment may prohibit pathname sockets.
+                // Keep all peer credentials, framing and deadline assertions on
+                // a real connected kernel socketpair in that environment.
+                assert!(connect(path).is_err());
+                let (client, server) = UnixStream::pair().unwrap();
+                (client, server, false)
+            }
+            Err(error) => panic!("temporary listener failed: {error}"),
+        }
+    }
     #[test]
     fn only_owner_and_root_pass_the_uid_gate() {
         assert!(allowed_uid(501, 501));
@@ -807,6 +1191,8 @@ mod tests {
         );
         assert!(authorize(&left, uid.wrapping_add(1), Path::new("/nonexistent-client")).is_err());
         assert!(authorize(&left, uid, Path::new("/bin/sh")).is_err());
+        let expected = fs::canonicalize(std::env::current_exe().unwrap()).unwrap();
+        assert!(authorize(&left, uid, &expected).unwrap());
     }
     #[test]
     fn bounded_connect_uses_only_a_temporary_socket() {
@@ -814,15 +1200,14 @@ mod tests {
             "vl-{}.sock",
             &uuid::Uuid::new_v4().simple().to_string()[..8]
         ));
-        let listener = UnixListener::bind(&path).unwrap();
-        let client = connect(&path).unwrap();
-        let (server, _) = listener.accept().unwrap();
+        let (client, server, pathname_bound) = temporary_pair(&path);
         assert_eq!(peer(&client).unwrap().0, unsafe { libc::geteuid() });
         assert_eq!(peer(&server).unwrap().1, unsafe { libc::getpid() });
         drop(client);
         drop(server);
-        drop(listener);
-        fs::remove_file(path).unwrap();
+        if pathname_bound {
+            fs::remove_file(path).unwrap();
+        }
     }
     #[test]
     fn absolute_deadline_stops_a_slow_peer() {
@@ -917,14 +1302,14 @@ mod tests {
             "vl-close-{}.sock",
             &uuid::Uuid::new_v4().simple().to_string()[..8]
         ));
-        let listener = UnixListener::bind(&path).unwrap();
+        let (stream, server_stream, pathname_bound) = temporary_pair(&path);
         let token = crate::service_protocol::new_token().unwrap();
         let driver = crate::firewall::mock::MockDriver::default();
 
         // Reproduce the exact macOS race: server completes serve_one and drops
         // its UnixStream BEFORE the client reads the length + payload frames.
         let server = std::thread::spawn(move || {
-            let (stream, _) = listener.accept().unwrap();
+            let stream = server_stream;
             let now = Instant::now();
             let io = Deadline::new(
                 stream,
@@ -936,7 +1321,6 @@ mod tests {
             // Stream is dropped and closed here immediately after write_frame.
         });
 
-        let stream = connect(&path).unwrap();
         let now = Instant::now();
         let io = Deadline::new(
             stream,
@@ -979,6 +1363,78 @@ mod tests {
         reader.read_exact(&mut payload).unwrap();
         assert_eq!(&payload, b"hello world");
 
+        if pathname_bound {
+            fs::remove_file(path).unwrap();
+        }
+    }
+    #[test]
+    fn full_sized_socket_frame_survives_backpressure_and_peer_close() {
+        let (left, right) = UnixStream::pair().unwrap();
+        let capacity: libc::c_int = 1024;
+        assert_eq!(
+            unsafe {
+                libc::setsockopt(
+                    right.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_SNDBUF,
+                    (&capacity as *const libc::c_int).cast(),
+                    std::mem::size_of_val(&capacity) as _,
+                )
+            },
+            0
+        );
+        let writer = std::thread::spawn(move || {
+            let now = Instant::now();
+            let mut io = Deadline::new(
+                right,
+                now + Duration::from_secs(2),
+                now + Duration::from_secs(2),
+            )
+            .unwrap();
+            let payload = vec![0x5a; 16 * 1024];
+            io.write_all(&(payload.len() as u32).to_be_bytes()).unwrap();
+            // Fragment into tiny writes to exercise read_exact/write_all loops.
+            for bytes in payload.chunks(127) {
+                io.write_all(bytes).unwrap();
+            }
+        });
+        let now = Instant::now();
+        let mut io = Deadline::new(
+            left,
+            now + Duration::from_secs(2),
+            now + Duration::from_secs(2),
+        )
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        let mut len = [0; 4];
+        io.read_exact(&mut len).unwrap();
+        let mut payload = vec![0; u32::from_be_bytes(len) as usize];
+        io.read_exact(&mut payload).unwrap();
+        assert_eq!(payload, vec![0x5a; 16 * 1024]);
+        writer.join().unwrap();
+    }
+    #[test]
+    fn stage_cleanup_requires_known_filename_and_valid_uuid() {
+        let known = [PathBuf::from("/example/service/client.token")];
+        assert!(is_known_stage(
+            Path::new("/example/service/client.stage-12345678-1234-4234-8234-123456789abc"),
+            &known
+        ));
+        for path in [
+            "/example/service/other.stage-12345678-1234-4234-8234-123456789abc",
+            "/example/service/client.stage-unknown",
+            "/elsewhere/client.stage-12345678-1234-4234-8234-123456789abc",
+        ] {
+            assert!(!is_known_stage(Path::new(path), &known));
+        }
+    }
+    #[test]
+    fn development_signature_check_uses_running_code_and_rejects_plain_data() {
+        signing::peer(unsafe { libc::getpid() }).unwrap();
+        signing::file(&std::env::current_exe().unwrap()).unwrap();
+        let path = std::env::temp_dir().join(format!("vl-signature-{}", uuid::Uuid::new_v4()));
+        fs::write(&path, b"ordinary text is not signed code").unwrap();
+        assert!(signing::file(&path).is_err());
         fs::remove_file(path).unwrap();
     }
 }

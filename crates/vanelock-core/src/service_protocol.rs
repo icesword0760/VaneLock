@@ -5,9 +5,41 @@ use crate::models::{FirewallPrefs, FirewallState};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
+use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
 
-pub const PROTOCOL_VERSION: u32 = 1;
+// Leave time for the reply before the desktop transport deadline expires.
+pub(crate) const OPERATION_TIMEOUT: Duration = Duration::from_secs(10);
+
+pub(crate) fn require_ready(reply: Reply) -> Result<()> {
+    ensure!(reply.compatible(), "服务版本与应用不一致");
+    reply.result.map_err(anyhow::Error::msg)?;
+    Ok(())
+}
+
+fn transaction_before(
+    lock: &std::sync::Mutex<()>,
+    deadline: Instant,
+) -> Result<std::sync::MutexGuard<'_, ()>> {
+    loop {
+        ensure!(Instant::now() < deadline, "服务事务排队已超时，操作未执行");
+        match lock.try_lock() {
+            Ok(guard) => {
+                ensure!(Instant::now() < deadline, "服务操作已过期");
+                return Ok(guard);
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                std::thread::sleep(
+                    Duration::from_millis(5)
+                        .min(deadline.saturating_duration_since(Instant::now())),
+                );
+            }
+            Err(std::sync::TryLockError::Poisoned(_)) => anyhow::bail!("防火墙事务不可用"),
+        }
+    }
+}
+
+pub const PROTOCOL_VERSION: u32 = 2;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const MAX_FRAME: usize = 16 * 1024;
 
@@ -35,6 +67,7 @@ pub struct ServiceModeSnapshot {
 pub enum Request {
     Status,
     Verify,
+    VerifyOffline,
     Arm(FirewallArmConfig),
     HardBlock(FirewallPrefs),
     Clear,
@@ -51,9 +84,12 @@ struct WireRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Status {
+    #[serde(default)]
+    pub stale_records: bool,
     pub firewall_state: FirewallState,
     pub bound_tun_device: Option<String>,
     pub recorded_tun_device: Option<String>,
+    pub binding_identity: Option<u32>,
     pub kernel_summary: String,
 }
 
@@ -69,6 +105,25 @@ impl Reply {
     pub fn compatible(&self) -> bool {
         self.protocol_version == PROTOCOL_VERSION && self.service_version == VERSION
     }
+}
+
+/// Repair never uses a damaged token for authentication. The protected
+/// installer metadata must establish ownership before issuing a new token.
+#[cfg(any(windows, test))]
+pub(crate) fn windows_repair_token(
+    requester: &str,
+    owner: Option<&str>,
+    existing_install: bool,
+) -> Result<[u8; 32]> {
+    ensure!(
+        !requester.is_empty()
+            && match owner {
+                Some(original) => original == requester,
+                None => !existing_install,
+            },
+        "无法确认原安装用户，不能轮换服务凭据"
+    );
+    new_token()
 }
 
 pub(crate) fn new_token() -> Result<[u8; 32]> {
@@ -134,27 +189,64 @@ fn decode_reply(bytes: &[u8]) -> Result<Reply> {
     Ok(serde_json::from_slice(bytes)?)
 }
 
+#[cfg(test)]
 pub(crate) fn serve_one(
-    mut io: impl Read + Write,
+    io: impl Read + Write,
     token: &[u8; 32],
     driver: &dyn FirewallDriver,
 ) -> Result<()> {
+    serve_authorized(io, token, driver, true)
+}
+
+#[cfg(test)]
+pub(crate) fn serve_authorized(
+    io: impl Read + Write,
+    token: &[u8; 32],
+    driver: &dyn FirewallDriver,
+    desktop: bool,
+) -> Result<()> {
+    serve_authorized_before(
+        io,
+        token,
+        driver,
+        desktop,
+        Instant::now() + OPERATION_TIMEOUT,
+    )
+}
+
+pub(crate) fn serve_authorized_before(
+    mut io: impl Read + Write,
+    token: &[u8; 32],
+    driver: &dyn FirewallDriver,
+    desktop: bool,
+    deadline: Instant,
+) -> Result<()> {
+    ensure!(Instant::now() < deadline, "服务请求身份核验已超时");
     let body = read_frame(&mut io)?;
     ensure!(
         body.len() > token.len() && token != &[0; 32] && bool::from(token.ct_eq(&body[..32])),
         "服务身份验证失败"
     );
-    let wire = serde_json::from_slice(&body[32..])?;
-    // Serialize only authenticated driver work. A slow client reading/writing
-    // a frame cannot hold the transaction lock or race other rule changes.
+    let wire: WireRequest = serde_json::from_slice(&body[32..])?;
+    ensure!(
+        desktop || matches!(wire.request, Request::Status),
+        "安装核验仅允许读取服务状态"
+    );
     static TRANSACTION: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let reply = {
-        let _guard = TRANSACTION
-            .lock()
-            .map_err(|_| anyhow::anyhow!("防火墙事务不可用"))?;
-        dispatch(wire, driver)
-    };
+    let reply = dispatch_before(&TRANSACTION, deadline, wire, driver)?;
     write_frame(&mut io, &serde_json::to_vec(&reply)?)
+}
+
+fn dispatch_before(
+    lock: &std::sync::Mutex<()>,
+    deadline: Instant,
+    wire: WireRequest,
+    driver: &dyn FirewallDriver,
+) -> Result<Reply> {
+    let _guard = transaction_before(lock, deadline)?;
+    Ok(crate::firewall::with_command_deadline(deadline, || {
+        dispatch(wire, driver)
+    }))
 }
 
 fn dispatch(wire: WireRequest, driver: &dyn FirewallDriver) -> Reply {
@@ -211,18 +303,21 @@ fn validate_arm(c: &FirewallArmConfig) -> Result<()> {
 fn execute(request: &Request, driver: &dyn FirewallDriver) -> Result<Status> {
     use FirewallState::*;
     let expected = match request {
-        Request::Status | Request::Verify => None,
+        Request::Status | Request::Verify | Request::VerifyOffline => None,
         Request::Arm(c) => {
             validate_arm(c)?;
+            crate::firewall::ensure_command_deadline()?;
             ensure!(driver.arm(c)? == ArmedVerified, "防火墙写入未通过核验");
             Some(ArmedVerified)
         }
         Request::HardBlock(prefs) => {
+            crate::firewall::dns(prefs)?;
             let c = FirewallArmConfig::emergency(prefs);
             #[cfg(windows)]
             crate::firewall::build_windows_wfp_plan(&c, true)?;
             #[cfg(not(windows))]
             crate::firewall::render_macos_pf_anchor_rules(&c, true)?;
+            crate::firewall::ensure_command_deadline()?;
             ensure!(
                 driver.hard_block(prefs)? == HardBlocked,
                 "断流规则未通过核验"
@@ -230,22 +325,34 @@ fn execute(request: &Request, driver: &dyn FirewallDriver) -> Result<Status> {
             Some(HardBlocked)
         }
         Request::Clear => {
+            crate::firewall::ensure_command_deadline()?;
             ensure!(driver.disarm()? == Disabled, "撤防未通过核验");
             Some(Disabled)
         }
     };
-    let mut state = driver.inspect_status();
-    if driver.verification_unavailable() {
+    let observation = driver.observe();
+    let mut state = observation.state;
+    if observation.verification_unavailable {
         state = RecoveryFailed;
     }
     let mut summary = String::new();
-    if matches!(state, ArmedVerified | HardBlocked) {
+    if matches!(request, Request::VerifyOffline) {
+        // The complete saved kernel policy is authoritative for an offline
+        // drill, even when live observation cannot find the original TUN.
+        summary = driver.verify_offline_kernel_rules()?;
+        ensure!(!summary.trim().is_empty(), "离线内核规则证明为空");
+        state = if observation.state == HardBlocked {
+            HardBlocked
+        } else {
+            ArmedVerified
+        };
+    } else if matches!(state, ArmedVerified | HardBlocked) {
         match driver.verify_kernel_rules() {
             Ok(s) if !s.trim().is_empty() => summary = s,
             _ => state = RecoveryFailed,
         }
     }
-    if matches!(request, Request::Verify) {
+    if matches!(request, Request::Verify | Request::VerifyOffline) {
         ensure!(
             matches!(state, ArmedVerified | HardBlocked),
             "未能核验现有内核规则"
@@ -254,7 +361,7 @@ fn execute(request: &Request, driver: &dyn FirewallDriver) -> Result<Status> {
     if let Some(expected) = expected {
         ensure!(state == expected, "服务回读状态与操作结果不一致");
     }
-    let bound = driver.bound_tun_device();
+    let bound = observation.bound;
     if let Request::Arm(cfg) = request {
         ensure!(
             bound.as_ref() == Some(&cfg.tun_device),
@@ -262,9 +369,11 @@ fn execute(request: &Request, driver: &dyn FirewallDriver) -> Result<Status> {
         );
     }
     Ok(Status {
+        stale_records: observation.stale_records,
         firewall_state: state,
         bound_tun_device: bound,
-        recorded_tun_device: driver.recorded_tun_device(),
+        recorded_tun_device: observation.recorded,
+        binding_identity: observation.binding_identity,
         kernel_summary: summary,
     })
 }
@@ -297,3 +406,166 @@ pub fn helper_path() -> Result<std::path::PathBuf> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod deadline_tests {
+    use super::*;
+    #[test]
+    fn queued_expired_operation_never_obtains_transaction() {
+        let lock = std::sync::Mutex::new(());
+        let _held = lock.lock().unwrap();
+        let start = Instant::now();
+        assert!(transaction_before(&lock, start + Duration::from_millis(20)).is_err());
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
+    #[test]
+    fn readiness_requires_version_protocol_and_successful_status() {
+        for (version, protocol, result) in [
+            (
+                "old",
+                PROTOCOL_VERSION,
+                Ok(Status {
+                    stale_records: false,
+                    firewall_state: FirewallState::Disabled,
+                    bound_tun_device: None,
+                    recorded_tun_device: None,
+                    binding_identity: None,
+                    kernel_summary: String::new(),
+                }),
+            ),
+            (
+                VERSION,
+                PROTOCOL_VERSION + 1,
+                Err("invalid protocol".into()),
+            ),
+            (VERSION, PROTOCOL_VERSION, Err("invalid status".into())),
+        ] {
+            assert!(require_ready(Reply {
+                service_version: version.into(),
+                protocol_version: protocol,
+                result
+            })
+            .is_err());
+        }
+    }
+    #[test]
+    fn full_size_frame_round_trip() {
+        let payload = vec![0x6b; MAX_FRAME];
+        let mut frame = Vec::new();
+        write_frame(&mut frame, &payload).unwrap();
+        assert_eq!(
+            read_frame(&mut std::io::Cursor::new(frame)).unwrap(),
+            payload
+        );
+    }
+    #[test]
+    fn expired_queued_request_cannot_mutate_the_driver() {
+        let lock = std::sync::Mutex::new(());
+        let _held = lock.lock().unwrap();
+        let driver = crate::firewall::mock::MockDriver::default();
+        let wire = WireRequest {
+            client_version: VERSION.into(),
+            protocol_version: PROTOCOL_VERSION,
+            request: Request::Clear,
+        };
+        assert!(dispatch_before(
+            &lock,
+            Instant::now() + Duration::from_millis(20),
+            wire,
+            &driver
+        )
+        .is_err());
+        assert_eq!(
+            driver
+                .disarm_calls
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+    }
+    #[test]
+    fn installer_probe_cannot_send_a_mutation_even_with_valid_credentials() {
+        let token = new_token().unwrap();
+        let driver = crate::firewall::mock::MockDriver::default();
+        let wire = WireRequest {
+            client_version: VERSION.into(),
+            protocol_version: PROTOCOL_VERSION,
+            request: Request::Clear,
+        };
+        let mut body = token.to_vec();
+        serde_json::to_writer(&mut body, &wire).unwrap();
+        let mut frame = Vec::new();
+        write_frame(&mut frame, &body).unwrap();
+        assert!(serve_authorized(std::io::Cursor::new(frame), &token, &driver, false).is_err());
+        assert_eq!(
+            driver
+                .disarm_calls
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+        assert!(serve_one(std::io::Cursor::new(vec![0, 0, 0, 0]), &token, &driver).is_err());
+    }
+
+    #[test]
+    fn offline_verification_requires_kernel_proof_despite_missing_live_tun() {
+        let driver = crate::firewall::mock::MockDriver::default();
+        driver
+            .unavailable
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        *driver.state.lock().unwrap() = FirewallState::RecoveryFailed;
+        let offline = execute(&Request::VerifyOffline, &driver).unwrap();
+        assert_eq!(offline.firewall_state, FirewallState::ArmedVerified);
+        assert!(!offline.kernel_summary.is_empty());
+        assert!(execute(&Request::Verify, &driver).is_err());
+        driver
+            .fail_verify
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(execute(&Request::VerifyOffline, &driver).is_err());
+        assert_eq!(
+            driver.arm_calls.load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+    }
+    #[test]
+    fn authentication_time_counts_against_deadline_before_frame_dispatch() {
+        let token = new_token().unwrap();
+        let driver = crate::firewall::mock::MockDriver::default();
+        assert!(serve_authorized_before(
+            std::io::Cursor::new(Vec::<u8>::new()),
+            &token,
+            &driver,
+            true,
+            Instant::now()
+        )
+        .is_err());
+        assert_eq!(
+            driver
+                .disarm_calls
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+        let expired = crate::firewall::with_command_deadline(Instant::now(), || {
+            execute(&Request::Clear, &driver)
+        });
+        assert!(expired.is_err());
+        assert_eq!(
+            driver
+                .disarm_calls
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+    }
+}
+
+#[cfg(test)]
+mod credential_repair_tests {
+    use super::*;
+    #[test]
+    fn existing_install_requires_the_original_sid_even_if_token_is_corrupt() {
+        assert!(windows_repair_token("original", None, true).is_err());
+        assert!(windows_repair_token("other", Some("original"), true).is_err());
+        let initial = windows_repair_token("original", None, false).unwrap();
+        let repaired = windows_repair_token("original", Some("original"), true).unwrap();
+        assert_ne!(initial, repaired);
+        assert_ne!(repaired, [0; 32]);
+    }
+}

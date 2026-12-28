@@ -12,6 +12,8 @@ mod win;
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FirewallArmConfig {
+    #[serde(default)]
+    pub expected_tun_identity: Option<u64>,
     pub prefs: FirewallPrefs,
     pub tun_device: String,
     pub mihomo_exe_path: Option<String>,
@@ -19,8 +21,11 @@ pub struct FirewallArmConfig {
 }
 impl FirewallArmConfig {
     pub fn emergency(prefs: &FirewallPrefs) -> Self {
+        let mut prefs = prefs.clone();
+        prefs.company_dns.clear();
         Self {
-            prefs: prefs.clone(),
+            expected_tun_identity: None,
+            prefs,
             tun_device: "utun0".into(),
             mihomo_exe_path: None,
             service_mode_root: false,
@@ -89,6 +94,7 @@ fn execute_firewall_update(
 /// One observation carries state and binding from the same authorization mode.
 #[derive(Clone, Debug)]
 pub struct FirewallObservation {
+    pub stale_records: bool,
     pub state: FirewallState,
     pub bound: Option<String>,
     pub recorded: Option<String>,
@@ -98,13 +104,21 @@ pub struct FirewallObservation {
 }
 
 pub trait FirewallDriver: Send + Sync {
+    fn has_protection_records(&self) -> bool {
+        false
+    }
     fn observe(&self) -> FirewallObservation {
+        let state = self.inspect_status();
+        let unavailable = self.verification_unavailable();
         FirewallObservation {
-            state: self.inspect_status(),
+            stale_records: state == FirewallState::Disabled
+                && !unavailable
+                && self.has_protection_records(),
+            state,
             bound: self.bound_tun_device(),
             recorded: self.recorded_tun_device(),
             binding_identity: self.binding_identity(),
-            verification_unavailable: self.verification_unavailable(),
+            verification_unavailable: unavailable,
             service: self.service_mode(),
         }
     }
@@ -113,6 +127,9 @@ pub trait FirewallDriver: Send + Sync {
     }
     fn manage_service(&self, _install: bool) -> Result<()> {
         anyhow::bail!("当前驱动不支持管理系统服务")
+    }
+    fn current_tun_identity(&self, name: &str) -> Option<u64> {
+        tun_identity(name)
     }
     fn driver_name(&self) -> &'static str;
     fn inspect_status(&self) -> FirewallState;
@@ -137,6 +154,14 @@ pub trait FirewallDriver: Send + Sync {
         self.disarm()
     }
     fn verify_kernel_rules(&self) -> Result<String>;
+    /// Verify the complete installed policy while allowing the original TUN to be absent.
+    fn verify_offline_kernel_rules(&self) -> Result<String> {
+        self.verify_kernel_rules()
+    }
+    /// Postflight never asks for a second authorization. Direct macOS overrides this.
+    fn verify_offline_kernel_rules_passive(&self) -> Result<String> {
+        self.verify_offline_kernel_rules()
+    }
     fn verified_snapshot(&self) -> Result<(FirewallState, String)> {
         let rules = self.verify_kernel_rules()?;
         Ok((self.inspect_status(), rules))
@@ -152,6 +177,9 @@ pub fn platform_driver() -> Arc<dyn FirewallDriver> {
 
 #[cfg(target_os = "macos")]
 pub(crate) use mac::{service_can_uninstall as macos_service_can_uninstall, write_rescue_file};
+
+#[cfg(windows)]
+pub(crate) use win::cleanup_stale_records as cleanup_stale_windows_records;
 
 /// The service and the explicit elevated Windows rescue entry bypass IPC.
 pub fn direct_driver() -> Arc<dyn FirewallDriver> {
@@ -169,21 +197,32 @@ pub fn direct_driver() -> Arc<dyn FirewallDriver> {
     }
 }
 
-const LAN: [&str; 6] = [
+const LAN: [&str; 7] = [
     "10.0.0.0/8",
     "172.16.0.0/12",
     "192.168.0.0/16",
     "169.254.0.0/16",
+    "100.64.0.0/10",
     "fe80::/10",
     "fc00::/7",
 ];
-fn dns(p: &FirewallPrefs) -> Result<Option<Ipv4Addr>> {
+pub(crate) fn private_dns_ipv4(ip: Ipv4Addr) -> bool {
+    let [first, second, ..] = ip.octets();
+    ip.is_private() || ip.is_link_local() || (first == 100 && (64..128).contains(&second))
+}
+pub(crate) fn dns(p: &FirewallPrefs) -> Result<Option<Ipv4Addr>> {
     if p.company_dns.is_empty() {
         return Ok(None);
     }
-    Ok(Some(p.company_dns.parse().map_err(|_| {
-        anyhow::anyhow!("公司 DNS 必须是单个 IPv4 地址")
-    })?))
+    let ip: Ipv4Addr = p
+        .company_dns
+        .parse()
+        .map_err(|_| anyhow::anyhow!("公司 DNS 必须是单个 IPv4 地址"))?;
+    ensure!(
+        private_dns_ipv4(ip),
+        "公司 DNS 必须位于私网、共享地址或链路本地范围"
+    );
+    Ok(Some(ip))
 }
 pub fn render_macos_pf_anchor_rules(c: &FirewallArmConfig, hard_block: bool) -> Result<String> {
     let dev = &c.tun_device;
@@ -196,18 +235,18 @@ pub fn render_macos_pf_anchor_rules(c: &FirewallArmConfig, hard_block: bool) -> 
         hard_block || c.service_mode_root,
         "请先开启 Clash Verge Service Mode 并重新检测"
     );
-    let company = dns(&c.prefs)?;
+    let company = if hard_block { None } else { dns(&c.prefs)? };
     let mut s = String::new();
-    if c.prefs.allow_lan {
-        s += &format!("table <lan> const {{ {} }}\n", LAN.join(", "));
-    }
+    s += &format!("table <lan> const {{ {} }}\n", LAN.join(", "));
     s += "pass quick on lo0 all no state\n";
-    if c.prefs.allow_lan {
+    if c.prefs.allow_lan && !hard_block {
         if let Some(ip) = company {
             s += &format!("pass out quick inet proto {{ tcp, udp }} to {ip} port 53 no state\n");
         }
+    }
+    s += "block drop out quick proto { tcp, udp } to <lan> port { 53, 853 }\n";
+    if c.prefs.allow_lan {
         s += concat!(
-            "block drop out quick proto { tcp, udp } to <lan> port { 53, 853 }\n",
             "pass out quick to <lan> no state\n",
             "pass out quick inet proto udp from any port 68 to 255.255.255.255 port 67 no state\n",
             "pass out quick inet proto udp to 224.0.0.251 port 5353 no state\n",
@@ -251,7 +290,7 @@ pub fn build_windows_wfp_plan(c: &FirewallArmConfig, hard_block: bool) -> Result
                 .all(|ch| ch.is_alphanumeric() || " _.-()".contains(ch)),
         "无效的 Windows TUN 接口名"
     );
-    let company = dns(&c.prefs)?;
+    let company = if hard_block { None } else { dns(&c.prefs)? };
     let mut filters = vec![];
     let mut push = |permit, v6, destination, port, protocol| {
         filters.push(WfpFilter {
@@ -275,19 +314,21 @@ pub fn build_windows_wfp_plan(c: &FirewallArmConfig, hard_block: bool) -> Result
     for addr in ["127.0.0.0/8", "::1/128"] {
         net(true, addr, None, None);
     }
-    if c.prefs.allow_lan {
+    if c.prefs.allow_lan && !hard_block {
         if let Some(ip) = company {
             for proto in [6, 17] {
                 net(true, &format!("{ip}/32"), Some(53), Some(proto));
             }
         }
-        for addr in LAN {
-            for port in [53, 853] {
-                for proto in [6, 17] {
-                    net(false, addr, Some(port), Some(proto));
-                }
+    }
+    for addr in LAN {
+        for port in [53, 853] {
+            for proto in [6, 17] {
+                net(false, addr, Some(port), Some(proto));
             }
         }
+    }
+    if c.prefs.allow_lan {
         for addr in LAN {
             net(true, addr, None, None);
         }
@@ -356,3 +397,103 @@ impl FirewallDriver for Unsupported {
 }
 #[cfg(test)]
 pub(crate) mod mock;
+
+/// Resolve the current OS identity without creating or modifying an interface.
+pub fn tun_identity(name: &str) -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    {
+        mac::interface_index(name).map(u64::from)
+    }
+    #[cfg(windows)]
+    {
+        win::interface_luid(name)
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = name;
+        None
+    }
+}
+thread_local! {
+    static COMMAND_DEADLINE: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+}
+pub fn with_command_deadline<T>(deadline: std::time::Instant, f: impl FnOnce() -> T) -> T {
+    struct Reset(Option<std::time::Instant>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            COMMAND_DEADLINE.with(|slot| slot.set(self.0));
+        }
+    }
+    let prior = COMMAND_DEADLINE
+        .with(|slot| slot.replace(Some(slot.get().map_or(deadline, |p| p.min(deadline)))));
+    let _reset = Reset(prior);
+    f()
+}
+pub(crate) fn ensure_command_deadline() -> Result<()> {
+    ensure!(
+        COMMAND_DEADLINE.with(|slot| slot
+            .get()
+            .is_none_or(|limit| std::time::Instant::now() < limit)),
+        "防火墙事务已过期，操作未执行"
+    );
+    Ok(())
+}
+#[cfg(any(target_os = "macos", all(test, unix)))]
+pub(crate) fn bounded_command(command: &mut std::process::Command) -> Result<std::process::Output> {
+    use std::{
+        io::Read,
+        process::Stdio,
+        time::{Duration, Instant},
+    };
+    let deadline = COMMAND_DEADLINE
+        .with(|slot| slot.get())
+        .unwrap_or_else(|| Instant::now() + Duration::from_secs(10));
+    ensure!(Instant::now() < deadline, "防火墙操作已过期，未执行命令");
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = command.spawn()?;
+    let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    fn capture(mut reader: impl Read) -> std::io::Result<Vec<u8>> {
+        let mut data = Vec::new();
+        reader.read_to_end(&mut data)?;
+        Ok(data)
+    }
+    let out = std::thread::spawn(move || capture(stdout));
+    let err = std::thread::spawn(move || capture(stderr));
+    let status = loop {
+        let status = child.try_wait()?;
+        if let Some(status) = status.filter(|_| out.is_finished() && err.is_finished()) {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            // The shell can exit before a descendant closes the inherited pipes.
+            // Never join an unbounded pipe reader on the timeout path.
+            #[cfg(unix)]
+            unsafe {
+                libc::kill(-(child.id() as i32), libc::SIGKILL);
+            }
+            if status.is_none() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            anyhow::bail!("防火墙命令超时，结果未知，必须重新核验");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let stdout = out
+        .join()
+        .map_err(|_| anyhow::anyhow!("命令输出读取失败"))??;
+    let stderr = err
+        .join()
+        .map_err(|_| anyhow::anyhow!("命令错误信息读取失败"))??;
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}

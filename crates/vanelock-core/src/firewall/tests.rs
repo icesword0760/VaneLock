@@ -1,8 +1,9 @@
 use super::*;
 fn config() -> FirewallArmConfig {
     FirewallArmConfig {
+        expected_tun_identity: Some(42),
         prefs: FirewallPrefs {
-            company_dns: "198.51.100.53".into(),
+            company_dns: "10.20.0.53".into(),
             ..Default::default()
         },
         tun_device: "utun42".into(),
@@ -13,7 +14,7 @@ fn config() -> FirewallArmConfig {
 #[test]
 fn pf_exception_precedes_dns_deny_before_lan() {
     let s = render_macos_pf_anchor_rules(&config(), false).unwrap();
-    assert!(s.find("198.51.100.53 port 53").unwrap() < s.find("port { 53, 853 }").unwrap());
+    assert!(s.find("10.20.0.53 port 53").unwrap() < s.find("port { 53, 853 }").unwrap());
     assert!(s.find("port { 53, 853 }").unwrap() < s.find("pass out quick to <lan>").unwrap());
     assert!(s.contains("on utun42 all") && s.contains("user root"));
 }
@@ -39,8 +40,17 @@ fn reject_bad_dns_even_when_lan_off() {
     let mut c = config();
     c.prefs.allow_lan = false;
     c.prefs.company_dns = "1.2.3.4\n".into();
-    assert!(render_macos_pf_anchor_rules(&c, true).is_err());
-    assert!(build_windows_wfp_plan(&c, true).is_err());
+    assert!(render_macos_pf_anchor_rules(&c, false).is_err());
+    assert!(build_windows_wfp_plan(&c, false).is_err());
+    // A bad legacy preference must not prevent explicit emergency isolation.
+    assert!(!render_macos_pf_anchor_rules(&c, true)
+        .unwrap()
+        .contains(&c.prefs.company_dns));
+    assert!(!build_windows_wfp_plan(&c, true)
+        .unwrap()
+        .filters
+        .iter()
+        .any(|f| f.permit && f.port == Some(53)));
 }
 #[test]
 fn windows_priority_and_dual_stack() {
@@ -61,7 +71,7 @@ fn windows_hard_no_bypass() {
     c.prefs.allow_lan = false;
     c.mihomo_exe_path = None;
     let p = build_windows_wfp_plan(&c, true).unwrap();
-    assert_eq!(p.filters.len(), 4);
+    assert_eq!(p.filters.len(), 32);
     assert!(build_windows_wfp_plan(&c, false).is_err());
 }
 #[test]
@@ -138,12 +148,15 @@ esac
     fs::write(dir.join("tun.index"), "42\n").unwrap();
     fs::write(dir.join("pf.token"), "123\n").unwrap();
     let script = include_str!("pf.sh")
+        .replace("@EXPECTED_LAN@", &LAN.join("\n"))
         .replace("base='/Library/Application Support/VaneLock'", &format!("base='{}'", temp.display()))
         .replace("plist=/Library/LaunchDaemons/com.vanelock.pf.plist", &format!("plist='{}/test.plist'", temp.display()))
         .replace("[ ! -L \"$p\" ] && [ -d \"$p\" ] && [ \"$(stat -f '%u:%Lp' \"$p\")\" = 0:755 ] || exit 1", ":")
-        .replace("boot=$(sysctl -n kern.bootsessionuuid)", "boot=test-boot")
+        .replace("boot=$(run_bounded sysctl -n kern.bootsessionuuid)", "boot=test-boot")
         .replace("pfctl", &format!("'{}'", mock.display()))
-        .replace("@RULES@", "pass quick on utun5 all\nblock drop out quick inet all")
+        .replace("@RULES@", "pass quick on utun5 all no state\nblock drop out quick inet all")
+        .replace("@TUN_INDEX@", "42")
+        .replace("actual=$(run_bounded osascript -l JavaScript -e 'ObjC.bindFunction(\"if_nametoindex\", [\"unsigned int\", [\"char *\"]]); function run(argv) { return $.if_nametoindex(argv[0]); }' \"$dev\")", "actual=42")
         .replace("@MANAGER@", "#!/bin/sh\nexit 0");
     let script_path = temp.join("apply.sh");
     fs::write(&script_path, script).unwrap();
@@ -285,6 +298,7 @@ fn pf_boot_helper_refreshes_token_but_preserves_previous_binding_boot_identity()
 printf '%s\n' "$*" >> '{root}/calls'
 case "$*" in
  '-a com.vanelock -sr') cat '{root}/pf/vanelock.anchor.conf';;
+ '-a com.vanelock -t lan -T show') cat '{root}/lan.table';;
  '-sr') printf 'anchor "com.vanelock"\n';;
  '-s info') printf 'Status: Enabled\n';;
  '-E') printf 'Token : 456\n';;
@@ -296,11 +310,13 @@ esac
     .unwrap();
     fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
     let script = include_str!("pf.sh")
+        .replace("@EXPECTED_LAN@", &LAN.join("\n"))
         .replace("base='/Library/Application Support/VaneLock'", &format!("base='{}'", temp.display()))
         .replace("plist=/Library/LaunchDaemons/com.vanelock.pf.plist", &format!("plist='{}/test.plist'", temp.display()))
         .replace("[ ! -L \"$p\" ] && [ -d \"$p\" ] && [ \"$(stat -f '%u:%Lp' \"$p\")\" = 0:755 ] || exit 1", ":")
-        .replace("boot=$(sysctl -n kern.bootsessionuuid)", "boot=current-boot")
+        .replace("boot=$(run_bounded sysctl -n kern.bootsessionuuid)", "boot=current-boot")
         .replace("pfctl", &format!("'{}'", fake.display()));
+    fs::write(temp.join("lan.table"), LAN.join("\n")).unwrap();
     let apply = temp.join("apply.sh");
     fs::write(&apply, script).unwrap();
     let output = Command::new("/bin/sh")
@@ -354,7 +370,7 @@ fn generated_pf_variants_pass_real_syntax_check_without_loading_rules() {
     };
     for hard in [false, true] {
         for lan in [false, true] {
-            for dns in ["", "198.51.100.53"] {
+            for dns in ["", "10.20.0.53"] {
                 let mut c = config();
                 c.prefs.allow_lan = lan;
                 c.prefs.company_dns = dns.into();
@@ -398,6 +414,7 @@ case "$*" in
  '-s info') cat info;;
  '-sr') cat main;;
  '-a com.vanelock -sr') cat compiled;;
+ '-a com.vanelock -t lan -T show') cat lan.table;;
  *) exit 90;;
 esac
 "#,
@@ -405,7 +422,7 @@ esac
     .unwrap();
     fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
     // Extract ONLY the verification function. The install/clear/boot program is never run.
-    let source = include_str!("pf.sh");
+    let source = include_str!("pf.sh").replace("@EXPECTED_LAN@", &LAN.join("\n"));
     let verify = source
         .split_once("verify() {\n")
         .unwrap()
@@ -415,7 +432,7 @@ esac
         .0;
     let script = format!(
         "set -eu\nverify() {{\n{}\n}}\nverify \"$1\"\n",
-        verify.replace("pfctl", &format!("'{}'", fake.display()))
+        verify.replace("run_pf", &format!("'{}'", fake.display()))
     );
     assert!(
         !script.contains("/Library/") && !script.contains("sudo") && !script.contains("launchctl")
@@ -427,10 +444,11 @@ esac
         render_macos_pf_anchor_rules(&config(), false).unwrap(),
     )
     .unwrap();
+    fs::write(temp.join("lan.table"), LAN.join("\n")).unwrap();
     let compiled = concat!(
         "pass quick on lo0 all no state\n",
-        "pass out quick inet proto tcp from any to 198.51.100.53 port = 53 no state\n",
-        "pass out quick inet proto udp from any to 198.51.100.53 port = 53 no state\n",
+        "pass out quick inet proto tcp from any to 10.20.0.53 port = 53 no state\n",
+        "pass out quick inet proto udp from any to 10.20.0.53 port = 53 no state\n",
         "block drop out quick inet proto tcp from any to <lan> port = 53\n",
         "block drop out quick inet proto udp from any to <lan> port = 53\n",
         "block drop out quick inet proto tcp from any to <lan> port = 853\n",
@@ -529,5 +547,155 @@ esac
             String::from_utf8_lossy(&output.stderr)
         );
     }
+    // Correct rule text alone is insufficient: the physical table must also
+    // match the immutable expected ranges, independent of installed source.
+    fs::write(temp.join("compiled"), compiled).unwrap();
+    fs::write(temp.join("info"), "Status: Enabled\n").unwrap();
+    fs::write(temp.join("main"), "anchor \"com.vanelock\" all\n").unwrap();
+    let canonical = LAN.join("\n");
+    for (members, success) in [
+        (canonical.clone(), true),
+        (
+            canonical.replace("fc00::/7", "FC00:0000:0000:0000:0000:0000:0000:0000/7"),
+            true,
+        ),
+        (format!("  {}\n", canonical.replace("\n", "\n  ")), true),
+        (
+            LAN.iter().rev().copied().collect::<Vec<_>>().join("\n"),
+            true,
+        ),
+        (canonical.replace("10.0.0.0/8", "11.0.0.0/8"), false),
+        (canonical.replace("10.0.0.0/8\n", ""), false),
+        (format!("{canonical}\n0.0.0.0/0"), false),
+        (format!("{canonical}\ninvalid"), false),
+        (canonical.replace("fc00::/7", "fc00:::/7"), false),
+        (String::new(), false),
+    ] {
+        fs::write(temp.join("lan.table"), &members).unwrap();
+        let output = Command::new("/bin/sh")
+            .arg(&script_path)
+            .arg("armed")
+            .current_dir(&temp)
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.success(),
+            success,
+            "table={members}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let installed = temp.join("vanelock.anchor.conf");
+    let modified_source = fs::read_to_string(&installed)
+        .unwrap()
+        .replace("10.0.0.0/8", "11.0.0.0/8");
+    fs::write(&installed, modified_source).unwrap();
+    fs::write(
+        temp.join("lan.table"),
+        canonical.replace("10.0.0.0/8", "11.0.0.0/8"),
+    )
+    .unwrap();
+    let output = Command::new("/bin/sh")
+        .arg(&script_path)
+        .arg("armed")
+        .current_dir(&temp)
+        .output()
+        .unwrap();
+    assert!(
+        !output.status.success(),
+        "mutable installed source must not redefine expected LAN members"
+    );
     fs::remove_dir_all(temp).unwrap();
+}
+
+#[test]
+fn private_dns_restrictions_survive_lan_off_and_emergency() {
+    let mut c = config();
+    for ip in ["8.8.8.8", "127.0.0.1", "100.128.0.1", "0.0.0.0"] {
+        c.prefs.company_dns = ip.into();
+        assert!(render_macos_pf_anchor_rules(&c, false).is_err(), "{ip}");
+        assert!(build_windows_wfp_plan(&c, false).is_err(), "{ip}");
+    }
+    c.prefs.company_dns = "100.64.0.53".into();
+    for lan in [false, true] {
+        c.prefs.allow_lan = lan;
+        for hard in [false, true] {
+            let rules = render_macos_pf_anchor_rules(&c, hard).unwrap();
+            assert!(rules.contains("port { 53, 853 }"));
+            let plan = build_windows_wfp_plan(&c, hard).unwrap();
+            assert!(plan
+                .filters
+                .iter()
+                .any(|r| !r.permit && r.port == Some(853)));
+            if hard {
+                assert!(!plan.filters.iter().any(|r| r.permit && r.port == Some(53)));
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn command_deadline_cancels_slow_process_and_expired_work_never_starts() {
+    use std::{
+        process::Command,
+        time::{Duration, Instant},
+    };
+    let start = Instant::now();
+    let outcome = with_command_deadline(start + Duration::from_millis(60), || {
+        bounded_command(Command::new("/bin/sh").args(["-c", "sleep 5"]))
+    });
+    assert!(outcome.is_err());
+    assert!(start.elapsed() < Duration::from_secs(1));
+    let marker = std::env::temp_dir().join(format!("vanelock-expired-{}", uuid::Uuid::new_v4()));
+    let outcome = with_command_deadline(Instant::now() - Duration::from_millis(1), || {
+        bounded_command(Command::new("/usr/bin/touch").arg(&marker))
+    });
+    assert!(outcome.is_err());
+    assert!(!marker.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn expired_clear_request_preserves_plist_and_never_creates_records() {
+    use std::{fs, process::Command};
+    let root =
+        std::env::temp_dir().join(format!("vanelock-expired-clear-{}", uuid::Uuid::new_v4()));
+    fs::create_dir(&root).unwrap();
+    let plist = root.join("owned.plist");
+    fs::write(&plist, "unchanged").unwrap();
+    let script = include_str!("pf.sh")
+        .replace(
+            "base='/Library/Application Support/VaneLock'",
+            &format!("base='{}/records'", root.display()),
+        )
+        .replace(
+            "plist=/Library/LaunchDaemons/com.vanelock.pf.plist",
+            &format!("plist='{}'", plist.display()),
+        )
+        .replace("pfctl", "/usr/bin/false")
+        .replace("osascript", "/usr/bin/false");
+    let output = Command::new("/bin/sh")
+        .args(["-c", &script, "vanelock", "clear", "restore", "0"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert_eq!(fs::read_to_string(plist).unwrap(), "unchanged");
+    assert!(!root.join("records").exists());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn an_inherited_pipe_cannot_extend_a_command_deadline() {
+    use std::{
+        process::Command,
+        time::{Duration, Instant},
+    };
+    let start = Instant::now();
+    let result = with_command_deadline(start + Duration::from_millis(100), || {
+        bounded_command(Command::new("/bin/sh").args(["-c", "sleep 3 & exit 0"]))
+    });
+    assert!(result.is_err());
+    assert!(start.elapsed() < Duration::from_secs(2));
 }

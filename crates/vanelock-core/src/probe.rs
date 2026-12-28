@@ -24,8 +24,8 @@ pub fn external_probes_allowed(
     sys: &SystemAuditSnapshot,
     clash_mode: &str,
 ) -> bool {
-    let mode_ok = clash_mode.eq_ignore_ascii_case("rule")
-        || clash_mode.eq_ignore_ascii_case("global");
+    let mode_ok =
+        clash_mode.eq_ignore_ascii_case("rule") || clash_mode.eq_ignore_ascii_case("global");
     tun_verified
         && sys.system_proxy == AuditTriState::Pass
         && sys.ipv6_public_route == AuditTriState::Pass
@@ -34,6 +34,57 @@ pub fn external_probes_allowed(
 
 fn is_direct_chain(chain: &[String]) -> bool {
     chain.iter().any(|c| c.eq_ignore_ascii_case("DIRECT"))
+}
+
+/// Known DIRECT decisions forbid *all* automatic requests, including DNS/risk lookups.
+fn snapshot_has_global_direct(snap: &ClashRuntimeSnapshot) -> bool {
+    snap.configs.mode.eq_ignore_ascii_case("direct")
+        || (snap.configs.mode.eq_ignore_ascii_case("global")
+            && is_direct_chain(&resolve_proxy_chain("GLOBAL", &snap.proxies, 64)))
+}
+fn global_proxy_confirmed(snap: &ClashRuntimeSnapshot) -> bool {
+    if !snap.configs.mode.eq_ignore_ascii_case("global") {
+        return true;
+    }
+    let chain = resolve_proxy_chain("GLOBAL", &snap.proxies, 0);
+    !is_direct_chain(&chain)
+        && chain
+            .first()
+            .and_then(|name| snap.proxies.get(name))
+            .is_some_and(|leaf| {
+                leaf.now.is_none()
+                    && leaf.all.is_none()
+                    && !matches!(
+                        leaf.proxy_type.to_ascii_lowercase().as_str(),
+                        "direct" | "reject" | "pass" | "selector"
+                    )
+            })
+}
+fn target_has_known_direct(target: &WatchTarget, snap: &ClashRuntimeSnapshot) -> bool {
+    snapshot_has_global_direct(snap)
+        || snap.connections.iter().any(|conn| {
+            connection_matches_dedicated_domain(target, conn) && is_direct_chain(&conn.chains)
+        })
+        || find_matching_app_connections(target, &snap.connections)
+            .iter()
+            .any(|c| is_direct_chain(&c.chains))
+        || std::iter::once(&target.domain)
+            .chain(&target.related_domains)
+            .any(|domain| {
+                infer_domain_rule(domain, snap)
+                    .is_some_and(|(_, chain, ambiguous)| !ambiguous && is_direct_chain(&chain))
+            })
+}
+fn pure_ip_has_known_direct(snap: &ClashRuntimeSnapshot) -> bool {
+    if snapshot_has_global_direct(snap) {
+        return true;
+    }
+    infer_domain_rule("1.1.1.1", snap)
+        .is_some_and(|(_, chain, ambiguous)| !ambiguous && is_direct_chain(&chain))
+        || snap.connections.iter().any(|c| {
+            (c.metadata.destination_ip == "1.1.1.1" || c.metadata.host == "1.1.1.1")
+                && is_direct_chain(&c.chains)
+        })
 }
 
 /// Runs the complete read-only 7 shared + per-target health check engine.
@@ -90,16 +141,16 @@ pub async fn run_full_scan_with_confirmation(
             } else {
                 None
             };
-            let tun_verified = match (&tun_dev, &sys.route_1111_interface) {
-                (Some(dev), Some(rt)) => dev == rt,
-                _ => false,
-            };
-            let allow_external = external_probes_allowed(tun_verified, &sys, &snap.configs.mode);
+            let identity = tun_dev.as_deref().and_then(crate::firewall::tun_identity);
+            let tun_verified = identity.is_some() && tun_dev == sys.route_1111_interface;
+            let allow_external = external_probes_allowed(tun_verified, &sys, &snap.configs.mode)
+                && !pure_ip_has_known_direct(&snap)
+                && global_proxy_confirmed(&snap);
             // Only query Mihomo `/dns/query` AFTER local safety gates pass (Codex P0-10)
             if allow_external {
                 snap.dns_query_answers = query_mihomo_dns_answers(&snap.discovery.endpoint).await;
             }
-            build_live_report(
+            let mut report = build_live_report(
                 epoch,
                 targets,
                 guarded_browsers,
@@ -113,7 +164,25 @@ pub async fn run_full_scan_with_confirmation(
                 baselines,
                 &on_candidate,
             )
-            .await
+            .await;
+            let after = report.tun_index.map(u64::from).or(report.tun_luid);
+            if tun_verified && identity != after {
+                report.tun_verified = false;
+                report.tun_index = None;
+                report.tun_luid = None;
+                report.root_cause = Some("体检期间 TUN 网卡身份变化，请重新检测。".into());
+                if let Some(check) = report.shared_checks.iter_mut().find(|c| c.number == 1) {
+                    if !check.blocking || check.status != CheckStatus::Fail {
+                        report.blocking_issues += 1;
+                        report.total_issues += 1;
+                    }
+                    check.status = CheckStatus::Fail;
+                    check.blocking = true;
+                    check.badge = "网卡身份变化".into();
+                    check.detail = report.root_cause.clone().unwrap_or_default();
+                }
+            }
+            report
         }
     }
 }
@@ -147,10 +216,17 @@ fn build_clash_unavailable_report(
         blocking: true,
     }];
 
-    let c1_badge = if is_ctrl_err { "控制接口异常" } else { "Clash离线" };
+    let c1_badge = if is_ctrl_err {
+        "控制接口异常"
+    } else {
+        "Clash离线"
+    };
     let c1_detail = match &controller_error {
         Some(err) => format!("检测到 Clash 进程但控制接口读取失败（{err}）；已停止自动外网探测。"),
-        None => format!("未检测到运行中的 Clash / Mihomo 内核；{}", sys.system_proxy_detail),
+        None => format!(
+            "未检测到运行中的 Clash / Mihomo 内核；{}",
+            sys.system_proxy_detail
+        ),
     };
 
     let browsers = apply_guarded_browser_flags(&sys.browsers, guarded_browsers);
@@ -174,7 +250,11 @@ fn build_clash_unavailable_report(
             badge: "以当前核验为准".to_string(),
             detail: "请以顶部状态和演练页内核核验为准。".to_string(),
         },
-        pending_check(3, "Clash 运行态与策略组 0 DIRECT 审计", "等待 Clash 控制器恢复"),
+        pending_check(
+            3,
+            "Clash 运行态与策略组 0 DIRECT 审计",
+            "等待 Clash 控制器恢复",
+        ),
         pending_check(4, DNS_TITLE, &format!("等待 Clash 控制器恢复。{DNS_SCOPE}")),
         pending_check(5, "纯 IP 流量路由归属核验", "等待本地安全门禁通过后检测"),
         c6,
@@ -224,21 +304,39 @@ fn build_clash_unavailable_report(
             pending_check(8, "冷启动延迟", "Clash 不可用，已暂停探测"),
             pending_check(
                 9,
-                if route_only { "代理路由与防直连" } else { "目标出口与路由证据" },
+                if route_only {
+                    "代理路由与防直连"
+                } else {
+                    "目标出口与路由证据"
+                },
                 "Clash 不可用，已暂停探测",
             ),
         ];
         if !route_only {
-            pending.push(pending_check(10, "出口网络风险画像", "Clash 不可用，已暂停探测"));
+            pending.push(pending_check(
+                10,
+                "出口网络风险画像",
+                "Clash 不可用，已暂停探测",
+            ));
         }
-        pending.push(pending_check(11, "目标入口可达性", "Clash 不可用，已暂停探测"));
+        pending.push(pending_check(
+            11,
+            "目标入口可达性",
+            "Clash 不可用，已暂停探测",
+        ));
         if !t.related_domains.is_empty() {
-            pending.push(pending_check(12, "关联域路由一致", "Clash 不可用，已暂停探测"));
+            pending.push(pending_check(
+                12,
+                "关联域路由一致",
+                "Clash 不可用，已暂停探测",
+            ));
         }
         per_target_checks.insert(t.id.clone(), pending);
     }
 
     ScanReport {
+        relevant_proxy_groups: vec![],
+        connections_readable: false,
         epoch,
         clash_up: false,
         controller: None,
@@ -246,6 +344,8 @@ fn build_clash_unavailable_report(
         controller_error: controller_error.clone(),
         clash_version: None,
         clash_mode: None,
+        tun_index: None,
+        tun_luid: None,
         tun_device: None,
         tun_verified: false,
         mihomo_exe_path: None,
@@ -307,7 +407,7 @@ async fn build_live_report(
         });
     }
 
-    let shared_checks = build_shared_checks(
+    let mut shared_checks = build_shared_checks(
         &snap,
         targets,
         &browsers,
@@ -320,7 +420,66 @@ async fn build_live_report(
     )
     .await;
 
-    // Truly concurrent per-target evaluation via tokio::task::JoinSet! (Codex NEW-P1-05)
+    // Shared pure-IP probe can discover DIRECT after the initial local snapshot.
+    let allow_external_probes = allow_external_probes
+        && !shared_checks
+            .iter()
+            .any(|c| c.number == 5 && c.status == CheckStatus::Fail);
+
+    let revalidated = if allow_external_probes {
+        match fetch_runtime_snapshot().await {
+            ClashSnapshotOutcome::Running(fresh) => {
+                let local = run_system_audit();
+                external_probes_allowed(
+                    fresh.configs.tun.enable
+                        && local.route_1111_interface.as_deref()
+                            == Some(fresh.configs.tun.device.as_str()),
+                    &local,
+                    &fresh.configs.mode,
+                )
+                .then(|| Arc::new(fresh))
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    let fresh_direct = revalidated
+        .as_ref()
+        .is_some_and(|fresh| pure_ip_has_known_direct(fresh));
+    let stale_topology = allow_external_probes
+        && revalidated.as_ref().is_none_or(|fresh| {
+            !global_proxy_confirmed(fresh) || !scoped_topology_matches(&snap, fresh, targets)
+        });
+    if stale_topology || fresh_direct {
+        let number = if fresh_direct { 5 } else { 3 };
+        if let Some(check) = shared_checks.iter_mut().find(|c| c.number == number) {
+            check.status = CheckStatus::Fail;
+            check.blocking = true;
+            check.badge = if fresh_direct {
+                "发现直连风险，已停止外部探测"
+            } else {
+                "检测期间路由已变化或无法复核"
+            }
+            .into();
+            check.detail = "请等待本地网络与代理状态稳定后重新检测。".into();
+            sanitized_issues.push(SanitizedIssue {
+                check_number: number,
+                target_alias: None,
+                reason: if fresh_direct {
+                    DiagnosticReason::TargetDirectHit
+                } else {
+                    DiagnosticReason::ClashPartialApiFailure
+                },
+                evidence: None,
+                blocking: true,
+            });
+        }
+    }
+    let allow_external_probes = allow_external_probes && !fresh_direct && !stale_topology;
+
+    // Dropping the parent scan aborts every in-flight child in this set.
     let mut join_set = tokio::task::JoinSet::new();
     let mut custom_idx = 0usize;
     for target in targets.iter().filter(|t| t.enabled) {
@@ -329,7 +488,15 @@ async fn build_live_report(
         }
         let t_owned = target.clone();
         let alias = target_sanitized_alias(target, custom_idx);
-        let snap_c = Arc::clone(&snap);
+        let target_external = allow_external_probes
+            && !target_has_known_direct(target, &snap)
+            && revalidated
+                .as_ref()
+                .is_some_and(|fresh| !target_has_known_direct(target, fresh));
+        let snap_c = revalidated
+            .as_ref()
+            .map(Arc::clone)
+            .unwrap_or_else(|| Arc::clone(&snap));
         let prof_c = Arc::clone(&profiler);
         let baseline = baselines.get(&target.id).cloned();
         let tx = on_candidate.clone();
@@ -339,7 +506,7 @@ async fn build_live_report(
                 alias,
                 &snap_c,
                 &prof_c,
-                allow_external_probes,
+                target_external,
                 baseline.as_ref(),
                 Some(&tx),
             )
@@ -378,13 +545,29 @@ async fn build_live_report(
         .count();
     let warn_issues = shared_warns + target_warns;
 
-    let root_cause = if !allow_external_probes {
+    let root_cause = if shared_checks.iter().any(|c| c.number == 5 && c.blocking) {
+        Some("发现直连风险，已停止外部探测".into())
+    } else if stale_topology {
+        Some("网络或代理状态已变化，已停止外部探测，请重新检测。".into())
+    } else if !allow_external_probes {
         Some("本地安全前提未全满足（TUN / 系统代理 / IPv6 / 非直连模式），已停止自动外网探测以防本工具自身直连。".to_string())
     } else {
         None
     };
 
     ScanReport {
+        relevant_proxy_groups: if targets.iter().any(|t| t.enabled) {
+            relevant_groups(&snap, targets)
+                .into_iter()
+                .map(|p| p.name.clone())
+                .collect()
+        } else {
+            vec![]
+        },
+        connections_readable: snap.connections_error.is_none()
+            && revalidated
+                .as_ref()
+                .is_none_or(|s| s.connections_error.is_none()),
         epoch,
         clash_up: true,
         controller: Some(snap.discovery.clone()),
@@ -395,6 +578,19 @@ async fn build_live_report(
         controller_error: None,
         clash_version: Some(snap.version.version.clone()),
         clash_mode: Some(snap.configs.mode.clone()),
+        tun_index: if cfg!(target_os = "macos") {
+            tun_dev
+                .as_deref()
+                .and_then(crate::firewall::tun_identity)
+                .and_then(|v| u32::try_from(v).ok())
+        } else {
+            None
+        },
+        tun_luid: if cfg!(windows) {
+            tun_dev.as_deref().and_then(crate::firewall::tun_identity)
+        } else {
+            None
+        },
         tun_device: tun_dev,
         tun_verified,
         mihomo_exe_path: snap.discovery.mihomo_exe_path.clone(),
@@ -420,6 +616,7 @@ struct ClashUdpLeakAudit {
     quic_blocked: bool,
     stun_blocked: bool,
     dot_blocked: bool,
+    related_rejection: bool,
 }
 
 impl ClashUdpLeakAudit {
@@ -442,42 +639,41 @@ impl ClashUdpLeakAudit {
     }
 }
 
+fn has_udp_rejection(rules: &[MihomoRuleEntry]) -> bool {
+    rules.iter().any(|rule| {
+        matches!(
+            rule.proxy.to_ascii_uppercase().as_str(),
+            "REJECT" | "REJECT-DROP"
+        ) && (rule.rule_type.eq_ignore_ascii_case("match")
+            || rule
+                .payload
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|word| {
+                    word.eq_ignore_ascii_case("udp")
+                        || matches!(word, "443" | "853" | "3478" | "5349" | "19302")
+                }))
+    })
+}
+
 fn audit_clash_udp_leak_rules(rules: &[MihomoRuleEntry]) -> ClashUdpLeakAudit {
     let mut audit = ClashUdpLeakAudit::default();
+    audit.related_rejection = has_udp_rejection(rules);
     for r in rules {
         if !(r.proxy.eq_ignore_ascii_case("REJECT") || r.proxy.eq_ignore_ascii_case("REJECT-DROP"))
         {
-            continue;
+            break;
         }
-        let kind = r.rule_type.as_str();
-        let payload_l = r.payload.trim().to_ascii_lowercase();
-        let tokens: Vec<&str> = payload_l
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .filter(|s| !s.is_empty())
-            .collect();
-        let has = |w: &str| tokens.iter().any(|t| *t == w);
-        let negated = has("not");
-
-        if kind.eq_ignore_ascii_case("Network") && payload_l == "udp" {
+        if r.rule_type.eq_ignore_ascii_case("Network")
+            && r.payload.trim().eq_ignore_ascii_case("udp")
+        {
             audit.quic_blocked = true;
             audit.stun_blocked = true;
-        } else if kind.eq_ignore_ascii_case("DstPort") {
-            match payload_l.as_str() {
-                "443" => audit.quic_blocked = true,
-                "19302" | "3478" => audit.stun_blocked = true,
-                "853" => audit.dot_blocked = true,
-                _ => {}
-            }
-        } else if kind.eq_ignore_ascii_case("AND") && !negated {
-            if has("udp") && has("443") {
-                audit.quic_blocked = true;
-            }
-            if has("udp") && (has("19302") || has("3478")) {
-                audit.stun_blocked = true;
-            }
-            if has("853") {
-                audit.dot_blocked = true;
-            }
+        } else if r.rule_type.eq_ignore_ascii_case("DstPort") && r.payload.trim() == "853" {
+            audit.dot_blocked = true;
+        } else if r.rule_type.eq_ignore_ascii_case("Match") {
+            audit.quic_blocked = true;
+            audit.stun_blocked = true;
+            audit.dot_blocked = true;
         }
     }
     audit
@@ -491,10 +687,8 @@ fn apply_guarded_browser_flags(
         .iter()
         .cloned()
         .map(|mut b| {
-            b.guarded = b.readable
-                && guarded_ids
-                    .iter()
-                    .any(|g| g.eq_ignore_ascii_case(&b.id));
+            b.guarded =
+                b.id != "safari" && guarded_ids.iter().any(|g| g.eq_ignore_ascii_case(&b.id));
             b
         })
         .collect()
@@ -523,16 +717,17 @@ fn browser_leak_check(
 ) -> CheckItem {
     let enforced: Vec<&BrowserAuditInfo> = browsers
         .iter()
-        .filter(|b| b.readable && (b.running || b.guarded))
+        .filter(|b| b.readable && (b.running || b.guarded || b.running_unknown))
         .collect();
-    let failing: Vec<&BrowserAuditInfo> = enforced.iter().copied().filter(|b| !b.hardened).collect();
+    let failing: Vec<&BrowserAuditInfo> =
+        enforced.iter().copied().filter(|b| !b.hardened).collect();
     let idle_unhardened: Vec<&BrowserAuditInfo> = browsers
         .iter()
-        .filter(|b| b.readable && !b.running && !b.guarded && !b.hardened)
+        .filter(|b| b.readable && !b.running && !b.running_unknown && !b.guarded && !b.hardened)
         .collect();
     let running_unreadable: Vec<&BrowserAuditInfo> = browsers
         .iter()
-        .filter(|b| !b.readable && b.running)
+        .filter(|b| !b.readable && (b.running || b.guarded || b.running_unknown))
         .collect();
 
     let mut parts: Vec<String> = Vec::new();
@@ -540,7 +735,10 @@ fn browser_leak_check(
         if u.all_blocked() {
             parts.push("Clash 已封堵 QUIC/WebRTC STUN/DoT".to_string());
         } else {
-            parts.push(format!("Clash 规则未封堵：{}", u.missing_labels().join("、")));
+            parts.push(format!(
+                "未能证明完整封堵（规则顺序/范围待确认）：{}",
+                u.missing_labels().join("、")
+            ));
         }
     }
     if !enforced.is_empty() {
@@ -551,7 +749,7 @@ fn browser_leak_check(
                     (true, true) => "运行中·已勾选",
                     (true, false) => "运行中",
                     (false, true) => "已勾选",
-                    _ => "",
+                    _ => "运行状态未知",
                 };
                 if b.hardened {
                     format!("{}({tag}) 已加固", short_browser_label(b))
@@ -565,16 +763,32 @@ fn browser_leak_check(
             })
             .collect();
         parts.push(items.join("；"));
-    } else if !browsers.is_empty() {
-        parts.push("当前无运行中或已勾选的 Chromium/Firefox 浏览器（可在设置中勾选常驻守卫）".to_string());
+    } else if !browsers.is_empty() && running_unreadable.is_empty() {
+        parts.push(
+            "当前无运行中或已勾选的 Chromium/Firefox 浏览器（可在设置中勾选常驻守卫）".to_string(),
+        );
     }
     if !running_unreadable.is_empty() {
         let names = running_unreadable
             .iter()
-            .map(|b| short_browser_label(b))
+            .map(|b| {
+                let status = if b.running_unknown {
+                    "运行状态未知"
+                } else if b.running {
+                    "运行中"
+                } else {
+                    "未运行，已勾选"
+                };
+                let policy = match b.policy_read_state.as_str() {
+                    _ if b.id == "safari" => "只读参考",
+                    "permission_denied" => "系统权限受限",
+                    _ => "无法确认策略",
+                };
+                format!("{}（{status}，{policy}）", short_browser_label(b))
+            })
             .collect::<Vec<_>>()
             .join("/");
-        parts.push(format!("{names} 运行中（系统受限不可读，依赖 Clash UDP 封堵）"));
+        parts.push(names);
     }
     if !idle_unhardened.is_empty() {
         let names = idle_unhardened
@@ -588,8 +802,18 @@ fn browser_leak_check(
         parts.push("当前进程检测到 TZ 环境变量（不建议）".to_string());
     }
 
-    let udp_missing = udp_audit.map(|u| !u.all_blocked()).unwrap_or(false);
-    let (status, badge, reason) = if !failing.is_empty() {
+    let udp_missing = udp_audit.map(|u| !u.all_blocked()).unwrap_or(true);
+    let unknown_browser = browsers.iter().any(|b| {
+        b.running_unknown || (!b.readable && (b.running || b.guarded) && b.id != "safari")
+    });
+    let (status, badge, reason) = if unknown_browser {
+        parts.push("浏览器运行状态或策略读取不完整，无法确认防漏；请检查权限与策略配置。".into());
+        (
+            CheckStatus::Warn,
+            "浏览器状态未知".into(),
+            Some(DiagnosticReason::BrowserPolicyMissing),
+        )
+    } else if !failing.is_empty() {
         let names = failing
             .iter()
             .map(|b| short_browser_label(b))
@@ -609,7 +833,12 @@ fn browser_leak_check(
     } else if udp_missing {
         (
             CheckStatus::Warn,
-            "缺 UDP 封堵".to_string(),
+            if udp_audit.is_some_and(|u| u.related_rejection) {
+                "发现相关拒绝规则，实际覆盖待确认"
+            } else {
+                "UDP 封堵未确认"
+            }
+            .to_string(),
             Some(DiagnosticReason::BrowserPolicyMissing),
         )
     } else if !enforced.is_empty() {
@@ -651,6 +880,7 @@ fn relevant_groups<'a>(
         let mut domain_target = target.clone();
         for domain in std::iter::once(&target.domain).chain(&target.related_domains) {
             domain_target.domain.clone_from(domain);
+            domain_target.related_domains.clear();
             let live = find_matching_app_connections(&domain_target, &snap.connections);
             if live.is_empty() {
                 if let Some((_, chain, _)) = infer_static_rule(&domain_target, snap) {
@@ -665,6 +895,8 @@ fn relevant_groups<'a>(
     }
     snap.proxies
         .values()
+        // With no watched applications the diagnostics page still audits all
+        // local groups. Their changes must not invalidate a firewall-only scan.
         .filter(|p| {
             p.all.is_some()
                 && if enabled {
@@ -699,7 +931,7 @@ fn pure_ip_check(
     let (status, badge, detail) = match &trace.payload {
         _ if direct => (
             CheckStatus::Fail,
-            "纯 IP 命中直连!",
+            "发现直连风险，已停止外部探测",
             "1.1.1.1 的连接进入 Clash 后命中 DIRECT，禁止锁定。".into(),
         ),
         None => (
@@ -718,7 +950,7 @@ fn pure_ip_check(
             ),
         ),
         Some(_) => (
-            CheckStatus::Info,
+            CheckStatus::Warn,
             "路由未确认",
             "收到 1.1.1.1 回显，但未能确认这次请求经过代理。".into(),
         ),
@@ -803,7 +1035,11 @@ async fn build_shared_checks(
     let c1 = CheckItem {
         number: 1,
         title: "系统代理关闭 + 指定 TUN 接管 + 无公网 IPv6 路径".to_string(),
-        status: if c1_ok { CheckStatus::Pass } else { CheckStatus::Fail },
+        status: if c1_ok {
+            CheckStatus::Pass
+        } else {
+            CheckStatus::Fail
+        },
         blocking: true,
         badge: if c1_ok {
             "通过"
@@ -826,7 +1062,11 @@ async fn build_shared_checks(
         ),
     };
 
-    let ready = if cfg!(windows) { snap.discovery.mihomo_exe_path.is_some() } else { snap.discovery.service_mode_root };
+    let ready = if cfg!(windows) {
+        snap.discovery.mihomo_exe_path.is_some()
+    } else {
+        snap.discovery.service_mode_root
+    };
     let c2_ok = ready && !snap.discovery.multiple_instances_detected;
     if !ready && !cfg!(windows) {
         sanitized_issues.push(SanitizedIssue {
@@ -840,7 +1080,11 @@ async fn build_shared_checks(
     let c2 = CheckItem {
         number: 2,
         title: "底层防裸连前提".to_string(),
-        status: if c2_ok { CheckStatus::Pass } else { CheckStatus::Warn },
+        status: if c2_ok {
+            CheckStatus::Pass
+        } else {
+            CheckStatus::Warn
+        },
         blocking: false,
         badge: if firewall_armed {
             "以当前核验为准"
@@ -857,18 +1101,21 @@ async fn build_shared_checks(
         detail: if cfg!(windows) {
             "Windows WFP 需要绑定实际运行的 Mihomo 程序和 TUN 接口。".into()
         } else if snap.discovery.multiple_instances_detected {
-            "检测到多个运行中的 Mihomo 实例，已优先选择 root 实例，建议关闭冗余实例避免混淆。".to_string()
+            "检测到多个运行中的 Mihomo 实例，已优先选择 root 实例，建议关闭冗余实例避免混淆。"
+                .to_string()
         } else if snap.discovery.service_mode_root {
             format!(
                 "Mihomo {} 以 root (Service Mode) 运行。",
                 snap.version.version
             )
         } else {
-            "当前 Mihomo 非 root Service Mode 运行；后续开启系统级防裸连前需启用服务模式。".to_string()
+            "当前 Mihomo 非 root Service Mode 运行；后续开启系统级防裸连前需启用服务模式。"
+                .to_string()
         },
     };
 
-    let mode_ok = !snap.configs.mode.eq_ignore_ascii_case("direct");
+    let mode_ok = snap.configs.mode.eq_ignore_ascii_case("rule")
+        || (snap.configs.mode.eq_ignore_ascii_case("global") && global_proxy_confirmed(snap));
     let groups = relevant_groups(snap, targets);
     let mut groups_with_direct: Vec<_> = groups
         .iter()
@@ -909,7 +1156,11 @@ async fn build_shared_checks(
         },
         blocking: !mode_ok,
         badge: if !mode_ok {
-            "直连模式!"
+            if snapshot_has_global_direct(snap) {
+                "发现直连风险，已停止外部探测"
+            } else {
+                "无法确认当前模式的代理链"
+            }
         } else if partial_api_err {
             "部分接口失败"
         } else if groups.is_empty() {
@@ -969,7 +1220,11 @@ async fn build_shared_checks(
         CheckItem {
             number: 4,
             title: DNS_TITLE.into(),
-            status: if c4_ok { CheckStatus::Pass } else { CheckStatus::Warn },
+            status: if c4_ok {
+                CheckStatus::Pass
+            } else {
+                CheckStatus::Warn
+            },
             blocking: false,
             badge: if c4_ok { "正常" } else { "待核查" }.to_string(),
             detail: format!(
@@ -981,14 +1236,32 @@ async fn build_shared_checks(
         }
     };
 
-    let c5 = if !allow_external_probes {
+    let c5 = if pure_ip_has_known_direct(snap) {
+        sanitized_issues.push(SanitizedIssue {
+            check_number: 5,
+            target_alias: None,
+            reason: DiagnosticReason::TargetDirectHit,
+            evidence: None,
+            blocking: true,
+        });
+        CheckItem {
+            number: 5,
+            title: "纯 IP 流量路由归属核验".into(),
+            status: CheckStatus::Fail,
+            blocking: true,
+            badge: "发现直连风险，已停止外部探测".into(),
+            detail: "全局链或纯 IP 路由已确认 DIRECT，已暂停全部自动外测（包括 DNS 与风险查询）。"
+                .into(),
+        }
+    } else if !allow_external_probes {
         CheckItem {
             number: 5,
             title: "纯 IP 流量路由归属核验".to_string(),
             status: CheckStatus::Pending,
             blocking: false,
             badge: "已暂停外网探测".to_string(),
-            detail: "本地安全前提未全满足，已阻止本工具向 1.1.1.1 发起外网请求（防自身直连）。".to_string(),
+            detail: "本地安全前提未全满足，已阻止本工具向 1.1.1.1 发起外网请求（防自身直连）。"
+                .to_string(),
         }
     } else {
         let pre_existing_ids = snap.connections.iter().map(|c| c.id.clone()).collect();
@@ -1001,10 +1274,16 @@ async fn build_shared_checks(
         pure_ip_check(&trace, snap.connections_error.is_none(), sanitized_issues)
     };
 
-    let udp_audit = snap
-        .rules_error
-        .is_none()
-        .then(|| audit_clash_udp_leak_rules(&snap.rules));
+    let udp_audit = snap.rules_error.is_none().then(|| {
+        if snap.configs.mode.eq_ignore_ascii_case("rule") {
+            audit_clash_udp_leak_rules(&snap.rules)
+        } else {
+            ClashUdpLeakAudit {
+                related_rejection: has_udp_rejection(&snap.rules),
+                ..Default::default()
+            }
+        }
+    });
     let c6 = browser_leak_check(browsers, sys.tz_env_absent, udp_audit, sanitized_issues);
 
     let c7 = CheckItem {
@@ -1080,6 +1359,8 @@ async fn evaluate_target_with_confirmation(
     Vec<SanitizedIssue>,
 ) {
     let mut issues = Vec::new();
+    let target_direct = target_has_known_direct(target, snap);
+    let mut allow_external_probes = allow_external_probes && !target_direct;
     let conns_ok = snap.connections_error.is_none();
     let rules_ok = snap.rules_error.is_none();
 
@@ -1099,7 +1380,7 @@ async fn evaluate_target_with_confirmation(
 
     let pre_existing_ids: std::collections::HashSet<String> =
         snap.connections.iter().map(|c| c.id.clone()).collect();
-    let probe_obs = if allow_external_probes {
+    let probe_obs = if allow_external_probes && target.requires_ip() {
         match &target.trace_url {
             Some(url) => Some(
                 probe_cf_trace_with_chain(url, &snap.discovery.endpoint, &pre_existing_ids).await,
@@ -1117,6 +1398,7 @@ async fn evaluate_target_with_confirmation(
         conns_ok,
         rules_ok,
     );
+    classified.direct_detected |= target_direct;
     let mut connection_evidence = target_connection_evidence(target, &snap.connections);
     let mut ip_confirmation = IpConfirmation::NotNeeded;
     if let Some(base) = baseline.filter(|base| needs_ip_confirmation(base, &classified)) {
@@ -1127,7 +1409,10 @@ async fn evaluate_target_with_confirmation(
         ip_confirmation = IpConfirmation::Inconclusive;
         if let ClashSnapshotOutcome::Running(fresh) = fetch_runtime_snapshot().await {
             let sys = run_system_audit();
-            if confirmation_topology_matches(snap, &fresh)
+            if scoped_topology_matches(snap, &fresh, std::slice::from_ref(target))
+                && !pure_ip_has_known_direct(&fresh)
+                && global_proxy_confirmed(&fresh)
+                && !target_has_known_direct(target, &fresh)
                 && external_probes_allowed(
                     fresh.configs.tun.enable
                         && sys.route_1111_interface.as_deref()
@@ -1173,7 +1458,8 @@ async fn evaluate_target_with_confirmation(
     let app_chains_split = classified.app_chains_split;
     let direct_detected = classified.direct_detected;
 
-    let risk = match (&raw_ip, allow_external_probes) {
+    allow_external_probes &= !direct_detected;
+    let risk = match (&raw_ip, allow_external_probes && target.requires_ip()) {
         (Some(ip), true) => profiler.inspect_ip(ip).await.ok(),
         _ => None,
     };
@@ -1198,18 +1484,19 @@ async fn evaluate_target_with_confirmation(
             .any(|u| u.eq_ignore_ascii_case(cc))
     });
 
-    let (reachable, reach_status, reach_badge, reach_detail, reach_latency_ms) = if allow_external_probes {
-        probe_target_reachability(&target.domain).await
-    } else {
-        (
-            false,
-            CheckStatus::Pending,
-            "已暂停".to_string(),
-            "本地安全前提未全满足，已暂停外部可达性探测".to_string(),
-            None,
-        )
-    };
-    let effective_latency_ms = latency_ms.or(reach_latency_ms);
+    let (reachable, reach_status, reach_badge, reach_detail, reach_latency_ms) =
+        if allow_external_probes {
+            probe_target_reachability(&target.domain).await
+        } else {
+            (
+                false,
+                CheckStatus::Pending,
+                "已暂停".to_string(),
+                "发现直连风险或安全前提不满足，已停止外部探测".to_string(),
+                None,
+            )
+        };
+    let effective_latency_ms = latency_ms;
 
     let (c12_status, c12_badge, c12_detail) =
         check_related_domains_consistency(target, &proxy_chain, snap);
@@ -1234,13 +1521,17 @@ async fn evaluate_target_with_confirmation(
         (None, true) => format!("u:{}", target.id),
     };
 
-    let baseline_chain_intact = baseline.is_some_and(|base| baseline_chain_still_intact(base, snap));
+    let baseline_chain_intact =
+        baseline.is_some_and(|base| baseline_chain_still_intact(base, snap));
     let obs = TargetObservation {
         target_id: target.id.clone(),
         evidence,
         evidence_label: evidence.label().to_string(),
         masked_ip: raw_ip.as_deref().map(mask_ip),
-        subnet_tag: raw_ip.as_deref().map(short_ip_fingerprint).unwrap_or_default(),
+        subnet_tag: raw_ip
+            .as_deref()
+            .map(short_ip_fingerprint)
+            .unwrap_or_default(),
         raw_ip: raw_ip.clone(),
         exit_identity,
         proxy_chain: proxy_chain.clone(),
@@ -1280,19 +1571,33 @@ async fn evaluate_target_with_confirmation(
                 }
             }),
         detail: format!(
-            "目标域 {} · 含冷建连与 TLS 握手 · {}",
-            target.domain, isp_summary
+            "目标域 {} · 回显耗时 {}（包含失败等待）；入口探测 {} · {}",
+            target.domain,
+            probe_obs
+                .as_ref()
+                .map(|p| p
+                    .attempt_timings_ms
+                    .iter()
+                    .enumerate()
+                    .map(|(i, ms)| format!("{} {ms}ms", if i == 0 { "首次" } else { "重试" }))
+                    .collect::<Vec<_>>()
+                    .join("；"))
+                .unwrap_or_else(|| "未执行".into()),
+            reach_latency_ms
+                .map(|ms| format!("{ms}ms"))
+                .unwrap_or_else(|| "未取得".into()),
+            isp_summary
         ),
     };
 
-    let route_only = target.trace_url.is_none() && target.policy != TargetPolicy::StrictResidential;
+    let route_only = !target.requires_ip();
     let chain_str = if proxy_chain.is_empty() {
         "未命中活跃连接".to_string()
     } else {
         proxy_chain.join(" → ")
     };
     let leaf_node = proxy_chain.first().map(String::as_str);
-    let direct_hit = direct_detected;
+    let direct_hit = direct_detected || c12_status == CheckStatus::Fail;
     let c9_status = if direct_hit || supported_region == Some(false) {
         issues.push(SanitizedIssue {
             check_number: 9,
@@ -1341,6 +1646,9 @@ async fn evaluate_target_with_confirmation(
             evidence.label().to_string()
         },
         detail: match evidence {
+            _ if direct_hit => {
+                "发现直连风险，已停止外部探测。请检查该目标及其关联域的实际路由。".into()
+            }
             EvidenceGrade::A => format!(
                 "实测出口 {} {} ({}/{}) · 代理链: {}",
                 obs.masked_ip.as_deref().unwrap_or("-"),
@@ -1350,7 +1658,7 @@ async fn evaluate_target_with_confirmation(
                 chain_str
             ),
             EvidenceGrade::B if route_only => format!(
-                "实时连接已确认代理链: {} (规则: {})，无直连漏出",
+                "当前连接的代理链为 {}（规则 {}）",
                 chain_str,
                 matched_rule.as_deref().unwrap_or("-")
             ),
@@ -1379,7 +1687,7 @@ async fn evaluate_target_with_confirmation(
     let mut checks = vec![c8, c9];
 
     if !route_only {
-        let (c10_status, c10_badge, c10_detail) = match (&risk, target.policy, supported_region) {
+        let (mut c10_status, mut c10_badge, mut c10_detail) = match (&risk, target.policy, supported_region) {
             (_, _, Some(false)) => {
                 issues.push(SanitizedIssue {
                     check_number: 10,
@@ -1407,6 +1715,21 @@ async fn evaluate_target_with_confirmation(
                 }
                 (status, r.verdict.clone(), format!("{} · {}", r.asn_classification, r.summary))
             }
+            (Some(r), TargetPolicy::CleanNonHosting, _) => {
+                let status = match r.verdict_code {
+                    RiskVerdict::StrongResidential | RiskVerdict::NonHostingUnlisted => CheckStatus::Pass,
+                    RiskVerdict::HostingOrProxy | RiskVerdict::Conflict => CheckStatus::Fail,
+                    _ => CheckStatus::Warn,
+                };
+                if status != CheckStatus::Pass {
+                    issues.push(SanitizedIssue { check_number:10,target_alias:Some(alias.clone()),
+                        reason: if status == CheckStatus::Fail { DiagnosticReason::TargetRiskHostingOrConflict } else {DiagnosticReason::TargetEvidenceDegraded},
+                        evidence:Some(evidence),blocking:false});
+                }
+                (status, r.verdict.clone(), r.summary.clone())
+            }
+            (None, TargetPolicy::CleanNonHosting, _) => (CheckStatus::Warn, "未取得风险样本".into(), "无法核验干净非机房标准".into()),
+            (_, TargetPolicy::RouteOnly, _) => (CheckStatus::Info, "纯路由".into(), "不核验 IP".into()),
             (Some(r), TargetPolicy::StableRegion, _) => match country_code.as_deref() {
                 Some(cc) => (
                     CheckStatus::Pass,
@@ -1418,7 +1741,7 @@ async fn evaluate_target_with_confirmation(
                     ),
                 ),
                 None => (
-                    CheckStatus::Info,
+                    CheckStatus::Warn,
                     "地区未确认".to_string(),
                     "风险数据源暂未返回明确国家/地区代码，暂不判定为支持区通过。".to_string(),
                 ),
@@ -1448,11 +1771,30 @@ async fn evaluate_target_with_confirmation(
                 "当前目标仅有代理链证据，未拿到目标回显公网 IP，不伪造风险结论。".to_string(),
             ),
         };
+        if evidence != EvidenceGrade::A || raw_ip.is_none() {
+            c10_status = CheckStatus::Warn;
+            c10_badge = "缺少 IP 样本".into();
+            c10_detail = if evidence == EvidenceGrade::B {
+                "当前只确认了节点。锁定前需确认降级，后续回显不会自动成为 IP 基线。"
+            } else {
+                "尚未取得同链 IP 样本或可靠节点证据，请让目标产生正常流量后重检。"
+            }
+            .into();
+            issues.push(SanitizedIssue {
+                check_number: 10,
+                target_alias: Some(alias.clone()),
+                reason: DiagnosticReason::TargetRiskUnverifiedForStrict,
+                evidence: Some(evidence),
+                blocking: false,
+            });
+        }
         checks.push(CheckItem {
             number: 10,
             title: match target.policy {
                 TargetPolicy::StrictResidential => "出口网络风险画像（严格住宅特征）".to_string(),
                 TargetPolicy::StableRegion => "出口网络风险画像（地区合规）".to_string(),
+                TargetPolicy::CleanNonHosting => "出口网络风险画像（干净非机房）".to_string(),
+                TargetPolicy::RouteOnly => "纯路由守卫".to_string(),
             },
             status: c10_status,
             blocking: false,
@@ -1568,55 +1910,276 @@ fn is_known_browser(process: &str, path: &str) -> bool {
     })
 }
 
-fn is_shared_host_runtime(process: &str, executable: &str) -> bool {
-    [
-        "node",
-        "matou",
-        "terminal",
-        "iterm",
-        "sh",
-        "bash",
-        "zsh",
-        "powershell",
-        "pwsh",
-        "cmd",
-        "code",
-    ]
-    .iter()
-    .any(|host| process.eq_ignore_ascii_case(host) || executable.eq_ignore_ascii_case(host))
+/// Parse an absolute executable path without accepting traversal, ADS, UNC or empty components.
+fn executable_path_parts(path: &str) -> Option<Vec<String>> {
+    if path.is_empty() || path.chars().any(char::is_control) {
+        return None;
+    }
+    let normalized = path.replace('\\', "/").to_ascii_lowercase();
+    let windows = normalized.as_bytes().get(1) == Some(&b':');
+    if windows {
+        if !normalized.as_bytes()[0].is_ascii_alphabetic()
+            || normalized.as_bytes().get(2) != Some(&b'/')
+        {
+            return None;
+        }
+    } else if !normalized.starts_with('/') || normalized.starts_with("//") {
+        return None;
+    }
+    let parts: Vec<_> = normalized
+        .trim_start_matches('/')
+        .split('/')
+        .map(str::to_owned)
+        .collect();
+    if parts.iter().enumerate().any(|(i, p)| {
+        p.is_empty()
+            || matches!(p.as_str(), "." | "..")
+            || p.ends_with([' ', '.'])
+            || (p.contains(':') && !(windows && i == 0))
+    }) {
+        return None;
+    }
+    Some(parts)
 }
 
-/// Cross-platform app bundle / install directory match (macOS `.app` variants + Windows/Linux install folders).
-fn path_matches_bundle(process_path: &str, bundle: &str) -> bool {
-    let norm = process_path.replace('\\', "/").to_ascii_lowercase();
-    let b = bundle.trim().to_ascii_lowercase();
-    if b.is_empty() || norm.is_empty() {
+fn app_names(family: &str) -> &'static [&'static str] {
+    match family {
+        "claude" => &["claude"],
+        "codex" => &["codex", "codexcli", "codex (aperitif)", "chatgpt"],
+        "antigravity" => &["antigravity"],
+        _ => &[],
+    }
+}
+fn known_app_process(family: &str, process: &str) -> bool {
+    if app_names(family).contains(&process) || process == "chrome_crashpad_handler" {
+        return true;
+    }
+    if family == "antigravity"
+        && matches!(
+            process,
+            "agy"
+                | "language_server"
+                | "language_server_macos_arm"
+                | "language_server_macos"
+                | "language_server_windows_x64"
+                | "language_server_linux_x64"
+        )
+    {
+        return true;
+    }
+    app_names(family).iter().any(|app| {
+        [
+            " helper",
+            " helper (renderer)",
+            " helper (gpu)",
+            " helper (plugin)",
+            " helper (aperitif)",
+        ]
+        .iter()
+        .any(|suffix| process == format!("{app}{suffix}"))
+    })
+}
+fn version_directory(name: &str) -> bool {
+    name.strip_prefix("app-").is_some_and(|version| {
+        !version.is_empty()
+            && version.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+            && version.bytes().any(|b| b.is_ascii_digit())
+    })
+}
+fn desktop_executable_identity(family: &str, parts: &[String]) -> bool {
+    let Some(exe) = parts.last() else {
+        return false;
+    };
+    let process = normalized_process(exe);
+    if !known_app_process(family, process) {
         return false;
     }
-    let segments: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
-    if segments.len() < 2 {
-        return false;
-    }
-    let dir_segments = &segments[..segments.len() - 1];
-    let app_exact = format!("{b}.app");
-    let app_prefix = format!("{b} ");
-    let app_cli = format!("{b}cli.app");
-    let win_anthropic = format!("anthropic{b}");
-    for (idx, seg) in dir_segments.iter().enumerate() {
-        if *seg == app_exact
-            || *seg == app_cli
-            || (seg.ends_with(".app") && seg.starts_with(&app_prefix))
+    let refs: Vec<_> = parts.iter().map(String::as_str).collect();
+    // System Applications and a user's Applications folder are the only bundle roots.
+    let mac_start = match refs.as_slice() {
+        ["applications", ..] => Some(1),
+        ["users", _, "applications", ..] => Some(3),
+        _ => None,
+    };
+    if let Some(start) = mac_start {
+        let Some(bundle) = refs.get(start) else {
+            return false;
+        };
+        let Some(app) = bundle.strip_suffix(".app") else {
+            return false;
+        };
+        if !app_names(family).contains(&app) || refs.get(start + 1) != Some(&"contents") {
+            return false;
+        }
+        let tail = &refs[start + 2..];
+        if tail == ["macos", process]
+            && (app == process || (app == "codexcli" && process == "codex"))
         {
             return true;
         }
-        if *seg == b || *seg == win_anthropic {
-            let prev = idx.checked_sub(1).and_then(|i| dir_segments.get(i)).copied();
-            if !matches!(prev, Some("users") | Some("home")) {
-                return true;
-            }
+        if process.starts_with(&format!("{app} helper"))
+            && tail
+                == [
+                    "frameworks",
+                    &format!("{process}.app"),
+                    "contents",
+                    "macos",
+                    process,
+                ]
+        {
+            return true;
         }
+        if process == "chrome_crashpad_handler"
+            && (tail
+                == [
+                    "frameworks",
+                    "electron framework.framework",
+                    "helpers",
+                    process,
+                ]
+                || tail
+                    == [
+                        "frameworks",
+                        "electron framework.framework",
+                        "versions",
+                        "a",
+                        "helpers",
+                        process,
+                    ])
+        {
+            return true;
+        }
+        return family == "antigravity"
+            && (process.starts_with("language_server") || process == "agy")
+            && (tail == ["resources", "bin", process]
+                || tail == ["resources", "app", "bin", process]
+                || tail
+                    == [
+                        "resources",
+                        "app",
+                        "extensions",
+                        "antigravity",
+                        "bin",
+                        process,
+                    ]);
     }
-    false
+    // Drive letters are not fixed to C. Every installation prefix has an exact depth.
+    let windows = refs
+        .first()
+        .is_some_and(|drive| drive.len() == 2 && drive.ends_with(':'));
+    if windows {
+        let (app, tail) = match refs.as_slice() {
+            [_, "program files" | "program files (x86)", app, tail @ ..] => (*app, tail),
+            [_, "users", _, "appdata", "local", "programs", app, tail @ ..] => (*app, tail),
+            [_, "users", _, "appdata", "local", "anthropicclaude", tail @ ..]
+                if family == "claude" =>
+            {
+                ("claude", tail)
+            }
+            _ => return false,
+        };
+        if !app_names(family).contains(&app) || !exe.ends_with(".exe") {
+            return false;
+        }
+        if tail == [exe.as_str()] {
+            return app == process || process == "chrome_crashpad_handler";
+        }
+        if family == "claude"
+            && tail.len() == 2
+            && version_directory(tail[0])
+            && tail[1] == exe
+            && process == "claude"
+        {
+            return true;
+        }
+        return family == "antigravity"
+            && (process.starts_with("language_server") || process == "agy")
+            && (tail == ["resources", "app", "bin", exe]
+                || tail == ["resources", "app", "extensions", "antigravity", "bin", exe]);
+    }
+    // Linux vendor packages use fixed package roots, with the same explicit server tails.
+    let (app, tail) = match refs.as_slice() {
+        ["opt", app, tail @ ..] | ["usr", "lib" | "share", app, tail @ ..] => (*app, tail),
+        _ => return false,
+    };
+    if !app_names(family).contains(&app) {
+        return false;
+    }
+    if tail == [process] && process == app {
+        return true;
+    }
+    family == "antigravity"
+        && process.starts_with("language_server")
+        && (tail == ["resources", "app", "bin", process]
+            || tail
+                == [
+                    "resources",
+                    "app",
+                    "extensions",
+                    "antigravity",
+                    "bin",
+                    process,
+                ])
+}
+
+/// Diagnostic primary evidence uses the same trusted desktop and CLI layouts as actions.
+/// A dedicated target domain still supplies alert-only evidence when identity is ambiguous.
+fn path_matches_bundle(process_path: &str, bundle: &str) -> bool {
+    let family = match bundle.to_ascii_lowercase().as_str() {
+        "claude" => "claude",
+        "codex" | "chatgpt" => "codex",
+        "antigravity" => "antigravity",
+        _ => return false,
+    };
+    executable_path_parts(process_path).is_some_and(|parts| {
+        desktop_executable_identity(family, &parts)
+            || parts
+                .last()
+                .is_some_and(|exe| official_cli_identity(family, normalized_process(exe), &parts))
+    })
+}
+
+fn official_cli_identity(family: &str, process: &str, parts: &[String]) -> bool {
+    let cli = match (family, process) {
+        ("claude", "claude") => "claude",
+        ("codex", "codex") => "codex",
+        ("antigravity", "agy") => "agy",
+        _ => return false,
+    };
+    let refs: Vec<_> = parts.iter().map(String::as_str).collect();
+    if matches!(refs.as_slice(), ["usr", "local", "bin", executable] | ["opt", "homebrew", "bin", executable] | ["usr", "bin", executable] if *executable == cli)
+    {
+        return true;
+    }
+    if matches!(refs.as_slice(), ["users" | "home", _, ".local", "bin", executable] if *executable == cli)
+    {
+        return true;
+    }
+    if matches!(refs.as_slice(), [drive, "users", _, ".local", "bin", executable] if drive.len() == 2 && drive.ends_with(':') && *executable == format!("{cli}.exe"))
+    {
+        return true;
+    }
+    let suffix = match refs.as_slice() {
+        ["usr", "local", "lib", "node_modules", tail @ ..]
+        | ["opt", "homebrew", "lib", "node_modules", tail @ ..]
+        | ["usr", "lib", "node_modules", tail @ ..] => tail,
+        [drive, "users", _, "appdata", "roaming", "npm", "node_modules", tail @ ..]
+            if drive.len() == 2 && drive.ends_with(':') =>
+        {
+            tail
+        }
+        _ => return false,
+    };
+    if family != "codex" {
+        return false;
+    }
+    let windows = refs.first().is_some_and(|drive| drive.ends_with(':'));
+    matches!(suffix, ["@openai", "codex", "vendor", triple, "codex", executable]
+    if if windows {
+        matches!(*triple, "aarch64-pc-windows-msvc" | "x86_64-pc-windows-msvc") && *executable == "codex.exe"
+    } else {
+        matches!(*triple, "aarch64-apple-darwin" | "x86_64-apple-darwin" | "aarch64-unknown-linux-musl" | "x86_64-unknown-linux-musl") && *executable == "codex"
+    })
 }
 
 fn is_target_process(target: &WatchTarget, conn: &MihomoConnection) -> bool {
@@ -1742,6 +2305,24 @@ pub fn target_connection_evidence(
         .collect()
 }
 
+/// Destructive actions require a known executable in an official installation layout.
+/// Same-name source trees and unidentified helpers remain alert-only.
+pub fn strict_target_process_identity(target: &WatchTarget, process: &str, path: &str) -> bool {
+    let process = normalized_process(process).to_ascii_lowercase();
+    let Some(parts) = executable_path_parts(path) else {
+        return false;
+    };
+    if !known_app_process(&target.id, &process)
+        || parts
+            .last()
+            .is_none_or(|exe| normalized_process(exe) != process)
+    {
+        return false;
+    }
+    desktop_executable_identity(&target.id, &parts)
+        || official_cli_identity(&target.id, &process, &parts)
+}
+
 pub fn find_actionable_connections<'a>(
     target: &WatchTarget,
     conns: &'a [MihomoConnection],
@@ -1752,48 +2333,19 @@ pub fn find_actionable_connections<'a>(
     find_matching_app_connections(target, conns)
         .into_iter()
         .filter(|conn| {
-            let process = normalized_process(&conn.metadata.process).to_ascii_lowercase();
-            let path = conn.metadata.process_path.to_ascii_lowercase();
-            let executable = normalized_process(&path);
             if conn.id.is_empty()
-                || process.is_empty()
-                || is_known_browser(&process, &path)
-                || is_shared_host_runtime(&process, executable)
+                || !strict_target_process_identity(
+                    target,
+                    &conn.metadata.process,
+                    &conn.metadata.process_path,
+                )
+                || !(connection_matches_dedicated_domain(target, conn)
+                    || (target.id == "antigravity"
+                        && [&conn.metadata.host, &conn.metadata.sniff_host]
+                            .iter()
+                            .any(|host| is_antigravity_actionable_host(target, host))))
             {
                 return false;
-            }
-            // Codex and ChatGPT share API hosts, but ChatGPT is an independent user activity.
-            let own_bundle = if target.id == "codex" {
-                path_matches_bundle(&path, "codex")
-            } else {
-                target
-                    .app_bundle_names
-                    .iter()
-                    .any(|b| path_matches_bundle(&path, b))
-            };
-            if own_bundle {
-                // Signed/installed helpers inside the target's own bundle/install folder
-                // (e.g. Antigravity.app/.../language_server, Claude.app/.../Claude Helper,
-                // CodexCLI.app/.../codex, Codex (Aperitif).app) must still match binary filename.
-                if !path.is_empty() && !executable.eq_ignore_ascii_case(&process) {
-                    return false;
-                }
-            } else {
-                if !target
-                    .process_patterns
-                    .iter()
-                    .any(|p| p.eq_ignore_ascii_case(&process))
-                {
-                    return false;
-                }
-                if target.id == "codex" && process != "codex" {
-                    return false;
-                }
-                if !path.is_empty()
-                    && (!executable.eq_ignore_ascii_case(&process) || path.contains(".app/"))
-                {
-                    return false;
-                }
             }
             // The broad googleapis.com suffix serves many independent Google activities.
             if target.id == "antigravity"
@@ -1869,9 +2421,10 @@ pub fn classify_ip_confirmation(
     }
 }
 
-fn confirmation_topology_matches(
+pub fn scoped_topology_matches(
     previous: &ClashRuntimeSnapshot,
     fresh: &ClashRuntimeSnapshot,
+    targets: &[WatchTarget],
 ) -> bool {
     crate::clash::same_controller_instance(&previous.discovery, &fresh.discovery)
         && previous.configs.mode == fresh.configs.mode
@@ -1883,13 +2436,28 @@ fn confirmation_topology_matches(
         && previous.rules.iter().zip(&fresh.rules).all(|(a, b)| {
             a.rule_type == b.rule_type && a.payload == b.payload && a.proxy == b.proxy
         })
-        && previous.proxies.len() == fresh.proxies.len()
-        && previous.proxies.iter().all(|(name, proxy)| {
-            fresh
-                .proxies
-                .get(name)
-                .is_some_and(|other| proxy.now == other.now)
-        })
+        && {
+            let mut groups: HashSet<String> = relevant_groups(previous, targets)
+                .into_iter()
+                .chain(relevant_groups(fresh, targets))
+                .map(|p| p.name.clone())
+                .collect();
+            if !targets.iter().any(|t| t.enabled) {
+                groups.clear();
+            }
+            if previous.configs.mode.eq_ignore_ascii_case("global") {
+                groups.extend(
+                    resolve_proxy_chain("GLOBAL", &previous.proxies, 0)
+                        .into_iter()
+                        .skip(1),
+                );
+                groups.insert("GLOBAL".into());
+            }
+            groups.into_iter().all(|name| {
+                previous.proxies.get(&name).map(|p| &p.now)
+                    == fresh.proxies.get(&name).map(|p| &p.now)
+            })
+        }
 }
 
 /// Collects ALL active Mihomo connections matching the target (never `.find()` first; Codex R4-P0-02!).
@@ -2001,10 +2569,41 @@ fn local_or_host_cidr(payload: &str) -> bool {
     }
 }
 
+fn ip_cidr_contains(cidr: &str, address: &str) -> bool {
+    let Some((network, bits)) = cidr
+        .split(',')
+        .next()
+        .unwrap_or(cidr)
+        .trim()
+        .split_once('/')
+    else {
+        return false;
+    };
+    let Ok(bits) = bits.parse::<u32>() else {
+        return false;
+    };
+    match (network.parse::<IpAddr>(), address.parse::<IpAddr>()) {
+        (Ok(IpAddr::V4(a)), Ok(IpAddr::V4(b))) if bits <= 32 => {
+            bits == 0 || (u32::from(a) >> (32 - bits)) == (u32::from(b) >> (32 - bits))
+        }
+        (Ok(IpAddr::V6(a)), Ok(IpAddr::V6(b))) if bits <= 128 => {
+            bits == 0 || (u128::from(a) >> (128 - bits)) == (u128::from(b) >> (128 - bits))
+        }
+        _ => false,
+    }
+}
+
 /// Static rule inference that STRICTLY includes preceding DIRECT & unknown rule types in
 /// divergence checks (fixes Codex P0-05 & P1-03!).
 pub fn infer_static_rule(
     target: &WatchTarget,
+    snap: &ClashRuntimeSnapshot,
+) -> Option<(String, Vec<String>, bool)> {
+    infer_domain_rule(&target.domain, snap)
+}
+
+fn infer_domain_rule(
+    domain: &str,
     snap: &ClashRuntimeSnapshot,
 ) -> Option<(String, Vec<String>, bool)> {
     if snap.configs.mode.eq_ignore_ascii_case("direct") {
@@ -2014,7 +2613,7 @@ pub fn infer_static_rule(
         let chain = resolve_proxy_chain("GLOBAL", &snap.proxies, 8);
         return Some(("Mode:GLOBAL".to_string(), chain, false));
     }
-    let dom_l = target.domain.to_ascii_lowercase();
+    let dom_l = domain.to_ascii_lowercase();
     let mut preceding_opaque_proxies: Vec<String> = Vec::new();
     for r in &snap.rules {
         let payload_l = r.payload.to_ascii_lowercase();
@@ -2037,6 +2636,9 @@ pub fn infer_static_rule(
             }
             "DstPort" if matches!(r.payload.trim().parse::<u16>(), Ok(port) if port != 80 && port != 443) => {
                 false
+            }
+            "IPCIDR" | "IPCIDR6" if domain.parse::<IpAddr>().is_ok() => {
+                ip_cidr_contains(&r.payload, domain)
             }
             "IPCIDR" | "IPCIDR6" if local_or_host_cidr(&r.payload) => false,
             // EVERY other unparsed/process/ruleset/geo rule (INCLUDING those pointing to DIRECT!)
@@ -2061,14 +2663,18 @@ pub fn infer_static_rule(
 fn resolve_proxy_chain(
     start: &str,
     proxies: &std::collections::HashMap<String, crate::clash::MihomoProxyEntry>,
-    max_depth: usize,
+    _max_depth: usize,
 ) -> Vec<String> {
     let mut chain = vec![start.to_string()];
     let mut cur = start.to_string();
-    for _ in 0..max_depth {
+    for _ in 0..=proxies.len() {
         let Some(entry) = proxies.get(&cur) else {
             break;
         };
+        if entry.proxy_type.eq_ignore_ascii_case("direct") && !cur.eq_ignore_ascii_case("DIRECT") {
+            chain.push("DIRECT".into());
+            break;
+        }
         let Some(next) = &entry.now else {
             break;
         };
@@ -2097,10 +2703,12 @@ fn check_related_domains_consistency(
     let primary_leaf = primary_chain.first().map(String::as_str).unwrap_or("");
     let mut mismatches = Vec::new();
     let mut unverified = Vec::new();
+    let mut inferred = Vec::new();
 
     for rd in &target.related_domains {
         let dummy = WatchTarget {
             domain: rd.clone(),
+            related_domains: vec![],
             ..target.clone()
         };
         let rd_conns = find_matching_app_connections(&dummy, &snap.connections);
@@ -2123,11 +2731,20 @@ fn check_related_domains_consistency(
                 }
             }
         } else if let Some((_, chain, diverges)) = infer_static_rule(&dummy, snap) {
+            if !diverges && is_direct_chain(&chain) {
+                return (
+                    CheckStatus::Fail,
+                    "关联域规则直连".into(),
+                    format!("关联域 {rd} 的规则明确选择 DIRECT，已停止该目标外测"),
+                );
+            }
             if diverges || is_direct_chain(&chain) {
                 unverified.push(rd.clone());
             } else if let Some(leaf) = chain.first() {
                 if leaf != primary_leaf {
                     mismatches.push(format!("{rd}→{leaf}"));
+                } else {
+                    inferred.push(rd.clone());
                 }
             }
         } else {
@@ -2145,18 +2762,30 @@ fn check_related_domains_consistency(
         (
             CheckStatus::Warn,
             "存在分叉".to_string(),
-            format!("主链末端为 {primary_leaf}，关联域落点不同: {}", mismatches.join(", ")),
+            format!(
+                "主链末端为 {primary_leaf}，关联域落点不同: {}",
+                mismatches.join(", ")
+            ),
         )
     } else if !unverified.is_empty() {
         (
             CheckStatus::Info,
-            "暂无连接 · 未测".to_string(),
+            "暂无证据".to_string(),
             format!("扫描时暂无活跃连接，且前置有其他分流规则暂无法静态确认: {}（打开应用发一次请求即可实测）", unverified.join(", ")),
+        )
+    } else if !inferred.is_empty() {
+        (
+            CheckStatus::Info,
+            "规则预计一致".into(),
+            format!(
+                "以下关联域暂无独立实测连接，仅按规则预计与主链一致：{}",
+                inferred.join("、")
+            ),
         )
     } else {
         (
             CheckStatus::Pass,
-            "路由一致".to_string(),
+            "实测一致".to_string(),
             format!("全部关联域末端节点与主链一致（{primary_leaf}）"),
         )
     }
@@ -2181,6 +2810,7 @@ pub struct TraceBodyPayload {
 
 #[derive(Debug, Clone, Default)]
 pub struct TraceProbeObservation {
+    pub attempt_timings_ms: Vec<u64>,
     pub routing: ProbeRoutingObservation,
     pub payload: Option<TraceBodyPayload>,
 }
@@ -2224,8 +2854,7 @@ pub fn inspect_probe_routing(
                         || c.metadata.destination_port == "443"));
             let proc_ok = (!self_path.is_empty()
                 && c.metadata.process_path.to_ascii_lowercase() == self_path)
-                || (!self_name.is_empty()
-                    && c.metadata.process.to_ascii_lowercase() == self_name);
+                || (!self_name.is_empty() && c.metadata.process.to_ascii_lowercase() == self_name);
             is_new && host_ok && proc_ok && !c.chains.is_empty()
         })
         .collect();
@@ -2417,7 +3046,17 @@ pub fn classify_target_evidence(
                     Some(rule.clone()),
                 )
             } else {
-                (EvidenceGrade::U, None, None, probe_any_direct, None, None, None, vec![], None)
+                (
+                    EvidenceGrade::U,
+                    None,
+                    None,
+                    probe_any_direct,
+                    None,
+                    None,
+                    None,
+                    vec![],
+                    None,
+                )
             }
         }
     };
@@ -2451,13 +3090,44 @@ where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = TraceProbeObservation>,
 {
-    let first = sample().await;
+    let started = Instant::now();
+    let mut first = sample().await;
+    first.attempt_timings_ms = vec![started.elapsed().as_millis() as u64];
     if first.routing.any_direct_observed || first.payload.is_some() {
         return first;
     }
     tokio::time::sleep(Duration::from_millis(350)).await;
     // Each complete attempt is returned as a unit. Never carry a route across attempts.
-    sample().await
+    let started = Instant::now();
+    let mut second = sample().await;
+    second.attempt_timings_ms = vec![
+        first.attempt_timings_ms[0],
+        started.elapsed().as_millis() as u64,
+    ];
+    second
+}
+
+/// A local, multicast, documentation or synthetic DNS address cannot be an
+/// independent public exit sample. Reject it before querying reputation services.
+fn public_echo_address(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(a) => {
+            let [first, second, third, _] = a.octets();
+            !a.is_private()
+                && !a.is_link_local()
+                && !a.is_loopback()
+                && !a.is_documentation()
+                && first != 0
+                && first < 224
+                && !(first == 100 && (64..128).contains(&second))
+                && !(first == 198 && matches!(second, 18 | 19))
+                && !(first == 192 && second == 0 && third == 0)
+        }
+        IpAddr::V6(a) => {
+            let [first, second, ..] = a.segments();
+            first & 0xe000 == 0x2000 && (first, second) != (0x2001, 0xdb8)
+        }
+    }
 }
 
 async fn probe_cf_trace_attempt(
@@ -2518,7 +3188,7 @@ async fn probe_cf_trace_attempt(
                 for line in body.lines() {
                     if let Some(v) = line.strip_prefix("ip=") {
                         if let Ok(addr) = v.trim().parse::<std::net::IpAddr>() {
-                            ip = Some(addr.to_string());
+                            ip = public_echo_address(addr).then(|| addr.to_string());
                         }
                     } else if let Some(v) = line.strip_prefix("loc=") {
                         let trimmed = v.trim();
@@ -2557,7 +3227,11 @@ async fn probe_cf_trace_attempt(
     }
 
     drop(client);
-    TraceProbeObservation { routing, payload }
+    TraceProbeObservation {
+        routing,
+        payload,
+        attempt_timings_ms: vec![],
+    }
 }
 
 fn http_reachability(status: u16) -> (bool, CheckStatus, String, String) {
@@ -2649,7 +3323,7 @@ async fn probe_target_reachability(
             CheckStatus::Warn,
             "不可达".to_string(),
             format!("{url} 请求失败: {e}"),
-            None,
+            Some(t0.elapsed().as_millis() as u64),
         ),
     }
 }
@@ -2723,7 +3397,10 @@ mod tests {
             },
         ]);
         let (_, _, diverges) = infer_static_rule(claude, &snap).unwrap();
-        assert!(diverges, "Preceding DIRECT process rule MUST flag divergence!");
+        assert!(
+            diverges,
+            "Preceding DIRECT process rule MUST flag divergence!"
+        );
 
         // Anti-leak REJECT rules (QUIC / DoT / WebRTC) MUST NOT falsely trigger divergence!
         let snap_reject = dummy_snap(vec![
@@ -2763,7 +3440,8 @@ mod tests {
             metadata: MihomoConnMetadata {
                 host: "accounts.google.com".to_string(),
                 process: "Google Chrome Helper".to_string(),
-                process_path: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome".to_string(),
+                process_path: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+                    .to_string(),
                 ..Default::default()
             },
             chains: vec!["US-Node-01".to_string(), "US-Group".to_string()],
@@ -2775,7 +3453,8 @@ mod tests {
             metadata: MihomoConnMetadata {
                 host: "chatgpt.com".to_string(),
                 process: "Google Chrome Helper".to_string(),
-                process_path: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome".to_string(),
+                process_path: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+                    .to_string(),
                 ..Default::default()
             },
             chains: vec!["US-Node-01".to_string(), "US-Group".to_string()],
@@ -2879,9 +3558,13 @@ mod tests {
         let obs1 = TraceProbeObservation {
             routing: routing1,
             payload: None, // Trace parse failed / GFW reset / non-200!
+            attempt_timings_ms: vec![],
         };
         let cls1 = classify_target_evidence(&[&app_proxy_conn], None, Some(&obs1), true, true);
-        assert!(cls1.direct_detected, "Probe DIRECT MUST survive failed trace parse!");
+        assert!(
+            cls1.direct_detected,
+            "Probe DIRECT MUST survive failed trace parse!"
+        );
         assert_ne!(cls1.evidence, EvidenceGrade::A);
 
         // Case 2: Multiple probe connections split across proxy + DIRECT (unanimous_chains == None!)
@@ -2904,10 +3587,14 @@ mod tests {
             "",
         );
         assert!(routing2.unanimous_chains.is_none());
-        assert!(routing2.any_direct_observed, "Split probe chains MUST still surface DIRECT!");
+        assert!(
+            routing2.any_direct_observed,
+            "Split probe chains MUST still surface DIRECT!"
+        );
         let obs2 = TraceProbeObservation {
             routing: routing2,
             payload: None,
+            attempt_timings_ms: vec![],
         };
         let cls2 = classify_target_evidence(&[&app_proxy_conn], None, Some(&obs2), true, true);
         assert!(cls2.direct_detected);
@@ -2947,6 +3634,8 @@ mod tests {
             },
         );
         let report = ScanReport {
+            relevant_proxy_groups: vec![],
+            connections_readable: true,
             epoch: ep.clone(),
             clash_up: true,
             controller: None,
@@ -2954,6 +3643,8 @@ mod tests {
             controller_error: None,
             clash_version: Some("v1.19.35".to_string()),
             clash_mode: Some("rule".to_string()),
+            tun_index: None,
+            tun_luid: None,
             tun_device: Some("utun4".to_string()),
             tun_verified: true,
             mihomo_exe_path: None,
@@ -2999,8 +3690,18 @@ mod tests {
         for (kind, value, action, ambiguous) in [
             ("Domain", "other.net", "REJECT", false),
             ("AND", "Network,UDP", "REJECT", false),
-            ("AND", "((Network,udp) && (DstPort,443))", "REJECT-DROP", false),
-            ("AND", "((NOT,((Network,udp))) && (DstPort,443))", "REJECT-DROP", true),
+            (
+                "AND",
+                "((Network,udp) && (DstPort,443))",
+                "REJECT-DROP",
+                false,
+            ),
+            (
+                "AND",
+                "((NOT,((Network,udp))) && (DstPort,443))",
+                "REJECT-DROP",
+                true,
+            ),
             ("AND", "Network,tcp", "REJECT", true),
             ("DstPort", "80-443", "DIRECT", true),
             ("DstPort", "80,443", "REJECT", true),
@@ -3136,7 +3837,7 @@ mod tests {
         trace.routing = Default::default();
         assert_eq!(
             pure_ip_check(&trace, true, &mut issues).status,
-            CheckStatus::Info
+            CheckStatus::Warn
         );
         trace.payload = None;
         assert_eq!(
@@ -3148,7 +3849,7 @@ mod tests {
     #[tokio::test]
     async fn group_scope_and_active_browser_enforcement() {
         let mut snap = dummy_snap(vec![
-            rule("AND", "((Network,udp) && (DstPort,443))", "REJECT-DROP"),
+            rule("Network", "udp", "REJECT-DROP"),
             rule("DstPort", "853", "REJECT-DROP"),
             rule("AND", "((Network,udp) && (DstPort,19302))", "REJECT-DROP"),
             rule("Match", "", "Res-Exit-Group"),
@@ -3164,6 +3865,8 @@ mod tests {
             id: "edge".into(),
             name: "Microsoft Edge".into(),
             running: false,
+            running_unknown: false,
+            policy_read_state: "unconfigured".into(),
             guarded: false,
             readable: true,
             hardened: false,
@@ -3241,6 +3944,12 @@ mod tests {
         assert_eq!(checks[2].status, CheckStatus::Warn);
         targets[0].enabled = false;
         assert_eq!(relevant_groups(&snap, &targets).len(), 2);
+        snap.discovery.mihomo_exe_path = Some("/opt/proxy/mihomo".into());
+        let mut fresh = snap.clone();
+        for p in fresh.proxies.values_mut().filter(|p| p.all.is_some()) {
+            p.now = Some("unrelated".into());
+        }
+        assert!(scoped_topology_matches(&snap, &fresh, &targets));
     }
 
     #[tokio::test]
@@ -3320,8 +4029,8 @@ mod tests {
             metadata: MihomoConnMetadata {
                 host: "jetski-webchannel.googleapis.com".into(),
                 process: "language_server".into(),
-                process_path: "/Applications/Antigravity.app/Contents/Resources/bin/language_server"
-                    .into(),
+                process_path:
+                    "/Applications/Antigravity.app/Contents/Resources/bin/language_server".into(),
                 ..Default::default()
             },
             chains: vec!["Res-Node-US".into(), "Res-Exit-Group".into()],
@@ -3351,6 +4060,11 @@ mod tests {
             metadata: MihomoConnMetadata {
                 host: host.into(),
                 process: process.into(),
+                process_path: match normalized_process(process).to_ascii_lowercase().as_str() {
+                    "claude" => "/Applications/Claude.app/Contents/MacOS/claude".into(),
+                    "codex" => "/Applications/Codex.app/Contents/MacOS/codex".into(),
+                    _ => String::new(),
+                },
                 ..Default::default()
             },
             chains: vec![leaf.into(), "group".into()],
@@ -3504,6 +4218,7 @@ mod tests {
                     any_direct_observed: false,
                 },
                 payload: None,
+                attempt_timings_ms: vec![],
             },
             TraceProbeObservation {
                 routing: ProbeRoutingObservation::default(),
@@ -3513,6 +4228,7 @@ mod tests {
                     colo: None,
                     latency_ms: 1,
                 }),
+                attempt_timings_ms: vec![],
             },
         ]);
         let result =
@@ -3535,6 +4251,7 @@ mod tests {
                     ..Default::default()
                 },
                 payload: None,
+                attempt_timings_ms: vec![],
             })
         })
         .await;
@@ -3577,7 +4294,12 @@ mod tests {
         chrome_autofill.metadata.process_path =
             "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome Helper".into();
 
-        let conns = [ag_primary.clone(), ag_webchannel.clone(), chrome_sb, chrome_autofill];
+        let conns = [
+            ag_primary.clone(),
+            ag_webchannel.clone(),
+            chrome_sb,
+            chrome_autofill,
+        ];
         let evidence = target_connection_evidence(target, &conns);
         let ids: Vec<&str> = evidence.iter().map(|e| e.id.as_str()).collect();
         assert_eq!(ids, vec!["ag-primary", "ag-webchannel"]);
@@ -3592,7 +4314,9 @@ mod tests {
         );
         let with_leak = target_connection_evidence(target, &[ag_primary, direct_leak]);
         assert_eq!(with_leak.len(), 2);
-        assert!(with_leak.iter().any(|e| e.id == "curl-leak" && !e.actionable));
+        assert!(with_leak
+            .iter()
+            .any(|e| e.id == "curl-leak" && !e.actionable));
     }
 
     #[test]
@@ -3609,15 +4333,14 @@ mod tests {
         );
         win_ag.metadata.process_path =
             r"C:\Users\alice\AppData\Local\Programs\Antigravity\resources\app\bin\language_server_windows_x64.exe".into();
-        assert_eq!(find_matching_app_connections(antigravity, &[win_ag.clone()]).len(), 1);
+        assert_eq!(
+            find_matching_app_connections(antigravity, &[win_ag.clone()]).len(),
+            1
+        );
         assert_eq!(find_actionable_connections(antigravity, &[win_ag]).len(), 1);
 
-        let mut codex_app = live_connection(
-            "codex-app",
-            "chatgpt.com",
-            "Codex (Aperitif)",
-            "exit-b",
-        );
+        let mut codex_app =
+            live_connection("codex-app", "chatgpt.com", "Codex (Aperitif)", "exit-b");
         codex_app.metadata.process_path =
             "/Applications/Codex (Aperitif).app/Contents/MacOS/Codex (Aperitif)".into();
         let mut codex_cli_app = live_connection("codex-cli", "chatgpt.com", "codex", "exit-b");
@@ -3625,7 +4348,7 @@ mod tests {
             "/Users/alice/codex-cli/CodexCLI.app/Contents/MacOS/codex".into();
         assert_eq!(
             find_actionable_connections(codex, &[codex_app, codex_cli_app]).len(),
-            2
+            1 // A CLI under an arbitrary source directory remains alert-only.
         );
 
         let mut claude_helper = live_connection(
@@ -3636,10 +4359,14 @@ mod tests {
         );
         claude_helper.metadata.process_path =
             "/Applications/Claude.app/Contents/Frameworks/Claude Helper.app/Contents/MacOS/Claude Helper".into();
-        assert_eq!(find_actionable_connections(claude, &[claude_helper]).len(), 1);
+        assert_eq!(
+            find_actionable_connections(claude, &[claude_helper]).len(),
+            1
+        );
 
         // User home folder named after a target must NEVER match as an install directory.
-        let mut user_named_claude = live_connection("curl-user", "api.anthropic.com", "curl", "DIRECT");
+        let mut user_named_claude =
+            live_connection("curl-user", "api.anthropic.com", "curl", "DIRECT");
         user_named_claude.metadata.process_path = r"C:\Users\claude\Downloads\curl.exe".into();
         assert!(find_matching_app_connections(claude, &[user_named_claude.clone()]).is_empty());
         assert!(find_actionable_connections(claude, &[user_named_claude]).is_empty());
@@ -3660,5 +4387,294 @@ mod tests {
             chrome_unlinked_profiles: vec![],
             chrome_profile_detail: String::new(),
         }
+    }
+    #[test]
+    fn v050_process_identity_requires_structural_install_and_exact_cli_layouts() {
+        let targets = default_targets();
+        let claude = &targets[0];
+        let codex = &targets[1];
+        let ag = &targets[2];
+        for path in [
+            "D:/Program Files/Claude/Claude.exe",
+            "E:/Program Files (x86)/Claude/Claude.exe",
+            "/Applications/Claude.app/Contents/MacOS/Claude",
+        ] {
+            assert!(
+                strict_target_process_identity(claude, "Claude", path),
+                "{path}"
+            );
+        }
+        assert!(strict_target_process_identity(
+            codex,
+            "ChatGPT",
+            "/Applications/ChatGPT.app/Contents/MacOS/ChatGPT"
+        ));
+        assert!(strict_target_process_identity(
+            ag,
+            "agy",
+            "/usr/local/bin/agy"
+        ));
+        assert!(path_matches_bundle("/usr/local/bin/agy", "Antigravity"));
+        assert!(strict_target_process_identity(
+            codex,
+            "codex",
+            "/opt/homebrew/lib/node_modules/@openai/codex/vendor/aarch64-apple-darwin/codex/codex"
+        ));
+        for path in [
+            "D:/Program Files/Claude/../unrelated/Claude.exe",
+            "D:/Program Files/Claude/plugins/unrelated/Claude.exe",
+            "/Applications/Claude.app/Contents/Resources/unrelated/Claude",
+            "/tmp/node_modules/@openai/codex/vendor/attacker/codex",
+            "/opt/homebrew/lib/node_modules/@openai/codex/vendor/attacker/codex",
+        ] {
+            let (target, process) = if path.ends_with("/codex") {
+                (codex, "codex")
+            } else {
+                (claude, "Claude")
+            };
+            assert!(
+                !strict_target_process_identity(target, process, path),
+                "{path}"
+            );
+        }
+        let misleading = [
+            "D:",
+            "Users",
+            "fixture",
+            "AppData",
+            "Local",
+            "unrelated",
+            "Programs",
+            "Claude",
+            "Claude.exe",
+        ]
+        .join("/");
+        assert!(!strict_target_process_identity(
+            claude,
+            "Claude.exe",
+            &misleading
+        ));
+        let standard = [
+            "D:",
+            "Users",
+            "fixture",
+            "AppData",
+            "Local",
+            "Programs",
+            "Claude",
+            "Claude.exe",
+        ]
+        .join("/");
+        assert!(strict_target_process_identity(
+            claude,
+            "Claude.exe",
+            &standard
+        ));
+        let versioned = [
+            "E:",
+            "Users",
+            "fixture",
+            "AppData",
+            "Local",
+            "AnthropicClaude",
+            "app-1.2.3",
+            "Claude.exe",
+        ]
+        .join("/");
+        assert!(strict_target_process_identity(
+            claude,
+            "Claude.exe",
+            &versioned
+        ));
+        for path in [
+            "D:/Program Files/Claude/Claude.exe:stream",
+            "D:/Program Files/Claude/./Claude.exe",
+            "/Applications/Claude.app/Contents/MacOS/Claude/",
+            "/Applications//Claude.app/Contents/MacOS/Claude",
+        ] {
+            assert!(
+                !strict_target_process_identity(claude, "Claude", path),
+                "{path}"
+            );
+        }
+        for (target, process, path) in [
+            (claude,"Claude Helper (Renderer)","/Applications/Claude.app/Contents/Frameworks/Claude Helper (Renderer).app/Contents/MacOS/Claude Helper (Renderer)"),
+            (codex,"Codex (Aperitif)","/Applications/Codex (Aperitif).app/Contents/MacOS/Codex (Aperitif)"),
+            (ag,"language_server_linux_x64","/usr/share/antigravity/resources/app/extensions/antigravity/bin/language_server_linux_x64"),
+            (ag,"language_server_windows_x64.exe","D:/Program Files/Antigravity/resources/app/bin/language_server_windows_x64.exe"),
+        ] { assert!(strict_target_process_identity(target,process,path), "{path}"); }
+
+        assert!(!path_matches_bundle(
+            "/opt/project/Claude/tools/curl",
+            "Claude"
+        ));
+        assert!(!path_matches_bundle(
+            "/tmp/Claude.app/Contents/MacOS/Claude",
+            "Claude"
+        ));
+    }
+
+    #[test]
+    fn invalid_or_nonpublic_echo_never_establishes_an_ip_baseline() {
+        for value in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "198.18.0.1",
+            "100.64.0.1",
+            "::1",
+            "fe80::1",
+            "fc00::1",
+            "2001:db8::1",
+        ] {
+            assert!(!public_echo_address(value.parse().unwrap()));
+        }
+        assert!(public_echo_address("1.1.1.1".parse().unwrap()));
+    }
+    #[test]
+    fn v050_project_directory_cannot_authorize_disconnect() {
+        let t = crate::models::default_targets()
+            .into_iter()
+            .find(|t| t.id == "claude")
+            .unwrap();
+        assert!(!strict_target_process_identity(
+            &t,
+            "claude.exe",
+            r"C:\work\Claude\claude.exe"
+        ));
+        assert!(!strict_target_process_identity(
+            &t,
+            "curl.exe",
+            r"C:\Program Files\Claude\curl.exe"
+        ));
+        assert!(strict_target_process_identity(&t, "Claude Helper", "/Applications/Claude.app/Contents/Frameworks/Claude Helper.app/Contents/MacOS/Claude Helper"));
+    }
+    #[test]
+    fn v050_udp_rules_after_match_are_not_proof() {
+        let rules = vec![
+            rule("Match", "", "Proxy"),
+            rule("Network", "udp", "REJECT"),
+            rule("DstPort", "853", "REJECT"),
+        ];
+        assert!(!audit_clash_udp_leak_rules(&rules).all_blocked());
+    }
+
+    #[test]
+    fn v050_direct_gates_include_full_global_and_pure_ip_rules() {
+        let mut snap = dummy_snap(vec![
+            rule("IPCIDR", "1.1.1.1/32", "DIRECT"),
+            rule("Match", "", "US-Group"),
+        ]);
+        assert!(pure_ip_has_known_direct(&snap));
+        snap.configs.mode = "global".into();
+        snap.proxies.insert(
+            "GLOBAL".into(),
+            crate::clash::MihomoProxyEntry {
+                name: "GLOBAL".into(),
+                proxy_type: "Selector".into(),
+                now: Some("DIRECT".into()),
+                all: Some(vec!["DIRECT".into()]),
+                alive: None,
+            },
+        );
+        assert!(snapshot_has_global_direct(&snap));
+    }
+    #[test]
+    fn v050_unknown_browser_cannot_pass_with_udp_blocks() {
+        let b = BrowserAuditInfo {
+            id: "chrome".into(),
+            name: "Chrome".into(),
+            running: false,
+            running_unknown: true,
+            policy_read_state: "unknown".into(),
+            guarded: false,
+            readable: false,
+            hardened: false,
+            missing_policies: vec![],
+            note: "读取失败".into(),
+        };
+        let check = browser_leak_check(
+            &[b],
+            true,
+            Some(ClashUdpLeakAudit {
+                quic_blocked: true,
+                stun_blocked: true,
+                dot_blocked: true,
+                related_rejection: true,
+            }),
+            &mut vec![],
+        );
+        assert_eq!(check.status, CheckStatus::Warn);
+    }
+
+    #[test]
+    fn v050_related_domain_does_not_borrow_other_live_connection() {
+        let mut target = default_targets().remove(1);
+        target.related_domains = vec!["auth.openai.com".into()];
+        let mut snap = dummy_snap(vec![
+            rule("Domain", "auth.openai.com", "DIRECT"),
+            rule("Match", "", "Res-Exit-Group"),
+        ]);
+        snap.connections
+            .push(live_connection("api", "api.openai.com", "codex", "exit-a"));
+        let (status, _, _) = check_related_domains_consistency(&target, &["exit-a".into()], &snap);
+        assert_eq!(status, CheckStatus::Fail);
+    }
+    #[test]
+    fn v050_scoped_topology_ignores_unrelated_groups_but_not_related_or_global() {
+        let target = default_targets().remove(0);
+        let mut previous = dummy_snap(vec![rule("Match", "", "Res-Exit-Group")]);
+        previous.discovery.mihomo_exe_path = Some("/opt/proxy/mihomo".into());
+        let mut fresh = previous.clone();
+        let mut unrelated = previous.proxies["Res-Exit-Group"].clone();
+        unrelated.name = "unrelated".into();
+        unrelated.now = Some("other".into());
+        fresh.proxies.insert("unrelated".into(), unrelated);
+        assert!(scoped_topology_matches(
+            &previous,
+            &fresh,
+            std::slice::from_ref(&target)
+        ));
+        fresh.proxies.get_mut("Res-Exit-Group").unwrap().now = Some("other".into());
+        assert!(!scoped_topology_matches(
+            &previous,
+            &fresh,
+            std::slice::from_ref(&target)
+        ));
+    }
+    #[tokio::test]
+    async fn v050_every_ip_policy_warns_without_an_a_sample() {
+        for policy in [
+            TargetPolicy::StrictResidential,
+            TargetPolicy::CleanNonHosting,
+            TargetPolicy::StableRegion,
+        ] {
+            let mut target = default_targets().remove(0);
+            target.policy = policy;
+            let snap = dummy_snap(vec![rule("Match", "", "Res-Exit-Group")]);
+            let (_, obs, checks, _) = evaluate_target(
+                &target,
+                "preset".into(),
+                &snap,
+                &IpRiskProfiler::new(),
+                false,
+            )
+            .await;
+            assert_ne!(obs.evidence, EvidenceGrade::A);
+            assert_eq!(
+                checks.iter().find(|c| c.number == 10).unwrap().status,
+                CheckStatus::Warn
+            );
+        }
+    }
+    #[test]
+    fn v050_global_cycles_and_missing_selection_do_not_allow_external_requests() {
+        let mut snap = dummy_snap(vec![]);
+        snap.configs.mode = "global".into();
+        assert!(!global_proxy_confirmed(&snap));
+        let mut group = snap.proxies["Res-Exit-Group"].clone();
+        group.name = "GLOBAL".into();
+        group.now = Some("GLOBAL".into());
+        snap.proxies.insert("GLOBAL".into(), group);
+        assert!(!global_proxy_confirmed(&snap));
     }
 }

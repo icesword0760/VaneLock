@@ -1,5 +1,5 @@
 export type EvidenceGrade = "a" | "b" | "c" | "u";
-export type TargetPolicy = "strict_residential" | "stable_region";
+export type TargetPolicy = "strict_residential" | "clean_non_hosting" | "stable_region" | "route_only";
 export type RiskVerdict =
   | "strong_residential"
   | "likely_residential_unverified"
@@ -96,6 +96,8 @@ export interface BrowserAuditInfo {
   id: string;
   name: string;
   running: boolean;
+  runningUnknown?: boolean;
+  policyReadState?: "configured" | "unconfigured" | "permission_denied" | "unknown";
   guarded: boolean;
   readable: boolean;
   hardened: boolean;
@@ -147,6 +149,11 @@ export interface DriftItem {
   expectedDisplay: string;
   actualDisplay: string;
   reason: string;
+  process: string;
+  host: string;
+  firstSeenAt: string | null;
+  lastSeenAt: string | null;
+  observations: number;
   kind: "direct" | "node" | "probe_ip" | "unstable_ip";
   action: { requested: number; closed: number; stillPresent: number; unknown: number };
 }
@@ -192,7 +199,10 @@ export interface ServiceModeStatus {
 }
 
 export interface AppSnapshot {
+  pureIpRouteUnconfirmed: boolean;
   snapshotRevision: number;
+  incidentRevision: number;
+  manualRecoveryBlockedReason: string | null;
   os: string;
   phaseNotice: string;
   firewallState: FirewallState;

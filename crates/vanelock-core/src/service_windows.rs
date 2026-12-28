@@ -231,6 +231,7 @@ fn read_metadata() -> Result<Metadata> {
             .is_some_and(|s| s.to_string_lossy().eq_ignore_ascii_case("vanelock.exe")),
         "Invalid client executable"
     );
+    validate_client_installation(&m.client)?;
     secure_user_acl(&dir, &m.sid)?;
     secure_user_acl(&path, &m.sid)?;
     Ok(m)
@@ -587,7 +588,9 @@ pub fn manage(install: bool) -> Result<()> {
             .is_some_and(|s| s.to_string_lossy().eq_ignore_ascii_case("vanelock.exe")),
         "Unexpected desktop executable"
     );
+    validate_client_installation(&exe)?;
     let helper = crate::service_protocol::helper_path()?.canonicalize()?;
+    validate_client_installation(&helper)?;
     ensure!(
         same_path(
             helper.parent().context("Helper parent missing")?,
@@ -662,6 +665,7 @@ fn invoking_user(args: &[String]) -> Result<Metadata> {
             .is_some_and(|s| s.to_string_lossy().eq_ignore_ascii_case("vanelock.exe")),
         "Unexpected invoking program"
     );
+    validate_client_installation(&client)?;
     let bundled = client
         .parent()
         .context("Missing desktop directory")?
@@ -682,6 +686,7 @@ fn invoking_user(args: &[String]) -> Result<Metadata> {
     })
 }
 fn assert_disarmed() -> Result<()> {
+    crate::firewall::cleanup_stale_windows_records()?;
     let d = crate::firewall::direct_driver();
     let state = d.inspect_status();
     ensure!(
@@ -706,41 +711,194 @@ fn start(s: &Sc) -> Result<()> {
     }
     wait_state(s, SERVICE_RUNNING)
 }
-fn install(m: Metadata) -> Result<()> {
-    let meta_path = data_dir()?.join("service.json");
-    let old_metadata = if meta_path.exists() {
-        let old = read_metadata()?;
+struct SecurityBackup {
+    path: PathBuf,
+    bytes: Vec<usize>,
+}
+impl SecurityBackup {
+    fn capture(path: &Path, directory: bool) -> Result<Option<Self>> {
+        if !path.try_exists()? {
+            return Ok(None);
+        }
+        secure_existing(path, directory)?;
+        let mut required = 0;
+        let flags =
+            OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+        unsafe {
+            GetFileSecurityW(wide(path).as_ptr(), flags, null_mut(), 0, &mut required);
+        }
         ensure!(
-            old.sid == m.sid,
-            "Service belongs to another installing user"
+            required > 0 && required < 65536,
+            "Invalid service security descriptor"
         );
-        Some(std::fs::read(&meta_path)?)
-    } else {
-        None
-    };
-    let tp = data_dir()?.join("service.token");
-    if tp.exists() {
-        secure_existing(&data_dir()?, true)?;
-        secure_existing(&tp, false)?;
-        secure_user_acl(&tp, &m.sid)?;
-        ensure!(std::fs::metadata(&tp)?.len() == 32, "Invalid service token");
+        let mut bytes =
+            vec![0usize; (required as usize + size_of::<usize>() - 1) / size_of::<usize>()];
+        unsafe {
+            ok(GetFileSecurityW(
+                wide(path).as_ptr(),
+                flags,
+                bytes.as_mut_ptr().cast(),
+                required,
+                &mut required,
+            ))?;
+        }
+        Ok(Some(Self {
+            path: path.to_owned(),
+            bytes,
+        }))
     }
-    create_dir(&data_dir()?, &m.sid)?;
-    create_dir(&bin_dir()?, &m.sid)?;
-    // Exclude concurrent elevated repair/uninstall attempts without external locks.
-    let _lock = install_lock(&m.sid)?;
-    let target = binary()?;
-    let old_binary = if target.exists() {
-        secure_existing(&target, false)?;
+    fn restore(&self) -> Result<()> {
+        let mut control = 0;
+        let mut revision = 0;
+        unsafe {
+            ok(GetSecurityDescriptorControl(
+                self.bytes.as_ptr().cast_mut().cast(),
+                &mut control,
+                &mut revision,
+            ))?;
+            let protection = if control & SE_DACL_PROTECTED != 0 {
+                PROTECTED_DACL_SECURITY_INFORMATION
+            } else {
+                UNPROTECTED_DACL_SECURITY_INFORMATION
+            };
+            ok(SetFileSecurityW(
+                wide(&self.path).as_ptr(),
+                OWNER_SECURITY_INFORMATION
+                    | GROUP_SECURITY_INFORMATION
+                    | DACL_SECURITY_INFORMATION
+                    | protection,
+                self.bytes.as_ptr().cast_mut().cast(),
+            ))
+        }
+    }
+}
+struct ConfigBackup(Vec<usize>);
+impl ConfigBackup {
+    fn capture(service: &Sc) -> Result<Self> {
+        let mut required = 0;
+        unsafe {
+            QueryServiceConfigW(service.0, null_mut(), 0, &mut required);
+        }
         ensure!(
-            std::fs::metadata(&target)?.len() < 256 * 1024 * 1024,
-            "Invalid installed helper size"
+            required > 0 && required < 65536,
+            "Invalid service configuration"
         );
-        Some(std::fs::read(&target)?)
+        let mut bytes =
+            vec![0usize; (required as usize + size_of::<usize>() - 1) / size_of::<usize>()];
+        unsafe {
+            ok(QueryServiceConfigW(
+                service.0,
+                bytes.as_mut_ptr().cast(),
+                required,
+                &mut required,
+            ))?;
+        }
+        let saved = Self(bytes);
+        // Password-bearing accounts cannot be faithfully restored without their
+        // secret. This service is always LocalSystem; reject foreign definitions.
+        let config = saved.config();
+        unsafe {
+            let mut n = 0;
+            while *config.lpServiceStartName.add(n) != 0 {
+                n += 1;
+            }
+            let account =
+                String::from_utf16(std::slice::from_raw_parts(config.lpServiceStartName, n))?;
+            ensure!(
+                account.eq_ignore_ascii_case("LocalSystem") && config.dwTagId == 0,
+                "Unexpected existing service account or load-order tag"
+            );
+        }
+        Ok(saved)
+    }
+    fn config(&self) -> &QUERY_SERVICE_CONFIGW {
+        unsafe { &*self.0.as_ptr().cast() }
+    }
+    fn restore(&self, service: &Sc) -> Result<()> {
+        let c = self.config();
+        unsafe {
+            ok(ChangeServiceConfigW(
+                service.0,
+                c.dwServiceType,
+                c.dwStartType,
+                c.dwErrorControl,
+                c.lpBinaryPathName,
+                c.lpLoadOrderGroup,
+                null_mut(),
+                c.lpDependencies,
+                c.lpServiceStartName,
+                null(),
+                c.lpDisplayName,
+            ))
+        }
+    }
+}
+fn install(m: Metadata) -> Result<()> {
+    let dirs = [data_dir()?, bin_dir()?];
+    let absent: Vec<_> = dirs.iter().filter(|p| !p.exists()).cloned().collect();
+    let result = install_transaction(m);
+    if result.is_err() {
+        for path in absent.iter().rev() {
+            if secure_existing(path, true).is_ok() {
+                let _ = std::fs::remove_dir(path);
+            }
+        }
+    }
+    result
+}
+fn install_transaction(m: Metadata) -> Result<()> {
+    validate_client_installation(&m.client)?;
+    let data = data_dir()?;
+    let bin = bin_dir()?;
+    // A pre-existing directory is validated without altering its permissions;
+    // acquire the management lock before reading the rollback snapshots.
+    if data.try_exists()? {
+        secure_existing(&data, true)?;
+    } else {
+        create_dir(&data, &m.sid)?;
+    }
+    let _lock = install_lock(&m.sid)?;
+    let meta_path = data.join("service.json");
+    let owner = if meta_path.try_exists()? {
+        Some(read_metadata()?.sid)
     } else {
         None
     };
+    let tp = data.join("service.token");
+    let target = binary()?;
+    let files = [&target, &meta_path, &tp];
+    let mut security = Vec::new();
+    for (path, directory) in [
+        (&data, true),
+        (&bin, true),
+        (&target, false),
+        (&meta_path, false),
+        (&tp, false),
+    ] {
+        if let Some(saved) = SecurityBackup::capture(path, directory)? {
+            security.push(saved);
+        }
+    }
+    let mut previous = Vec::new();
+    for path in files {
+        let old = if path.try_exists()? {
+            let max = if path == &target {
+                256 * 1024 * 1024
+            } else {
+                65536
+            };
+            ensure!(
+                std::fs::metadata(path)?.len() <= max,
+                "Invalid installed service file size"
+            );
+            Some(std::fs::read(path)?)
+        } else {
+            None
+        };
+        previous.push(old);
+    }
     let source = std::env::current_exe()?;
+    validate_client_installation(&source)?;
     ensure!(
         std::fs::metadata(&source)?.len() < 256 * 1024 * 1024,
         "Invalid helper size"
@@ -748,16 +906,33 @@ fn install(m: Metadata) -> Result<()> {
     let bytes = std::fs::read(source)?;
     ensure!(!bytes.is_empty(), "Invalid helper size");
     let existing = service_optional(
-        SERVICE_STOP | SERVICE_START | SERVICE_QUERY_STATUS | SERVICE_CHANGE_CONFIG,
+        SERVICE_STOP
+            | SERVICE_START
+            | SERVICE_QUERY_STATUS
+            | SERVICE_CHANGE_CONFIG
+            | SERVICE_QUERY_CONFIG,
     )?;
-    if let Some(s) = &existing {
-        stop(s)?;
-    }
+    let credential = crate::service_protocol::windows_repair_token(
+        &m.sid,
+        owner.as_deref(),
+        existing.is_some() || tp.try_exists()? || target.try_exists()?,
+    )?;
+    let old_config = existing.as_ref().map(ConfigBackup::capture).transpose()?;
+    let was_running = existing
+        .as_ref()
+        .map(service_status)
+        .transpose()?
+        .is_some_and(|s| s.dwCurrentState != SERVICE_STOPPED);
     let result = (|| -> Result<()> {
-        write_protected(&target, &bytes, &m.sid)?;
-        if !tp.exists() {
-            write_protected(&tp, &crate::service_protocol::new_token()?, &m.sid)?;
+        create_dir(&data, &m.sid)?;
+        create_dir(&bin, &m.sid)?;
+        if let Some(s) = &existing {
+            stop(s)?;
         }
+        write_protected(&target, &bytes, &m.sid)?;
+        // Authorized repair always rotates the credential. Corrupt or all-zero
+        // contents cannot survive repair; original bytes and permissions rollback.
+        write_protected(&tp, &credential, &m.sid)?;
         write_protected(&meta_path, &serde_json::to_vec(&m)?, &m.sid)?;
         let command = wide(format!("\"{}\"", target.display()));
         if let Some(s) = &existing {
@@ -796,31 +971,84 @@ fn install(m: Metadata) -> Result<()> {
                 )
             })?;
         }
-        start(&service(SERVICE_START | SERVICE_QUERY_STATUS)?)
+        start(&service(SERVICE_START | SERVICE_QUERY_STATUS)?)?;
+        wait_ready()
     })();
     if let Err(error) = result {
-        // A failed upgrade must leave the previous working helper available for
-        // recovery. Fresh partial installs remain detectable and repairable.
-        if let Some(previous) = &existing {
-            let rollback = (|| -> Result<()> {
-                stop(previous)?;
-                if let Some(bytes) = &old_binary {
-                    write_protected(&target, bytes, &m.sid)?;
+        let rollback = (|| -> Result<()> {
+            if let Some(current) =
+                service_optional(SERVICE_STOP | SERVICE_START | SERVICE_QUERY_STATUS | DELETE)?
+            {
+                stop(&current)?;
+                if existing.is_none() {
+                    unsafe {
+                        ok(DeleteService(current.0))?;
+                    }
                 }
-                if let Some(bytes) = &old_metadata {
-                    write_protected(&meta_path, bytes, &m.sid)?;
-                }
-                start(previous)
-            })();
-            if let Err(rollback_error) = rollback {
-                return Err(error.context(format!(
-                    "Previous service could not restart: {rollback_error}"
-                )));
             }
+            for (path, old) in files.into_iter().zip(previous) {
+                if let Some(bytes) = old {
+                    write_protected(path, &bytes, &m.sid)?;
+                } else if path.try_exists()? {
+                    secure_existing(path, false)?;
+                    std::fs::remove_file(path)?;
+                }
+                let pending = path.with_file_name(format!(
+                    "{}.pending",
+                    path.file_name().unwrap().to_string_lossy()
+                ));
+                if pending.try_exists()? {
+                    secure_existing(&pending, false)?;
+                    std::fs::remove_file(pending)?;
+                }
+            }
+            if let (Some(saved), Some(old)) = (&old_config, &existing) {
+                saved.restore(old)?;
+            }
+            for saved in security.iter().rev() {
+                saved.restore()?;
+            }
+            if was_running {
+                start(existing.as_ref().context("Missing previous service")?)?;
+            }
+            Ok(())
+        })();
+        if let Err(failure) = rollback {
+            return Err(error.context(format!("Service rollback failed: {failure}")));
         }
         return Err(error);
     }
     Ok(())
+}
+fn wait_ready() -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(12);
+    loop {
+        let mut child = std::process::Command::new(binary()?)
+            .arg("--check-service")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()?;
+        loop {
+            if let Some(status) = child.try_wait()? {
+                if status.success() {
+                    return Ok(());
+                }
+                break;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                bail!("Authenticated service readiness timed out");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "Service did not complete authenticated version and Status handshake"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 fn install_lock(sid: &str) -> Result<Handle> {
     let path = data_dir()?.join("service-install.lock");
@@ -847,6 +1075,41 @@ fn install_lock(sid: &str) -> Result<Handle> {
     .context("Another service management operation is running")
 }
 
+fn uninstall_manifest() -> Result<Vec<PathBuf>> {
+    let data = data_dir()?;
+    let bin = bin_dir()?;
+    let known = [
+        data.join("service.token"),
+        data.join("service.json"),
+        data.join("service.token.pending"),
+        data.join("service.json.pending"),
+        bin.join("vanelock-service.exe"),
+        bin.join("vanelock-service.exe.pending"),
+    ];
+    let mut files = Vec::new();
+    for directory in [&data, &bin] {
+        if !directory.try_exists()? {
+            continue;
+        }
+        secure_existing(directory, true)?;
+        for entry in std::fs::read_dir(directory)? {
+            let path = entry?.path();
+            secure_existing(&path, false)?;
+            // These two records are handled by their own owner, not by the
+            // service file deletion loop. Unknown content blocks all deletion.
+            if path == data.join("service-install.lock") || path == data.join("firewall.state") {
+                continue;
+            }
+            ensure!(
+                known.contains(&path),
+                "Service directory contains unknown content; no service files were deleted"
+            );
+            files.push(path);
+        }
+    }
+    files.sort();
+    Ok(files)
+}
 fn uninstall(m: Metadata) -> Result<()> {
     let _lock = if data_dir()?.exists() {
         Some(install_lock(&m.sid)?)
@@ -859,6 +1122,7 @@ fn uninstall(m: Metadata) -> Result<()> {
             "Service belongs to another installing user"
         );
     }
+    let files = uninstall_manifest()?;
     assert_disarmed()?;
     if let Some(s) = service_optional(SERVICE_STOP | SERVICE_START | SERVICE_QUERY_STATUS | DELETE)?
     {
@@ -874,27 +1138,12 @@ fn uninstall(m: Metadata) -> Result<()> {
         }
     }
     assert_disarmed()?;
-    for name in [
-        "service.token",
-        "service.json",
-        "service.token.pending",
-        "service.json.pending",
-    ] {
-        let p = data_dir()?.join(name);
-        if p.exists() {
-            secure_existing(&p, false)?;
-            std::fs::remove_file(p)?;
-        }
-    }
-    let p = binary()?;
-    if p.exists() {
-        secure_existing(&p, false)?;
-        std::fs::remove_file(p)?;
-    }
-    let staged = bin_dir()?.join("vanelock-service.exe.pending");
-    if staged.exists() {
-        secure_existing(&staged, false)?;
-        std::fs::remove_file(staged)?;
+    ensure!(
+        uninstall_manifest()? == files,
+        "Service files changed during uninstall"
+    );
+    for path in files {
+        std::fs::remove_file(path)?;
     }
     drop(_lock);
     for dir in [bin_dir()?, data_dir()?] {
@@ -1012,19 +1261,53 @@ fn server_identity(pipe: &Handle) -> Result<()> {
         same_path(&process_path(&p)?, &binary()?)?,
         "Untrusted service process"
     );
-    secure_existing(&binary()?, false)?;
+    validate_client_installation(&binary()?)?;
     Ok(())
 }
-fn client_identity(pipe: &Handle, m: &Metadata) -> Result<()> {
+fn elevated_process(process: &Handle) -> Result<bool> {
+    let mut raw = null_mut();
+    unsafe {
+        ok(OpenProcessToken(process.0, TOKEN_QUERY, &mut raw))?;
+        let token = handle(raw)?;
+        let mut elevation: TOKEN_ELEVATION = zeroed();
+        let mut len = 0;
+        ok(GetTokenInformation(
+            token.0,
+            TokenElevation,
+            (&mut elevation as *mut TOKEN_ELEVATION).cast(),
+            size_of::<TOKEN_ELEVATION>() as u32,
+            &mut len,
+        ))?;
+        Ok(elevation.TokenIsElevated != 0)
+    }
+}
+fn authorized_client_role(desktop: bool, installed_helper: bool, elevated: bool) -> Result<bool> {
+    ensure!(
+        desktop || (installed_helper && elevated),
+        "Unauthorized desktop process"
+    );
+    Ok(desktop)
+}
+fn client_identity(pipe: &Handle, m: &Metadata) -> Result<bool> {
     let mut pid = 0;
     unsafe {
         ok(GetNamedPipeClientProcessId(pipe.0, &mut pid))?;
     }
     let p = process(pid)?;
-    ensure!(
-        process_sid(&p)? == m.sid && same_path(&process_path(&p)?, &m.client)?,
-        "Unauthorized desktop process"
-    );
+    let actual = process_path(&p)?;
+    let sid = process_sid(&p)?;
+    let desktop = sid == m.sid && same_path(&actual, &m.client)?;
+    let installed_helper = same_path(&actual, &binary()?)?;
+    let desktop = authorized_client_role(
+        desktop,
+        installed_helper,
+        if desktop {
+            false
+        } else {
+            elevated_process(&p)?
+        },
+    )?;
+    validate_client_installation(if desktop { &m.client } else { &actual })?;
     unsafe {
         ok(ImpersonateNamedPipeClient(pipe.0))?;
         let mut raw = null_mut();
@@ -1036,20 +1319,33 @@ fn client_identity(pipe: &Handle, m: &Metadata) -> Result<()> {
         }
         ok(opened)?;
         ensure!(
-            sid_of_token(handle(raw)?.0)? == m.sid,
+            sid_of_token(handle(raw)?.0)? == sid,
             "Pipe token does not match installing user"
         );
     }
-    Ok(())
+    Ok(desktop)
 }
 pub fn exchange(
     request: &crate::service_protocol::Request,
 ) -> Result<crate::service_protocol::Reply> {
+    exchange_as(request, false)
+}
+fn exchange_as(
+    request: &crate::service_protocol::Request,
+    installer: bool,
+) -> Result<crate::service_protocol::Reply> {
     let m = read_metadata()?;
     let me = process(std::process::id())?;
+    let exe = std::env::current_exe()?;
     ensure!(
-        process_sid(&me)? == m.sid && same_path(&std::env::current_exe()?, &m.client)?,
-        "This desktop is not the installed service client"
+        if installer {
+            matches!(request, crate::service_protocol::Request::Status)
+                && same_path(&exe, &binary()?)?
+                && elevated_process(&me)?
+        } else {
+            process_sid(&me)? == m.sid && same_path(&exe, &m.client)?
+        },
+        "Unauthorized service client"
     );
     let deadline = Instant::now() + Duration::from_millis(INBOUND_TIMEOUT as u64);
     let p = loop {
@@ -1094,7 +1390,10 @@ pub fn exchange(
     Ok(reply)
 }
 fn pipe_acl(sid: &str) -> String {
-    format!("D:P(A;;FA;;;SY)(A;;0x00100083;;;{sid})")
+    // Alternate UAC credentials may belong to another admin SID. Give the admin
+    // group client transport rights only; identity checks still admit solely the
+    // elevated protected helper, and its protocol role can send only Status.
+    format!("D:P(A;;FA;;;SY)(A;;0x00100083;;;BA)(A;;0x00100083;;;{sid})")
 }
 fn report(state: u32, error: u32) {
     let h = STATUS.load(Ordering::SeqCst);
@@ -1207,6 +1506,7 @@ fn serve() -> Result<()> {
             }
         }
         if connected && !STOP.load(Ordering::SeqCst) {
+            let accepted = Instant::now();
             // DuplicateHandle gives the per-call transport its own RAII ownership,
             // while the original prevents a first-instance race between clients.
             let mut dup = null_mut();
@@ -1223,30 +1523,40 @@ fn serve() -> Result<()> {
             }
             let mut io = PipeIo {
                 handle: handle(dup)?,
-                read_deadline: Instant::now() + Duration::from_millis(INBOUND_TIMEOUT as u64),
-                write_deadline: Instant::now() + Duration::from_millis(OUTBOUND_TIMEOUT as u64),
+                read_deadline: accepted + Duration::from_millis(INBOUND_TIMEOUT as u64),
+                write_deadline: accepted + Duration::from_millis(OUTBOUND_TIMEOUT as u64),
                 prefetched: None,
             };
             let mut first = [0u8; 1];
-            if io.read_exact(&mut first).is_ok() && client_identity(&io.handle, &m).is_ok() {
-                io.prefetched = Some(first[0]);
-                if crate::service_protocol::serve_one(&mut io, &credential, driver.as_ref()).is_ok()
-                {
-                    // DisconnectNamedPipe discards buffered unread response bytes.
-                    // Keep the connection until the desktop confirms it read them.
-                    io.read_deadline =
-                        Instant::now() + Duration::from_millis(INBOUND_TIMEOUT as u64);
-                    let mut ack = [0u8; 1];
-                    let _ = io.read_exact(&mut ack).and_then(|_| {
-                        if ack[0] == ACK {
-                            Ok(())
-                        } else {
-                            Err(std::io::Error::new(
-                                std::io::ErrorKind::InvalidData,
-                                "Invalid service acknowledgment",
-                            ))
-                        }
-                    });
+            if io.read_exact(&mut first).is_ok() {
+                let identity = client_identity(&io.handle, &m);
+                if let Ok(desktop) = identity {
+                    io.prefetched = Some(first[0]);
+                    if crate::service_protocol::serve_authorized_before(
+                        &mut io,
+                        &credential,
+                        driver.as_ref(),
+                        desktop,
+                        accepted + crate::service_protocol::OPERATION_TIMEOUT,
+                    )
+                    .is_ok()
+                    {
+                        // DisconnectNamedPipe discards buffered unread response bytes.
+                        // Keep the connection until the desktop confirms it read them.
+                        io.read_deadline =
+                            accepted + Duration::from_millis(OUTBOUND_TIMEOUT as u64);
+                        let mut ack = [0u8; 1];
+                        let _ = io.read_exact(&mut ack).and_then(|_| {
+                            if ack[0] == ACK {
+                                Ok(())
+                            } else {
+                                Err(std::io::Error::new(
+                                    std::io::ErrorKind::InvalidData,
+                                    "Invalid service acknowledgment",
+                                ))
+                            }
+                        });
+                    }
                 }
             }
         }
@@ -1278,6 +1588,9 @@ unsafe extern "system" fn service_main(_: u32, _: *mut *mut u16) {
 pub fn run() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
+        Some("--check-service") if args.len() == 2 => crate::service_protocol::require_ready(
+            exchange_as(&crate::service_protocol::Request::Status, true)?,
+        ),
         Some("--install") => install(invoking_user(&args)?),
         Some("--uninstall") => uninstall(invoking_user(&args)?),
         None => {
@@ -1298,10 +1611,30 @@ pub fn run() -> Result<()> {
     }
 }
 
+fn validate_client_installation(path: &Path) -> Result<()> {
+    validate_mihomo(
+        path.to_str()
+            .context("Installed executable path is not valid Unicode")?,
+    )
+}
+
+fn local_install_path(path: &str) -> Result<&Path> {
+    // canonicalize/process APIs commonly return the extended drive prefix,
+    // whereas KnownFolder returns a normal drive path. Normalize only that
+    // spelling; never turn device/UNC namespaces into an allowed local path.
+    let path = path.strip_prefix(r"\\?\").unwrap_or(path);
+    let bytes = path.as_bytes();
+    ensure!(
+        bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\',
+        "Installed executable must use a local absolute drive path"
+    );
+    Ok(Path::new(path))
+}
+
 /// Elevated WFP application IDs must identify a protected installed proxy binary.
 pub(crate) fn validate_mihomo(path: &str) -> Result<()> {
     use std::path::Component;
-    let supplied = Path::new(path);
+    let supplied = local_install_path(path)?;
     ensure!(
         supplied.is_absolute()
             && !supplied
@@ -1353,16 +1686,43 @@ mod tests {
         assert_eq!(CLIENT_ACCESS, 0x00100083);
     }
     #[test]
-    fn pipe_acl_grants_only_system_and_installer_identity() {
+    fn pipe_acl_supports_alternate_admin_readiness_without_pipe_creation_rights() {
         let acl = pipe_acl("S-1-5-21-1-2-3-1001");
-        assert_eq!(acl, "D:P(A;;FA;;;SY)(A;;0x00100083;;;S-1-5-21-1-2-3-1001)");
-        assert_eq!(acl.matches("(A;").count(), 2);
-        assert!(!acl.contains(";;;BA"));
+        assert_eq!(
+            acl,
+            "D:P(A;;FA;;;SY)(A;;0x00100083;;;BA)(A;;0x00100083;;;S-1-5-21-1-2-3-1001)"
+        );
+        assert_eq!(acl.matches("(A;").count(), 3);
+        assert_eq!(CLIENT_ACCESS & FILE_CREATE_PIPE_INSTANCE, 0);
         assert!(!acl.contains(";;;WD"));
+        assert_eq!(authorized_client_role(false, true, true).unwrap(), false);
+        assert!(authorized_client_role(false, false, true).is_err());
+        assert!(authorized_client_role(false, true, false).is_err());
+        assert_eq!(authorized_client_role(true, false, false).unwrap(), true);
     }
     #[test]
     fn metadata_rejects_unrecognized_fields() {
         let value = r#"{"version":1,"sid":"S-1-5-21-1-2-3-1001","client":"vanelock.exe","command":"unexpected"}"#;
         assert!(serde_json::from_str::<Metadata>(value).is_err());
+    }
+    #[test]
+    fn trusted_install_path_accepts_canonical_drive_spelling_and_rejects_devices() {
+        let expected = Path::new(r"C:\Program Files\VaneLock\vanelock.exe");
+        assert_eq!(
+            local_install_path(r"\\?\C:\Program Files\VaneLock\vanelock.exe").unwrap(),
+            expected
+        );
+        assert_eq!(
+            local_install_path(r"C:\Program Files\VaneLock\vanelock.exe").unwrap(),
+            expected
+        );
+        for path in [
+            r"\\?\UNC\host\share\vanelock.exe",
+            r"\\.\GLOBALROOT\vanelock.exe",
+            r"\\host\share\vanelock.exe",
+            r"C:relative\vanelock.exe",
+        ] {
+            assert!(local_install_path(path).is_err());
+        }
     }
 }

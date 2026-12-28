@@ -1,5 +1,6 @@
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
+$version = (Get-Content (Join-Path $root 'src-tauri/tauri.conf.json') -Raw | ConvertFrom-Json).version
 $release = Join-Path $root 'target/x86_64-pc-windows-msvc/release'
 $expected = (Get-FileHash (Join-Path $release 'vanelock-service.exe') -Algorithm SHA256).Hash
 $sevenZip = (Get-Command 7z.exe -ErrorAction Stop).Source
@@ -24,6 +25,9 @@ try {
     if (!(Test-Path (Join-Path $helper.DirectoryName 'VaneLock.exe'))) {
         throw 'NSIS service must be a sibling of VaneLock.exe'
     }
+    $mainVersion = [System.Diagnostics.FileVersionInfo]::GetVersionInfo((Join-Path $helper.DirectoryName 'VaneLock.exe')).ProductVersion
+    if ($mainVersion -ne $version) { throw 'NSIS packaged app version differs from source' }
+    if ([System.IO.Path]::GetFileName($nsis) -ne "VaneLock_${version}_x64-setup.exe") { throw 'NSIS filename differs from source version' }
     if ((Get-FileHash $helper.FullName -Algorithm SHA256).Hash -ne $expected) {
         throw 'NSIS service differs from the release executable'
     }
@@ -32,6 +36,12 @@ try {
     # Read the MSI database without invoking an installer or executing payloads.
     $installer = New-Object -ComObject WindowsInstaller.Installer
     $database = $installer.OpenDatabase($msi, 0)
+    $versionView = $database.OpenView("SELECT ``Value`` FROM ``Property`` WHERE ``Property``='ProductVersion'")
+    $versionView.Execute()
+    $versionRecord = $versionView.Fetch()
+    if (!$versionRecord -or $versionRecord.StringData(1) -ne $version) { throw 'MSI ProductVersion differs from source' }
+    $versionView.Close()
+    if ([System.IO.Path]::GetFileName($msi) -ne "VaneLock_${version}_x64_en-US.msi") { throw 'MSI filename differs from source version' }
     $view = $database.OpenView('SELECT `File`, `FileName`, `Component_` FROM `File`')
     $view.Execute()
     $entries = @{}
@@ -70,10 +80,10 @@ try {
         })
         $index = 0
         foreach ($cabinet in $cabinets) {
-            Extract-Archive $cabinet.FullName (Join-Path $temp "cabinet-$index")
+            Extract-Archive $cabinet.FullName (Join-Path $msiDir "cabinet-$index")
             $index++
         }
-        $payloads = @(Get-ChildItem $temp -Recurse -File | Where-Object { $_.Name -eq $id })
+        $payloads = @(Get-ChildItem $msiDir -Recurse -File | Where-Object { $_.Name -eq $id })
     }
     if ($payloads.Count -eq 0) {
         # Fallback to Windows built-in administrative unpack (extracts payload tree without installing).
