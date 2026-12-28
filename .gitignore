@@ -25,3 +25,6 @@ Thumbs.db
 
 # Generated, target-specific Tauri sidecar binaries
 src-tauri/binaries/
+
+__pycache__/
+*.pyc
