@@ -60,6 +60,7 @@ pub struct GuardEngine {
     firewall_prefs: FirewallPrefs,
     session: Option<ProtectionSession>,
     drifted: Vec<DriftItem>,
+    last_drift_incidents: Vec<DriftItem>,
     degraded_targets: Vec<String>,
     running_processes: Vec<RunningProcess>,
     process_scan_error: Option<String>,
@@ -124,6 +125,7 @@ impl GuardEngine {
             firewall_prefs: FirewallPrefs::default(),
             session: None,
             drifted: vec![],
+            last_drift_incidents: vec![],
             degraded_targets: vec![],
             running_processes: vec![],
             process_scan_error: None,
@@ -797,6 +799,7 @@ impl GuardEngine {
             manual_recovery_required: false,
         });
         self.drifted.clear();
+        self.last_drift_incidents.clear();
         self.degraded_targets.clear();
         self.handled_ids.clear();
         self.live_incidents.clear();
@@ -825,7 +828,11 @@ impl GuardEngine {
         if !self.drifted.is_empty() || !self.degraded_targets.is_empty() {
             return Err(anyhow!("当前出口仍存在偏离或证据不足，无法解除告警"));
         }
+        if sess.level == LockLevel::Hardcore && !self.binding_matches(report) {
+            return Err(anyhow!("防火墙与当前网卡绑定尚未确认，无法解除告警"));
+        }
         self.session.as_mut().unwrap().manual_recovery_required = false;
+        self.last_drift_incidents.clear();
         self.recompute_session_state();
         self.bump_snapshot();
         Ok(())
@@ -836,6 +843,7 @@ impl GuardEngine {
         self.handled_ids.clear();
         self.live_incidents.clear();
         self.drifted.clear();
+        self.last_drift_incidents.clear();
         self.degraded_targets.clear();
         self.session_state = SessionState::Unlocked;
         self.cancel_active_scan(false);
@@ -903,6 +911,7 @@ impl GuardEngine {
             firewall_prefs: self.firewall_prefs.clone(),
             session: self.session.clone(),
             drifted: self.drifted.clone(),
+            last_drift_incidents: self.last_drift_incidents.clone(),
             degraded_targets: self.degraded_targets.clone(),
             running_processes: self.running_processes.clone(),
             process_scan_error: self.process_scan_error.clone(),
@@ -1195,7 +1204,13 @@ mod tests {
             make_report(ep4, true, true, 0, 0, vec![make_obs("claude", EvidenceGrade::A, Some("198.51.100.20"), &["NodeA"])]),
             Ok(vec![]),
         );
+        // Hardcore drift MUST stay latched until the user explicitly confirms recovery.
+        assert!(eng.snapshot().session.unwrap().manual_recovery_required);
+        assert_eq!(eng.session_state(), SessionState::AwaitingManualRecover);
+        assert_eq!(eng.snapshot().last_drift_incidents.len(), 1);
+        eng.confirm_manual_recover().unwrap();
         assert!(!eng.snapshot().session.unwrap().manual_recovery_required);
+        assert!(eng.snapshot().last_drift_incidents.is_empty());
         assert_eq!(eng.session_state(), SessionState::LockedWithWarnings);
     }
 }

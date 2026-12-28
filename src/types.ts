@@ -218,6 +218,7 @@ export interface AppSnapshot {
   firewallPrefs: FirewallPrefs;
   session: ProtectionSession | null;
   drifted: DriftItem[];
+  lastDriftIncidents?: DriftItem[];
   degradedTargets: string[];
   runningProcesses: RunningProcess[];
   processScanError: string | null;

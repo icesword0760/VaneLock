@@ -634,6 +634,8 @@ pub struct AppSnapshot {
     pub firewall_prefs: FirewallPrefs,
     pub session: Option<ProtectionSession>,
     pub drifted: Vec<DriftItem>,
+    #[serde(default)]
+    pub last_drift_incidents: Vec<DriftItem>,
     pub degraded_targets: Vec<String>,
     pub running_processes: Vec<RunningProcess>,
     pub process_scan_error: Option<String>,

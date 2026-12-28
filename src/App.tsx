@@ -793,9 +793,9 @@ export default function App() {
     dashOffset = 0;
     pillCls = "sp-amber";
     pillIcon = "alertTriangle";
-    pillTxt = "策略已切回 · 待确认复核";
+    pillTxt = "曾检出出口偏离 · 待确认";
     guideCls = "gc-amber";
-    guideText = "检测到出口已回到原基线，可确认复核并继续监控。复核监控不会重新安装仍有效的防火墙。";
+    guideText = "当前活跃连接已回到原基线，但本次硬核锁定期间曾检测到出口偏离。请核对下方偏离记录，确认已处理后点击「确认复核并恢复监控」（不会重装防火墙）。";
   } else if (isScanning) {
     dialCls = "dial-scanning";
     arcStroke = "#e55b0c";
@@ -1394,6 +1394,25 @@ export default function App() {
                 </div>
               </section>
             )}
+
+            {snap.drifted.length === 0 &&
+              snap.sessionState === "awaiting_manual_recover" &&
+              (snap.lastDriftIncidents?.length ?? 0) > 0 && (
+                <section className="drift-action-card is-history" aria-label="本次锁定期间的历史偏离记录" aria-live="polite">
+                  <h2><Icon name="alertTriangle" size={15} />刚才曾检测到出口偏离（已恢复）</h2>
+                  {(snap.lastDriftIncidents ?? []).map((drift) => (
+                    <div className="drift-action-item" key={drift.targetId}>
+                      <strong>{drift.targetName}{drift.kind === "direct" ? " 曾命中 DIRECT 直连" : drift.kind === "probe_ip" || drift.kind === "unstable_ip" ? " 探针出口曾发生变化" : " 曾使用了其他节点"}</strong>
+                      <div className="drift-route"><span>基线 {drift.expectedDisplay}</span><Icon name="arrowRight" size={12} /><span>曾偏离至 {drift.actualDisplay}</span></div>
+                      <p>{drift.reason}</p>
+                      {drift.action.requested > 0 && (
+                        <p>当时已请求切断 {drift.action.requested} 条异常连接，确认关闭 {drift.action.closed} 条。</p>
+                      )}
+                    </div>
+                  ))}
+                  <p className="drift-action-note">当前活跃连接已正常。如是短命进程或临时切节点导致，请确认规则已补齐后再点下方「确认复核并恢复监控」。</p>
+                </section>
+              )}
 
             <div className="action-row">
               {snap.rebindRequired && (

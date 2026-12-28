@@ -160,6 +160,27 @@ pub struct CloseCandidate {
 }
 
 impl GuardEngine {
+    fn record_hardcore_drift(&mut self, items: &[DriftItem]) {
+        let Some(sess) = self.session.as_mut() else {
+            return;
+        };
+        if sess.level != LockLevel::Hardcore || items.is_empty() {
+            return;
+        }
+        sess.manual_recovery_required = true;
+        for item in items {
+            if let Some(existing) = self
+                .last_drift_incidents
+                .iter_mut()
+                .find(|old| old.target_id == item.target_id)
+            {
+                *existing = item.clone();
+            } else {
+                self.last_drift_incidents.push(item.clone());
+            }
+        }
+    }
+
     pub(super) fn recompute_session_state(&mut self) {
         let (Some(sess), Some(report)) = (&self.session, &self.last_report) else {
             return;
@@ -222,6 +243,8 @@ impl GuardEngine {
         }
         self.drifted = drifts;
         self.degraded_targets = degraded;
+        let is_hardcore = sess.level == LockLevel::Hardcore;
+        let manual_recovery_required = sess.manual_recovery_required;
         // Always process every target above, even when its own DIRECT check failed.
         self.session_state = if !self.drifted.is_empty() {
             SessionState::TrippedDrift
@@ -229,7 +252,7 @@ impl GuardEngine {
             || report.tun_device.is_none()
             || machine_blocked
             || self.has_stale_binding()
-            || (sess.level == LockLevel::Hardcore && !self.binding_matches(report))
+            || (is_hardcore && !self.binding_matches(report))
         {
             SessionState::TrippedPrerequisite
         } else if target_failures > 0
@@ -237,19 +260,24 @@ impl GuardEngine {
             || !self.confirming_targets.is_empty()
         {
             SessionState::EvidenceInsufficient
+        } else if manual_recovery_required {
+            SessionState::AwaitingManualRecover
         } else if report.warn_issues > 0
             || sess.force_warn_count > 0
             || matches!(
                 self.firewall_state,
                 FirewallState::ResidualArmed | FirewallState::Preparing | FirewallState::Recovering
             )
-            || (sess.level == LockLevel::Hardcore
-                && self.firewall_state != FirewallState::ArmedVerified)
+            || (is_hardcore && self.firewall_state != FirewallState::ArmedVerified)
         {
             SessionState::LockedWithWarnings
         } else {
             SessionState::LockedGreen
         };
+        if is_hardcore && !self.drifted.is_empty() {
+            let items = self.drifted.clone();
+            self.record_hardcore_drift(&items);
+        }
     }
 
     pub(super) fn controller_identified(report: &ScanReport) -> bool {
@@ -321,6 +349,7 @@ impl GuardEngine {
         }
         let active_ids: std::collections::HashSet<_> = conns.iter().map(|c| &c.id).collect();
         self.handled_ids.retain(|id, _| active_ids.contains(id));
+        let mut latched = Vec::new();
         for target in &self.targets {
             let Some(base) = sess.baselines.get(&target.id) else {
                 continue;
@@ -333,6 +362,7 @@ impl GuardEngine {
             self.live_incidents.insert(target.id.clone(), observed_at);
             if !self.drifted.iter().any(|old| same_event(old, &event)) {
                 self.drifted.retain(|old| old.target_id != target.id);
+                latched.push(event.clone());
                 self.drifted.push(event);
                 self.session_state = SessionState::TrippedDrift;
                 changed = true;
@@ -357,6 +387,9 @@ impl GuardEngine {
                     }
                 }
             }
+        }
+        if !latched.is_empty() {
+            self.record_hardcore_drift(&latched);
         }
         if changed {
             self.bump_snapshot();
@@ -454,6 +487,14 @@ impl GuardEngine {
                 Some(false) => item.action.closed += 1,
                 Some(true) => item.action.still_present += 1,
                 None => item.action.unknown += 1,
+            }
+            let updated_action = item.action.clone();
+            if let Some(hist) = self
+                .last_drift_incidents
+                .iter_mut()
+                .find(|d| d.target_id == candidate.target.id)
+            {
+                hist.action = updated_action;
             }
             self.bump_snapshot();
         }

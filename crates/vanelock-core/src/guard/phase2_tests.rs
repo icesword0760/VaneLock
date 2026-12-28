@@ -39,7 +39,11 @@ fn drift_and_recovery_leave_rules_untouched() {
     assert_eq!(eng.session_state(), SessionState::TrippedDrift);
     assert_eq!(d.inspect_status(), FirewallState::ArmedVerified);
     scan(&mut eng, "A");
+    assert_eq!(eng.session_state(), SessionState::AwaitingManualRecover);
+    assert_eq!(eng.snapshot().last_drift_incidents.len(), 1);
+    eng.confirm_manual_recover().unwrap();
     assert_eq!(eng.session_state(), SessionState::LockedGreen);
+    assert!(eng.snapshot().last_drift_incidents.is_empty());
     assert_eq!(d.arm_calls.load(Ordering::Relaxed), 1);
     assert_eq!(d.hard_block_calls.load(Ordering::Relaxed), 0);
 }
@@ -518,6 +522,8 @@ fn slow_report_cannot_turn_a_newer_direct_incident_green() {
     assert!(eng.apply_scan_report(older, Ok(vec![])));
     assert_eq!(eng.session_state(), SessionState::TrippedDrift);
     scan(&mut eng, "A");
+    assert_eq!(eng.session_state(), SessionState::AwaitingManualRecover);
+    eng.confirm_manual_recover().unwrap();
     assert_eq!(eng.session_state(), SessionState::LockedGreen);
 }
 
@@ -843,4 +849,55 @@ fn service_clear_during_an_unlocked_drill_stays_red_until_acknowledged() {
     assert_eq!(eng.snapshot().firewall_severity, "danger");
     eng.emergency_clear_firewall().unwrap();
     assert_eq!(eng.snapshot().firewall_severity, "neutral");
+}
+
+#[test]
+fn v041_hardcore_short_lived_drift_latches_until_confirmed_while_standard_auto_recovers() {
+    // 1. Hardcore mode: short-lived CLI process drifts during 2s observe_connections, then exits
+    // before the next 45s scan -> MUST stay in AwaitingManualRecover with incident history preserved!
+    let mut eng = locked_controller(LockLevel::Hardcore);
+    let ctrl = controller();
+    let short_lived = crate::clash::MihomoConnection {
+        id: "cli-short".into(),
+        chains: vec!["exit-other".into(), "Other-Group".into()],
+        rule: "Match".into(),
+        rule_payload: String::new(),
+        metadata: crate::clash::MihomoConnMetadata {
+            network: "tcp".into(),
+            host: "claude.ai".into(),
+            sniff_host: String::new(),
+            destination_ip: String::new(),
+            destination_port: "443".into(),
+            process: "cli-helper".into(),
+            process_path: "/usr/local/bin/cli-helper".into(),
+            dns_mode: String::new(),
+        },
+    };
+    let _ = eng.observe_connections(&ctrl, &[short_lived]);
+    assert_eq!(eng.session_state(), SessionState::TrippedDrift);
+    assert!(eng.snapshot().session.unwrap().manual_recovery_required);
+
+    // Next full scan runs AFTER cli-helper exited (only baseline "A" remains).
+    scan(&mut eng, "A");
+    let snap = eng.snapshot();
+    assert_eq!(snap.session_state, SessionState::AwaitingManualRecover);
+    assert!(snap.drifted.is_empty());
+    assert_eq!(snap.last_drift_incidents.len(), 1);
+    assert_eq!(snap.last_drift_incidents[0].actual_display, "exit-other");
+    assert!(snap.last_drift_incidents[0].reason.contains("cli-helper"));
+
+    // User reviews and explicitly confirms -> returns to LockedGreen & clears history.
+    eng.confirm_manual_recover().unwrap();
+    let recovered = eng.snapshot();
+    assert_eq!(recovered.session_state, SessionState::LockedGreen);
+    assert!(recovered.last_drift_incidents.is_empty());
+    assert!(!recovered.session.unwrap().manual_recovery_required);
+
+    // 2. Standard mode: MUST auto-recover to LockedGreen without manual confirmation.
+    let mut std_eng = locked_controller(LockLevel::Standard);
+    scan(&mut std_eng, "B");
+    assert_eq!(std_eng.session_state(), SessionState::TrippedDrift);
+    scan(&mut std_eng, "A");
+    assert_eq!(std_eng.session_state(), SessionState::LockedGreen);
+    assert!(std_eng.snapshot().last_drift_incidents.is_empty());
 }
