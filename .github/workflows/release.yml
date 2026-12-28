@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.4.2)"
+        description: "Release tag (e.g. v0.4.3)"
         required: true
-        default: "v0.4.2"
+        default: "v0.4.3"
 
 permissions:
   contents: write
@@ -57,7 +57,11 @@ jobs:
           APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
           APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
           APPLE_API_KEY_PATH: ${{ secrets.APPLE_API_KEY_PATH }}
-        run: pnpm tauri build --bundles app,dmg --target aarch64-apple-darwin
+        run: |
+          if [ -z "${APPLE_CERTIFICATE:-}" ]; then
+            unset APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID APPLE_API_KEY APPLE_API_ISSUER APPLE_API_KEY_PATH
+          fi
+          pnpm tauri build --bundles app,dmg --target aarch64-apple-darwin
 
       - name: Verify Apple Silicon DMG sidecar & signature
         env:
@@ -75,7 +79,11 @@ jobs:
           APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
           APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
           APPLE_API_KEY_PATH: ${{ secrets.APPLE_API_KEY_PATH }}
-        run: pnpm tauri build --bundles app,dmg --target x86_64-apple-darwin
+        run: |
+          if [ -z "${APPLE_CERTIFICATE:-}" ]; then
+            unset APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID APPLE_API_KEY APPLE_API_ISSUER APPLE_API_KEY_PATH
+          fi
+          pnpm tauri build --bundles app,dmg --target x86_64-apple-darwin
 
       - name: Verify Intel DMG sidecar & signature
         env:
@@ -206,9 +214,9 @@ jobs:
               "releaseDate": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
               "releasePageUrl": f"https://github.com/{repo}/releases/tag/{tag}",
               "notes": [
-                  "macOS 双架构正式包已完成 Apple Developer ID 签名与苹果官方公证：下载双击即开（无需 xattr），服务模式可直接在 macOS 上正常运行",
-                  "硬核模式下发生过真实出口偏离（含短命命令行工具）锁存为待人工确认状态并保留偏离明细",
-                  "未公证构建若被 macOS AppleSystemPolicy 拦截将直接给出明确提示与切换引导",
+                  "修复 macOS 服务模式被系统拦截（OS_REASON_EXEC）的问题：服务改为标准 .bundle 目录封装（io.vanelock.service.bundle）安装并关联主应用 Bundle ID，自动清理旧版裸文件",
+                  "macOS 双架构正式包已完成 Apple Developer ID 签名与苹果官方公证，下载双击即开（无需 xattr）",
+                  "硬核模式真实出口偏离锁存为待人工确认状态，保留偏离明细",
               ],
               "targets": targets,
           }
@@ -231,9 +239,9 @@ jobs:
           开源本地代理健康监控与底层防裸连工具（**Proxy Health & Kill-Switch**），支持 **macOS（Apple Silicon & Intel）** 与 **Windows（x64）**。
 
           ### 本次更新
-          - **macOS 官方签名与苹果公证支持**：支持通过 Apple Developer ID Application 证书与 Apple Notarization 自动签名并公证主程序与内置 \`vanelock-service\` 服务程序，解决新版 macOS 拦截未公证 \`LaunchDaemon\` 后台服务的问题，且告别 \`xattr -cr\`。
-          - **硬核模式漂移告警锁存**：硬核锁定期间一旦检测到真实出口偏离（含短命命令行工具偷跑后退出），停留为黄灯「曾检出出口偏离 · 待确认」并保留当时偏离明细，确认后无需重装防火墙即可恢复监控。
-          - **服务安装失败诊断更清晰**：若未公证构建被 macOS \`AppleSystemPolicy\` 拦截，直接提示原因并引导切换按需授权模式。
+          - **修复 macOS 服务模式 \`OS_REASON_EXEC\` 拦截**：macOS 将以 \`.service\` 结尾的路径视为系统 Services Bundle，导致裸 Mach-O 文件 \`/Library/PrivilegedHelperTools/io.vanelock.service\` 被 \`AppleSystemPolicy\` 直接拒杀；现已改为标准 \`.bundle\` 封装（\`/Library/PrivilegedHelperTools/io.vanelock.service.bundle/Contents/MacOS/vanelock-service\` + \`Contents/Info.plist\` + \`AssociatedBundleIdentifiers\`），安装/修复时自动清理旧版裸文件。
+          - **macOS 官方签名与苹果公证**：主程序与内置 \`vanelock-service\` 均带 Apple Developer ID 签名与苹果官方公证，下载即用无需 \`xattr -cr\`。
+          - **硬核模式漂移告警锁存**：硬核锁定期间一旦检测到真实出口偏离，停留为黄灯待确认并保留当时偏离明细。
 
           ### 安装包说明
           - **macOS Apple Silicon (M1–M4)**：\`*_aarch64.dmg\`

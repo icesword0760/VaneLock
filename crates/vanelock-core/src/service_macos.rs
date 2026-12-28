@@ -21,20 +21,34 @@ use std::{
     time::{Duration, Instant},
 };
 const STORE: &str = "/Library/Application Support/VaneLock/service";
-const HELPER: &str = "/Library/PrivilegedHelperTools/io.vanelock.service";
+const LEGACY_HELPER: &str = "/Library/PrivilegedHelperTools/io.vanelock.service";
+// macOS treats paths ending in `.service` as System Services bundles; a bare Mach-O
+// named `*.service` fails AppleSystemPolicy bundle parsing with OS_REASON_EXEC (SIGKILL 137).
+// Install inside a `.bundle` with Info.plist and plain executable name `vanelock-service`.
+const HELPER_BUNDLE: &str = "/Library/PrivilegedHelperTools/io.vanelock.service.bundle";
+const HELPER_CONTENTS: &str = "/Library/PrivilegedHelperTools/io.vanelock.service.bundle/Contents";
+const HELPER_MACOS: &str = "/Library/PrivilegedHelperTools/io.vanelock.service.bundle/Contents/MacOS";
+const HELPER_PLIST: &str =
+    "/Library/PrivilegedHelperTools/io.vanelock.service.bundle/Contents/Info.plist";
+const HELPER: &str =
+    "/Library/PrivilegedHelperTools/io.vanelock.service.bundle/Contents/MacOS/vanelock-service";
 const PLIST: &str = "/Library/LaunchDaemons/io.vanelock.service.plist";
 const RUNTIME: &str = "/private/var/run/vanelock-service";
 const SOCKET: &str = "/var/run/vanelock-service/control.sock";
 const LABEL: &str = "io.vanelock.service";
+const HELPER_PLIST_DATA: &[u8] = br#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict><key>CFBundleName</key><string>VaneLock Service</string><key>CFBundleDisplayName</key><string>VaneLock Service</string><key>CFBundleIdentifier</key><string>io.vanelock.service</string><key>CFBundleExecutable</key><string>vanelock-service</string><key>CFBundlePackageType</key><string>XPC!</string><key>CFBundleInfoDictionaryVersion</key><string>6.0</string></dict></plist>
+"#;
 const PLIST_DATA: &[u8] = br#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict><key>Label</key><string>io.vanelock.service</string><key>ProgramArguments</key><array><string>/Library/PrivilegedHelperTools/io.vanelock.service</string></array><key>RunAtLoad</key><true/><key>KeepAlive</key><true/><key>UserName</key><string>root</string><key>GroupName</key><string>wheel</string><key>Umask</key><integer>18</integer></dict></plist>
+<plist version="1.0"><dict><key>Label</key><string>io.vanelock.service</string><key>AssociatedBundleIdentifiers</key><array><string>io.vanelock.desktop</string></array><key>ProgramArguments</key><array><string>/Library/PrivilegedHelperTools/io.vanelock.service.bundle/Contents/MacOS/vanelock-service</string></array><key>RunAtLoad</key><true/><key>KeepAlive</key><true/><key>UserName</key><string>root</string><key>GroupName</key><string>wheel</string><key>Umask</key><integer>18</integer></dict></plist>
 "#;
 
 /// Partial installations must keep the application in service mode, so a broken
 /// install cannot silently fall back to a different privileged execution path.
 pub fn installed() -> bool {
-    [STORE, HELPER, PLIST, RUNTIME]
+    [STORE, HELPER_BUNDLE, LEGACY_HELPER, PLIST, RUNTIME]
         .iter()
         .any(|p| match fs::symlink_metadata(p) {
             Ok(_) => true,
@@ -525,6 +539,9 @@ fn install_root(uid: u32, client: &Path) -> Result<()> {
     directory(Path::new("/Library/Application Support/VaneLock"))?;
     directory(Path::new(STORE))?;
     directory(Path::new("/Library/PrivilegedHelperTools"))?;
+    directory(Path::new(HELPER_BUNDLE))?;
+    directory(Path::new(HELPER_CONTENTS))?;
+    directory(Path::new(HELPER_MACOS))?;
     directory(Path::new("/Library/LaunchDaemons"))?;
     let credential = crate::service_protocol::new_token()?;
     let owner = uid.to_string();
@@ -548,6 +565,7 @@ fn install_root(uid: u32, client: &Path) -> Result<()> {
             uid,
             0o600,
         ),
+        (PathBuf::from(HELPER_PLIST), HELPER_PLIST_DATA, 0, 0o644),
         (PathBuf::from(HELPER), helper.as_slice(), 0, 0o755),
         (PathBuf::from(PLIST), PLIST_DATA, 0, 0o644),
     ];
@@ -601,6 +619,12 @@ fn install_root(uid: u32, client: &Path) -> Result<()> {
         }
         return Err(error);
     }
+    // Remove legacy bare Mach-O helper from v0.4.1/v0.4.2 if present.
+    if let Ok(m) = fs::symlink_metadata(LEGACY_HELPER) {
+        if m.is_file() && !m.file_type().is_symlink() && m.uid() == 0 {
+            let _ = fs::remove_file(LEGACY_HELPER);
+        }
+    }
     Ok(())
 }
 fn uninstall_root(uid: u32) -> Result<()> {
@@ -624,6 +648,8 @@ fn uninstall_root(uid: u32) -> Result<()> {
         format!("{STORE}/owner.uid"),
         format!("{STORE}/allowed_client.path"),
         HELPER.into(),
+        HELPER_PLIST.into(),
+        LEGACY_HELPER.into(),
         PLIST.into(),
     ] {
         match fs::symlink_metadata(&path) {
@@ -640,6 +666,12 @@ fn uninstall_root(uid: u32) -> Result<()> {
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
+        }
+    }
+    for dir_path in [HELPER_MACOS, HELPER_CONTENTS, HELPER_BUNDLE] {
+        if Path::new(dir_path).exists() {
+            no_symlinks(Path::new(dir_path), 0)?;
+            fs::remove_dir(dir_path)?;
         }
     }
     if Path::new(RUNTIME).exists() {
@@ -811,5 +843,19 @@ mod tests {
         assert!(trusted_component(&temp, &fs::symlink_metadata(&temp).unwrap(), uid).is_err());
         fs::remove_file(link).unwrap();
         fs::remove_dir(temp).unwrap();
+    }
+    #[test]
+    fn helper_uses_bundle_layout_and_avoids_dot_service_executable_name() {
+        assert!(!HELPER.ends_with(".service"));
+        assert!(HELPER.starts_with(HELPER_BUNDLE));
+        assert!(HELPER.ends_with("/Contents/MacOS/vanelock-service"));
+        let helper_plist = std::str::from_utf8(HELPER_PLIST_DATA).unwrap();
+        assert!(helper_plist.contains("<string>vanelock-service</string>"));
+        assert!(helper_plist.contains("<string>io.vanelock.service</string>"));
+        assert!(helper_plist.contains("<string>XPC!</string>"));
+        let daemon_plist = std::str::from_utf8(PLIST_DATA).unwrap();
+        assert!(daemon_plist.contains(HELPER));
+        assert!(daemon_plist.contains("<key>AssociatedBundleIdentifiers</key>"));
+        assert!(daemon_plist.contains("<string>io.vanelock.desktop</string>"));
     }
 }
