@@ -31,13 +31,11 @@
 
 <br>
 
-VaneLock is a lightweight open-source desktop **Proxy Health Monitor & Kill-Switch** (3–5 MB installers for macOS and Windows) built for AI coding tools, cross-border workflows, and fixed-exit pipelines running Clash / Mihomo. It never replaces your proxy client and never edits a single line of your Clash config — it verifies your exit and leak posture before you lock, watches for route drift while locked, and uses OS firewall rules to restrict non-TUN outbound traffic while armed. Short Clash reloads keep those rules in place without automatically escalating to a whole-machine emergency block.
+VaneLock is a lightweight open-source desktop **Proxy Health Monitor & Kill-Switch** for macOS and Windows built for AI coding tools, cross-border workflows, and fixed-exit pipelines running Clash / Mihomo. It never replaces your proxy client and never edits a single line of your Clash config — it verifies your exit and leak posture before you lock, watches for route drift while locked, and uses OS firewall rules to restrict non-TUN outbound traffic while armed. Short Clash reloads keep those rules in place without automatically escalating to a whole-machine emergency block.
 
-> **Development status** — This source tree is being updated for v0.3.0. Existing published installers are on [Releases](https://github.com/icesword0760/VaneLock/releases/latest). This document does not announce a v0.3.0 release.
+> **Latest Release (`v0.4.0`)** — Prebuilt macOS (Apple Silicon & Intel) and Windows (x64) installers are available on [Releases](https://github.com/icesword0760/VaneLock/releases/latest), with built-in GitHub auto-updates.
 >
-> **v0.3.0 changes under development** — Removes automatic whole-machine hard-blocking, separates monitoring recovery from firewall installation, checks TUN binding, exposes unverified residual protection, adds per-target drift alerts and restricted single-connection stop-loss in Hardcore mode, and records local allowlisted diagnostic events.
->
-> **Feedback**: Open an issue on [GitHub Issues](https://github.com/icesword0760/VaneLock/issues) (real-machine Windows WFP feedback is especially welcome).
+> **Feedback**: Open an issue on [GitHub Issues](https://github.com/icesword0760/VaneLock/issues) (real-machine Windows WFP & Service Mode feedback is especially welcome).
 
 ---
 
@@ -73,8 +71,25 @@ VaneLock puts all of these checks and a real OS-level Kill-Switch into one calm,
 - Choose **Restore network on reboot** or **Keep protection on reboot**. Offline rescue commands remain available.
 - A short reload, unavailable controller, or single trace timeout never automatically invokes emergency hard-blocking. If the original TUN returns with a valid firewall binding, monitoring resumes without reinstalling the firewall.
 - If the active TUN changes, VaneLock keeps existing protection and requires explicit rebinding or unlock/rebuild. It cannot show a healthy lock while the firewall remains bound to an old interface. A failed update must preserve existing protection.
-- After a non-admin restart, a protection record is labeled **unverified**. A residual emergency block gets an urgent red warning and clear action. Firewall persistence does not restore the previous drift-monitoring session. Confirm a new baseline before locking again.
+- Without the service, after a non-admin restart, a protection record is labeled **unverified**. A residual emergency block gets an urgent red warning and clear action. Firewall persistence does not restore the previous drift-monitoring session. Confirm a new baseline before locking again.
 - Emergency whole-machine hard-blocking is a manual action. Ordinary drift alerts never invoke it automatically.
+
+### Choosing an authorization mode
+
+In **Settings → Firewall**, choose how VaneLock accesses the OS firewall. The optional VaneLock service is independent of Clash Verge Service Mode, which the macOS proxy core still needs.
+
+| Mode | Administrator access | What a green indicator means |
+|---|---|---|
+| **On demand (default)** | On macOS, approve arm, clear, rebind and manual verification individually. On Windows, start VaneLock as administrator to change WFP. | Protection was verified in this app session. An unprivileged Mac checks the boot records, TUN name and interface index. Changes made only in the kernel require a manual check in Drills. |
+| **Service (optional)** | Authorize installation, repair, upgrade or removal. A healthy service handles routine changes without another prompt. | The most recent PF or WFP read matched the expected rules. While the app runs, it checks every 15 seconds and on network changes. Changes between checks can go undetected until the next check. Quitting the app stops monitoring and notifications. |
+
+Only status, verify, arm, emergency block and clear are available over local IPC. The helper checks the installing account, executable, random credential and versions, then builds its own rules. It accepts no arbitrary commands, rule text or file operations. Windows service mode requires a supported Mihomo executable in a protected standard Program Files installation. Repair the service after moving the app and update it when the versions differ.
+
+Unlock before changing modes and clear any residual rules before uninstalling. If the helper is unavailable or incompatible, a confirmed unlock can use a separate administrator prompt for emergency removal of protection. Uninstalling the service restores on-demand authorization. A failed check raises an alert without automatically replacing rules or blocking the whole machine.
+
+macOS uses explicit `no state` pass rules and outbound-only blocks. Normal arming and rebinding leave existing PF states intact, including states created by previous versions. Kernel verification alone cannot establish the behavior of those connections.
+
+Silent update checks start five seconds after launch and repeat every four hours. They leave ongoing downloads, verified installers and installations alone.
 
 ### Built-In 3-Step Connectivity Drill
 
@@ -110,7 +125,7 @@ Prebuilt installers and `SHA256SUMS.txt` are published on **[Releases](https://g
    ```bash
    xattr -cr /Applications/VaneLock.app
    ```
-2. **Windows**: run the installer (choose **More info → Run anyway** if SmartScreen prompts); administrator UAC elevation is required when arming the WFP Kill-Switch.
+2. **Windows**: run the installer (choose **More info → Run anyway** if SmartScreen prompts); start as administrator for on-demand WFP changes or approve service installation once through UAC.
 3. Start Clash / Mihomo with TUN enabled, click the VaneLock dial to run a check, then click **Lock** to arm the seatbelt.
 
 ---
@@ -138,6 +153,7 @@ pnpm tauri build
 ```text
 VaneLock/
 ├── crates/vanelock-core/      Core engine: Mihomo discovery, 4-level probe, state machine, per-target stop-loss, local event log, IP profiler, browser audit, firewall drivers, drills
+├── crates/vanelock-service/   Optional OS service entry point using the shared protocol and firewall drivers
 ├── src-tauri/                 Tauri v2 shell, adaptive menu bar / system tray, IPC commands & icons
 ├── src/                       React + TypeScript flat monitoring UI
 ├── docs/TECH_PLAN_V2.md       Architecture, 4-level evidence model & security invariants

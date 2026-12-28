@@ -701,3 +701,146 @@ fn v031_unlocked_watched_proxy_groups_tracks_enabled_targets_only() {
     eng.apply_scan_report(report, Ok(vec![]));
     assert_eq!(eng.watched_proxy_groups(), Some(vec!["AI-Group".to_string()]));
 }
+
+#[test]
+fn on_demand_permission_denial_keeps_only_this_sessions_verified_binding_green() {
+    let (mut eng, d) = ready();
+    eng.os = "macos".into();
+    d.deny_after_arm.store(true, Ordering::Relaxed);
+    eng.lock(false, None).unwrap();
+    assert_eq!(d.inspect_status(), FirewallState::ResidualArmed);
+    assert_eq!(eng.snapshot().firewall_severity, "success");
+    for _ in 0..3 {
+        eng.refresh_firewall();
+        let snap = eng.snapshot();
+        assert!(snap.session_verified);
+        assert_eq!(snap.session_state, SessionState::LockedGreen);
+        assert_eq!(snap.firewall_label, "防裸连已启用");
+        assert!(snap.firewall_detail.contains("不重读内核规则"));
+    }
+    let cold = GuardEngine::with_driver(d.clone()).snapshot();
+    assert!(!cold.session_verified);
+    assert_eq!(cold.firewall_label, "有保护记录，内核未核验");
+    assert_eq!(cold.firewall_severity, "warning");
+
+    // Same name, different kernel interface. The old receipt cannot be reused.
+    d.index.store(99, Ordering::Relaxed);
+    eng.refresh_firewall();
+    assert!(eng.snapshot().rebind_required);
+    assert_eq!(eng.snapshot().firewall_severity, "danger");
+    assert!(!eng.snapshot().session_verified);
+    *d.bound_tun.lock().unwrap() = None;
+    eng.refresh_firewall();
+    assert_eq!(eng.snapshot().firewall_label, "防火墙需要重新绑定");
+    *d.state.lock().unwrap() = FirewallState::Disabled;
+    d.unavailable.store(false, Ordering::Relaxed);
+    eng.refresh_firewall();
+    assert!(!eng.is_locked());
+    assert_eq!(eng.firewall_state(), FirewallState::Disabled);
+}
+
+#[test]
+fn manual_verification_can_refresh_a_receipt_but_corrupt_records_invalidate_it() {
+    let (mut eng, d) = ready();
+    eng.lock(false, None).unwrap();
+    *d.state.lock().unwrap() = FirewallState::ResidualArmed;
+    eng.refresh_firewall();
+    assert!(!eng.snapshot().session_verified);
+    d.unavailable.store(true, Ordering::Relaxed);
+    eng.refresh_firewall();
+    assert_eq!(eng.snapshot().firewall_severity, "warning");
+    *d.state.lock().unwrap() = FirewallState::ArmedVerified;
+    crate::drill::run_drill_verify_firewall(&mut eng).unwrap();
+    *d.state.lock().unwrap() = FirewallState::ResidualArmed;
+    eng.refresh_firewall();
+    assert!(eng.snapshot().session_verified);
+    assert_eq!(eng.snapshot().firewall_severity, "success");
+    *d.state.lock().unwrap() = FirewallState::RecoveryFailed;
+    eng.refresh_firewall();
+    assert_eq!(eng.snapshot().firewall_severity, "danger");
+    assert!(!eng.snapshot().session_verified);
+}
+
+#[test]
+fn service_never_masks_external_clear_or_offline_as_an_on_demand_receipt() {
+    use crate::service_protocol::ServiceState;
+    let (mut eng, d) = ready();
+    *d.service.lock().unwrap() = ServiceState::Running;
+    eng.refresh_firewall();
+    eng.lock(false, None).unwrap();
+    assert_eq!(eng.snapshot().firewall_label, "防裸连规则已核验");
+    assert_eq!(eng.snapshot().service_mode.state, ServiceState::Running);
+    assert!(eng.manage_service(false).is_err());
+    *d.state.lock().unwrap() = FirewallState::ResidualArmed;
+    d.unavailable.store(true, Ordering::Relaxed);
+    *d.service.lock().unwrap() = ServiceState::Offline;
+    assert!(eng.refresh_firewall());
+    assert_ne!(eng.snapshot().firewall_severity, "success");
+    assert_ne!(eng.session_state(), SessionState::LockedGreen);
+    *d.service.lock().unwrap() = ServiceState::Running;
+    *d.state.lock().unwrap() = FirewallState::Disabled;
+    *d.bound_tun.lock().unwrap() = None;
+    d.unavailable.store(false, Ordering::Relaxed);
+    assert!(eng.refresh_firewall());
+    assert_eq!(eng.firewall_state(), FirewallState::Disabled);
+    assert_eq!(eng.snapshot().firewall_severity, "danger");
+    assert_ne!(eng.session_state(), SessionState::LockedGreen);
+    assert_eq!(d.arm_calls.load(Ordering::Relaxed), 1);
+    eng.refresh_firewall();
+    assert_eq!(eng.snapshot().firewall_severity, "danger");
+    eng.unlock().unwrap();
+    assert_eq!(eng.snapshot().firewall_severity, "neutral");
+}
+
+#[test]
+fn broken_service_allows_only_explicit_authorized_recovery_while_locked() {
+    use crate::service_protocol::ServiceState;
+    for state in [ServiceState::Offline, ServiceState::VersionMismatch] {
+        let (mut eng, d) = ready();
+        *d.service.lock().unwrap() = ServiceState::Running;
+        eng.lock(false, None).unwrap();
+        *d.service.lock().unwrap() = state;
+        *d.state.lock().unwrap() = FirewallState::ResidualArmed;
+        eng.refresh_firewall();
+        assert!(eng.manage_service(true).is_err());
+        assert!(eng.manage_service(false).is_err());
+        assert_eq!(d.disarm_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(eng.snapshot().firewall_severity, "danger");
+        eng.unlock().unwrap();
+        assert!(!eng.is_locked());
+        assert_eq!(eng.firewall_state(), FirewallState::Disabled);
+        assert_eq!(d.rescue_calls.load(Ordering::Relaxed), 1);
+    }
+}
+
+#[test]
+fn failed_manual_verification_revokes_the_permission_only_fallback() {
+    let (mut eng, d) = ready();
+    eng.lock(false, None).unwrap();
+    *d.state.lock().unwrap() = FirewallState::ResidualArmed;
+    d.unavailable.store(true, Ordering::Relaxed);
+    eng.refresh_firewall();
+    assert!(eng.snapshot().session_verified);
+    d.fail_verify.store(true, Ordering::Relaxed);
+    assert!(crate::drill::run_drill_verify_firewall(&mut eng).is_err());
+    assert!(!eng.snapshot().session_verified);
+    assert_eq!(eng.snapshot().firewall_severity, "warning");
+    assert!(eng.is_locked());
+}
+
+#[test]
+fn service_clear_during_an_unlocked_drill_stays_red_until_acknowledged() {
+    use crate::service_protocol::ServiceState;
+    let (mut eng, d) = ready();
+    *d.service.lock().unwrap() = ServiceState::Running;
+    eng.arm_firewall_preview().unwrap();
+    assert!(eng.manage_service(false).is_err());
+    *d.state.lock().unwrap() = FirewallState::Disabled;
+    *d.bound_tun.lock().unwrap() = None;
+    eng.refresh_firewall();
+    eng.refresh_firewall();
+    assert_eq!(eng.snapshot().firewall_label, "防裸连规则已失效");
+    assert_eq!(eng.snapshot().firewall_severity, "danger");
+    eng.emergency_clear_firewall().unwrap();
+    assert_eq!(eng.snapshot().firewall_severity, "neutral");
+}

@@ -40,16 +40,30 @@ verify() {
     rules=$(pfctl -a com.vanelock -sr)
     echo "$rules" | grep -Eq '^block (drop )?out quick inet all'
     echo "$rules" | grep -Eq '^block (drop )?out quick inet6 all'
-    echo "$rules" | grep -q 'on lo0'
+    # pfctl expands protocol/port lists and prints users as "user = 0".
+    # Check policy invariants against those compiled forms, not source formatting.
+    echo "$rules" | awk '
+        /^pass / {
+            passes++
+            if ($0 !~ / no state([[:space:]]|$)/ || $0 ~ / flags S\/SA([[:space:]]|$)/) bad=1
+        }
+        /^block / { if ($0 !~ /^block (drop )?out quick /) bad=1 }
+        END { exit (bad || !passes) }
+    '
+    echo "$rules" | grep -Eq '^pass quick on lo0 all .*no state( |$)'
     if grep -q '^table <lan>' vanelock.anchor.conf; then
-        echo "$rules" | grep -Eq '^block .*<lan>.*port '
-        echo "$rules" | grep -Eq '^pass .*to <lan>'
+        echo "$rules" | grep -Eq '^block (drop )?out quick .*to <lan>.*port (= )?(53|domain)( |$)'
+        echo "$rules" | grep -Eq '^block (drop )?out quick .*to <lan>.*port (= )?(853|domain-s)( |$)'
+        echo "$rules" | grep -Eq '^pass out quick .*to <lan>.*no state'
     fi
     if [ "$1" = armed ]; then
-        dev=$(awk '/^pass quick on utun/{print $4}' vanelock.anchor.conf)
-        [ -n "$dev" ] && echo "$rules" | grep -Fq "on $dev " || exit 1
-        echo "$rules" | grep -q 'user '
-    elif echo "$rules" | grep -Eq 'on utun|user '; then exit 1; fi
+        dev=$(awk '/^pass quick on utun[0-9]+ all( no state)?$/ {print $4}' vanelock.anchor.conf)
+        case "$dev" in ''|*[!a-z0-9]*) return 1;; esac
+        echo "$rules" | grep -Eq "^pass quick on $dev all .*no state( |$)"
+        echo "$rules" | grep -Eq '^pass out quick .*user (= )?(root|0)( |$).*no state'
+    elif [ "$1" = hard_blocked ]; then
+        if echo "$rules" | grep -Eq 'on utun|user '; then return 1; fi
+    else return 1; fi
 }
 case "$1" in
  clear) clear_rules; exit ;;

@@ -1078,3 +1078,15 @@ button:focus-visible, input:focus-visible, select:focus-visible {
 .emergency-block-section { margin-top: 12px; margin-bottom: 12px; }
 .emergency-block-section .btn { margin-top: 8px; }
 .modal-box:focus { outline: none; }
+
+/* Service authorization uses the incumbent settings and status vocabulary. */
+.service-mode-card { scroll-margin-block: 18px; }
+.service-mode-card:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.service-mode-card > .trow-sub { margin-top: 0; line-height: 1.65; }
+.service-mode-heading { align-items: flex-start; }
+.service-mode-heading > strong { flex: 1 1 180px; }
+.service-mode-heading > .phase-pill { flex-shrink: 0; }
+.service-mode-detail { padding: 7px 9px; border-radius: 6px; font-size: 11px; overflow-wrap: anywhere; }
+.service-drill-badge { margin-left: 8px; }
+.service-drill-mode { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.service-drill-mode > .trow-sub { flex: 1 1 220px; margin-top: 0; }

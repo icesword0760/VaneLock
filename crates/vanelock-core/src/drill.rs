@@ -46,14 +46,14 @@ pub fn run_drill_verify_firewall(engine: &mut GuardEngine) -> Result<DrillResult
         return Ok(result("not_armed", "未武装，请先武装防裸连"));
     }
     let (actual, summary) = engine.driver().verified_snapshot().inspect_err(|_| {
-        // Declining a read-only verification prompt is not a failed disarm.
-        engine.refresh_firewall();
+        // No disarm is attempted, but the old green receipt can no longer be used.
+        engine.verification_failed();
     })?;
     ensure!(
         protected(actual) && !summary.trim().is_empty(),
         "未取得有效内核规则"
     );
-    engine.set_verified(actual);
+    engine.set_verified(actual)?;
     let mut r = result("passed", "已核验内核规则");
     r.details.push(summary);
     Ok(r)

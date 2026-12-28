@@ -1,0 +1,81 @@
+$ErrorActionPreference = 'Stop'
+$root = Split-Path $PSScriptRoot -Parent
+$release = Join-Path $root 'target/x86_64-pc-windows-msvc/release'
+$expected = (Get-FileHash (Join-Path $release 'vanelock-service.exe') -Algorithm SHA256).Hash
+$sevenZip = (Get-Command 7z.exe -ErrorAction Stop).Source
+$temp = Join-Path ([System.IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())
+New-Item -ItemType Directory -Path $temp | Out-Null
+function Extract-Archive([string]$archive, [string]$destination) {
+    & $sevenZip x $archive "-o$destination" -y | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "Extraction failed: $archive" }
+}
+function Get-SingleArtifact([string]$pattern) {
+    $files = @(Get-ChildItem $pattern -File)
+    if ($files.Count -ne 1) { throw "Expected exactly one installer: $pattern" }
+    return $files[0].FullName
+}
+try {
+    $nsis = Get-SingleArtifact (Join-Path $release 'bundle/nsis/*.exe')
+    $nsisDir = Join-Path $temp 'nsis'
+    Extract-Archive $nsis $nsisDir
+    $helpers = @(Get-ChildItem $nsisDir -Recurse -Filter 'vanelock-service.exe')
+    if ($helpers.Count -ne 1) { throw 'NSIS must contain exactly one service executable' }
+    $helper = $helpers[0]
+    if (!(Test-Path (Join-Path $helper.DirectoryName 'VaneLock.exe'))) {
+        throw 'NSIS service must be a sibling of VaneLock.exe'
+    }
+    if ((Get-FileHash $helper.FullName -Algorithm SHA256).Hash -ne $expected) {
+        throw 'NSIS service differs from the release executable'
+    }
+
+    $msi = Get-SingleArtifact (Join-Path $release 'bundle/msi/*.msi')
+    # Read the MSI database without invoking an installer or executing payloads.
+    $installer = New-Object -ComObject WindowsInstaller.Installer
+    $database = $installer.OpenDatabase($msi, 0)
+    $view = $database.OpenView('SELECT `File`, `FileName`, `Component_` FROM `File`')
+    $view.Execute()
+    $entries = @{}
+    while ($record = $view.Fetch()) {
+        $name = ($record.StringData(2) -split '\|')[-1]
+        if ($name -in @('vanelock-service.exe', 'VaneLock.exe')) {
+            $entries[$name] = @{ Id = $record.StringData(1); Component = $record.StringData(3) }
+        }
+    }
+    $view.Close()
+    if ($entries.Count -ne 2) { throw 'MSI must contain the main executable and service' }
+    $directories = @()
+    foreach ($entry in $entries.Values) {
+        $component = $entry.Component.Replace("'", "''")
+        $view = $database.OpenView("SELECT ``Directory_`` FROM ``Component`` WHERE ``Component``='$component'")
+        $view.Execute()
+        $record = $view.Fetch()
+        if (!$record) { throw 'MSI file component has no directory' }
+        $directories += $record.StringData(1)
+        $view.Close()
+    }
+    if ($directories[0] -ne $directories[1]) { throw 'MSI service must install next to VaneLock.exe' }
+    $msiDir = Join-Path $temp 'msi'
+    Extract-Archive $msi $msiDir
+    $cabinets = @(Get-ChildItem $msiDir -Recurse -File | Where-Object {
+        $stream = [System.IO.File]::OpenRead($_.FullName)
+        try {
+            $signature = New-Object byte[] 4
+            $null = $stream.Read($signature, 0, 4)
+            [System.Text.Encoding]::ASCII.GetString($signature) -eq 'MSCF'
+        } finally { $stream.Dispose() }
+    })
+    if ($cabinets.Count -eq 0) { throw 'MSI contains no cabinet payload' }
+    $index = 0
+    foreach ($cabinet in $cabinets) {
+        Extract-Archive $cabinet.FullName (Join-Path $temp "cabinet-$index")
+        $index++
+    }
+    $id = $entries['vanelock-service.exe'].Id
+    $payloads = @(Get-ChildItem $temp -Recurse -File | Where-Object { $_.Name -eq $id })
+    if ($payloads.Count -ne 1 -or (Get-FileHash $payloads[0].FullName -Algorithm SHA256).Hash -ne $expected) {
+        throw 'MSI cabinet service is missing or differs from the release executable'
+    }
+    Write-Host 'Verified NSIS and MSI payloads: real service, matching hash, sibling installation directory'
+} finally {
+    Remove-Item $temp -Recurse -Force
+}

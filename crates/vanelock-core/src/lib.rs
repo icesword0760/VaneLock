@@ -10,3 +10,9 @@ pub mod prompt;
 pub mod sys_audit;
 pub mod drill;
 pub mod updater;
+pub mod service_protocol;
+pub mod service;
+#[cfg(target_os = "macos")]
+mod service_macos;
+#[cfg(windows)]
+mod service_windows;

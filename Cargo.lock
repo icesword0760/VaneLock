@@ -3674,7 +3674,7 @@ dependencies = [
 
 [[package]]
 name = "vanelock"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "objc2",
@@ -3690,18 +3690,29 @@ dependencies = [
 
 [[package]]
 name = "vanelock-core"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "chrono",
+ "getrandom 0.4.4",
+ "libc",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
  "sha2",
+ "subtle",
  "tokio",
  "url",
  "uuid",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "vanelock-service"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "vanelock-core",
 ]
 
 [[package]]

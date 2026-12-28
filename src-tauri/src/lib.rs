@@ -151,8 +151,15 @@ fn emit_snapshot(app: &AppHandle, snap: &AppSnapshot) {
             return;
         }
         state.events.record_snapshot(snap);
+        let firewall_alert = alerts.new_firewall_incident(snap);
         let new_alerts = alerts.update(snap);
         drop(alerts);
+        if let Some(message) = firewall_alert {
+            notification::notify_firewall_loss(message);
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.request_user_attention(Some(tauri::UserAttentionType::Critical));
+            }
+        }
         for item in new_alerts {
             notification::notify_drift(
                 &item.target_name,
@@ -173,6 +180,20 @@ fn emit_update(app: &AppHandle, snap: &UpdateSnapshot) {
     let _ = app.emit("vanelock://update", snap);
 }
 
+const UPDATE_INTERVAL: Duration = Duration::from_secs(4 * 3600);
+
+fn background_update_timer() -> tokio::time::Interval {
+    let first = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut timer = tokio::time::interval_at(first, UPDATE_INTERVAL);
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    timer
+}
+
+fn update_check_allowed(phase: UpdatePhase, silent: bool) -> bool {
+    !matches!(phase, UpdatePhase::Downloading | UpdatePhase::Installing)
+        && !(silent && matches!(phase, UpdatePhase::Downloaded | UpdatePhase::Checking))
+}
+
 async fn run_update_check_inner(
     app: AppHandle,
     update_state: Arc<Mutex<UpdateSnapshot>>,
@@ -181,7 +202,7 @@ async fn run_update_check_inner(
 ) -> UpdateSnapshot {
     let (current_version, feed_base_url, target_key) = {
         let mut u = update_state.lock().await;
-        if matches!(u.phase, UpdatePhase::Downloading | UpdatePhase::Installing) {
+        if !update_check_allowed(u.phase, silent_on_error) {
             return u.clone();
         }
         if !silent_on_error {
@@ -198,7 +219,7 @@ async fn run_update_check_inner(
 
     let result = check_for_update(&current_version, &feed_base_url, &target_key).await;
     let mut u = update_state.lock().await;
-    if matches!(u.phase, UpdatePhase::Downloading | UpdatePhase::Installing) {
+    if !update_check_allowed(u.phase, silent_on_error) {
         return u.clone();
     }
     match result {
@@ -235,12 +256,7 @@ async fn run_update_check_inner(
             emit_update(&app, &u);
         }
         Err(e) => {
-            if silent_on_error {
-                if u.phase == UpdatePhase::Checking {
-                    u.phase = UpdatePhase::Idle;
-                    u.message = None;
-                }
-            } else {
+            if !silent_on_error {
                 u.mark_checked_now();
                 u.phase = UpdatePhase::Error;
                 u.message = Some(format!("{e}"));
@@ -659,6 +675,20 @@ async fn update_firewall_prefs(
 }
 
 #[tauri::command]
+async fn manage_service(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    install: bool,
+) -> Result<AppSnapshot, String> {
+    // Serialize with lock/rebind/clear, including the OS authorization dialog.
+    let mut eng = state.engine.lock().await;
+    let result = tokio::task::block_in_place(|| eng.manage_service(install));
+    let snap = eng.snapshot();
+    emit_snapshot(&app, &snap);
+    result.map(|_| snap).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn get_firewall_info(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
     let eng = state.engine.lock().await;
     Ok(
@@ -875,7 +905,8 @@ fn restore_main_window(app: &AppHandle) {
 pub fn run() {
     #[cfg(windows)]
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--clear-firewall")) {
-        let driver = vanelock_core::firewall::platform_driver();
+        // Offline rescue must work even if the installed service is broken.
+        let driver = vanelock_core::firewall::direct_driver();
         std::process::exit(if driver.disarm().is_ok() { 0 } else { 1 });
     }
     tauri::Builder::default()
@@ -1035,14 +1066,23 @@ pub fn run() {
             // Silent background update check 5s after launch (never blocks startup or pops up on error).
             let app_upd = app.handle().clone();
             tauri::async_runtime::spawn(async move {
-                tokio::time::sleep(Duration::from_secs(5)).await;
-                let _ = run_update_check_inner(app_upd, update_state, updates_dir, true).await;
+                let mut timer = background_update_timer();
+                loop {
+                    timer.tick().await;
+                    run_update_check_inner(
+                        app_upd.clone(),
+                        Arc::clone(&update_state),
+                        updates_dir.clone(),
+                        true,
+                    ).await;
+                }
             });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             get_snapshot,
             get_firewall_info,
+            manage_service,
             arm_firewall_preview,
             rebind_firewall,
             emergency_hard_block,
@@ -1072,4 +1112,42 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running VaneLock");
+}
+
+#[cfg(test)]
+mod update_schedule_tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn launch_delay_then_four_hour_intervals_without_network_access() {
+        let start = tokio::time::Instant::now();
+        let mut timer = background_update_timer();
+        for seconds in [5, 14_405, 28_805] {
+            assert_eq!(
+                timer.tick().await.duration_since(start),
+                Duration::from_secs(seconds)
+            );
+        }
+    }
+
+    #[test]
+    fn silent_checks_leave_pending_installers_and_manual_checks_alone() {
+        for phase in [
+            UpdatePhase::Downloading,
+            UpdatePhase::Downloaded,
+            UpdatePhase::Installing,
+            UpdatePhase::Checking,
+        ] {
+            assert!(!update_check_allowed(phase, true));
+        }
+        for phase in [
+            UpdatePhase::Idle,
+            UpdatePhase::Available,
+            UpdatePhase::UpToDate,
+            UpdatePhase::Error,
+        ] {
+            assert!(update_check_allowed(phase, true));
+        }
+        assert_eq!(UPDATE_INTERVAL, Duration::from_secs(14_400));
+    }
 }

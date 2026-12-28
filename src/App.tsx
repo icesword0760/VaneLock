@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { version as packageVersion } from "../package.json";
 import { Icon, Lamp, type IconName, type LampTone } from "./icons";
 import type {
   AppSnapshot,
@@ -23,10 +24,11 @@ type ModalKind =
   | { type: "clear"; drill: boolean }
   | { type: "offline_rescue" }
   | { type: "rebind" }
-  | { type: "hard_block" };
+  | { type: "hard_block" }
+  | { type: "uninstall_service" };
 
 const GITHUB_REPO_URL = "https://github.com/icesword0760/VaneLock";
-const APP_VERSION = "v0.3.0";
+const APP_VERSION = `v${packageVersion}`;
 
 function formatBytes(bytes: number): string {
   if (!bytes || bytes <= 0) return "0 B";
@@ -38,7 +40,7 @@ const drills = [
   [
     "run_drill_verify_firewall",
     "检查防火墙是否真已生效",
-    "去系统底层复查一遍，确认防裸连规则确实挂在系统里、没被系统吞掉（macOS 首次核验需输密码）。",
+    "去系统底层复查一遍，确认防裸连规则确实挂在系统里、没被系统吞掉。",
     "检查生效",
   ],
   [
@@ -113,6 +115,9 @@ export default function App() {
   const [updatePopoverOpen, setUpdatePopoverOpen] = useState(false);
   const [modal, setModal] = useState<ModalKind>(null);
   const modalRef = useRef<HTMLDivElement>(null);
+  const serviceCardRef = useRef<HTMLElement>(null);
+  const [focusServiceCard, setFocusServiceCard] = useState(false);
+  const serviceBusyRef = useRef(false);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
 
   // Pure-IP Risk Profiler state with in-flight + sequence guard (Codex P2-04 & NEW-P1-09)
@@ -308,6 +313,13 @@ export default function App() {
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [modal, updatePopoverOpen, ddOpen, activeTab, showResultsDetail]);
+
+  useEffect(() => {
+    if (activeTab !== "settings" || !focusServiceCard) return;
+    serviceCardRef.current?.scrollIntoView({ block: "center" });
+    serviceCardRef.current?.focus({ preventScroll: true });
+    setFocusServiceCard(false);
+  }, [activeTab, focusServiceCard]);
 
   const isLocked = Boolean(snap?.session);
   const isScanning = snap?.probeState === "scanning";
@@ -552,6 +564,29 @@ export default function App() {
       if (next.companyDns !== undefined) showToast("公司内网 DNS 已保存");
     } catch (e) {
       showToast(String(e));
+    }
+  };
+
+  const handleManageService = async (install: boolean) => {
+    if (busy || serviceBusyRef.current || isLocked) return;
+    if (!install && !["disabled", "read_only_preview"].includes(snap.firewallState)) {
+      showToast("请先关闭防裸连并清除残留规则，再卸载服务模式");
+      return;
+    }
+    serviceBusyRef.current = true;
+    setBusy(install ? "install_service" : "uninstall_service");
+    setModal(null);
+    try {
+      const updated = await invoke<AppSnapshot>("manage_service", { install });
+      acceptSnapshot(updated);
+      showToast(install
+        ? updated.serviceMode.state === "running" ? "服务模式已就绪" : updated.serviceMode.detail ?? "服务模式尚未就绪，请查看状态"
+        : "已卸载服务模式，恢复按需授权（默认）");
+    } catch (e) {
+      showToast(`服务模式操作失败：${String(e)}`);
+    } finally {
+      serviceBusyRef.current = false;
+      setBusy("");
     }
   };
 
@@ -852,6 +887,30 @@ export default function App() {
     guideText = "收到纯 IP 回显，但这次请求是否经过代理仍待确认。";
   }
 
+  const service = snap.serviceMode;
+  const serviceRunning = service.state === "running";
+  const serviceInstalled = service.state !== "not_installed";
+  const serviceUnavailable = serviceInstalled && !serviceRunning;
+  const rescueNotice = serviceUnavailable
+    ? "服务当前不可用。本次撤防会单独请求管理员授权，成功后可在设置中修复或卸载服务。"
+    : null;
+  const serviceTone: LampTone = serviceRunning ? "green" : serviceInstalled ? "amber" : "gray";
+  const serviceLabel = serviceRunning
+    ? `服务模式运行中${service.serviceVersion ? ` · v${service.serviceVersion.replace(/^v/, "")}` : ""}`
+    : service.state === "version_mismatch" ? "服务需更新"
+    : service.state === "offline" ? "服务未运行" : "按需授权（默认）";
+  const authorizationDetail = serviceRunning
+    ? "服务模式 · 每 15 秒实时核验内核"
+    : serviceInstalled
+      ? "服务当前不可用，尚未恢复持续内核核验，请更新或修复服务。"
+      : snap.os === "windows"
+        ? "按需授权：需以管理员身份启动 VaneLock 才能操作 WFP 防火墙。"
+        : "按需授权：锁定与解锁时请求管理员授权；后台持续监测 TUN 网卡身份，不重复读取内核规则。";
+  const openServiceSettings = () => {
+    setShowResultsDetail(false);
+    setActiveTab("settings");
+    setFocusServiceCard(true);
+  };
   const fwLabel = snap.firewallLabel;
   const fwTone: LampTone = { neutral: "gray", warning: "amber", danger: "red", success: "green" }[snap.firewallSeverity] as LampTone;
   const rescue = (
@@ -881,6 +940,9 @@ export default function App() {
     } else if (snap.rebindRequired) {
       centerMain = "网卡绑定已变化";
       centerSub = "请重新绑定当前 TUN";
+    } else if (isLocked && effectiveLevel === "hardcore") {
+      centerMain = serviceUnavailable ? "服务核验中断" : "防裸连保护异常";
+      centerSub = serviceUnavailable ? "可授权解锁后修复服务" : "请暂停联网并核验规则";
     }
   } else if (snap.drifted.length > 0) {
     // A loss of firewall verification must not hide an independently confirmed target drift.
@@ -905,8 +967,19 @@ export default function App() {
     pillCls = "sp-amber";
     pillIcon = "alertTriangle";
     pillTxt = fwLabel;
+  } else if (isLocked && effectiveLevel === "hardcore" && !snap.sessionVerified) {
+    guideCls = "gc-amber";
+    guideText = snap.firewallDetail;
+    leftStatusLamp = "amber";
+    leftStatusTxt = "保护待核验";
+    dialCls = "dial-locked-warn";
+    arcStroke = "#d99007";
+    pillCls = "sp-amber";
+    pillIcon = "alertTriangle";
+    pillTxt = fwLabel;
   } else if (snap.firewallState === "armed_verified") {
     guideText += ` ${snap.firewallDetail}`;
+    if (pillCls === "sp-green") pillTxt = fwLabel;
   }
   if (snap.networkState === "reconnecting" || snap.confirmingTargets.length > 0) {
     if (leftStatusLamp === "green") {
@@ -1146,7 +1219,7 @@ export default function App() {
                 <span>{snap.lockLevel === "hardcore" ? <Icon name="check" size={13} /> : null}</span>
                 <div className="dd-tip">
                   <strong>硬核策略 · 防裸连与目标止损</strong>
-                  请求管理员权限启用系统防火墙。网络抖动保持现有保护，确认异常后仅尝试关闭对应连接，客户端仍可重连。
+                  {serviceRunning ? "通过服务启用系统防火墙，无需重复授权。" : serviceUnavailable ? "请先在设置中修复或更新服务。" : snap.os === "windows" ? "请以管理员身份启动应用，或安装服务模式。" : "请求管理员权限启用系统防火墙。"}网络抖动保持现有保护，确认异常后仅尝试关闭对应连接，客户端仍可重连。
                 </div>
               </div>
               <div
@@ -1637,16 +1710,25 @@ export default function App() {
                   <strong>系统防裸连防火墙</strong>
                   <div className="trow-sub" style={{ marginTop: 2 }}>
                     底层驱动：{firewallInfo?.name ?? "读取中…"}
+                    <span className={`phase-pill sp-${serviceTone} service-drill-badge`}>{serviceRunning ? "服务模式" : serviceInstalled ? "服务模式待修复" : "按需授权"}</span>
                   </div>
                 </div>
                 <span className={`phase-pill sp-${fwTone}`}><Lamp tone={fwTone} size={8} /> {fwLabel}</span>
               </div>
               <div className="trow-sub">
-                {snap.firewallDetail}
-                {snap.firewallState === "disabled" && " 请先确认防火墙已开启，再按步骤演习。"}
+                {snap.firewallSeverity === "success"
+                  ? serviceRunning
+                    ? "内核规则和当前 TUN 绑定均已核验。"
+                    : "本次启用时已核验，当前 TUN 网卡身份一致。"
+                  : snap.firewallDetail}
+                {snap.firewallState === "disabled" && !isLocked && " 请先确认防火墙已开启，再按步骤演习。"}
                 {snap.firewallState === "armed_verified" && isLocked && " 第 3 步会同时解除本次锁定。"}
               </div>
-              {snap.firewallState === "disabled" && (
+              <div className="service-drill-mode">
+                <span className="trow-sub">{authorizationDetail}</span>
+                <button className="btn" onClick={openServiceSettings}>服务模式设置</button>
+              </div>
+              {snap.firewallState === "disabled" && !isLocked && !serviceUnavailable && (
                 <div className="drill-actions">
                   <button
                     className="btn btn-green"
@@ -1691,7 +1773,7 @@ export default function App() {
                       {busy === cmd ? "执行中…" : action}
                     </button>
                   </div>
-                  <div className="trow-sub">{help}</div>
+                  <div className="trow-sub">{help}{i === 0 && !serviceRunning && (serviceInstalled ? " 服务当前不可用，请先到设置更新或修复服务。" : snap.os === "windows" ? " 按需授权时请以管理员身份启动 VaneLock。" : " 按需授权时，本次手动核验会请求管理员授权。")}</div>
                   {r && <div className={`drill-result sp-${tone}`} role="status">
                     <strong>演习结果 · {resultNames[r.status]}</strong>　{r.message}
                     {r.details.map((line, j) => <div key={j}>{line}</div>)}
@@ -1889,6 +1971,26 @@ export default function App() {
             </div>
 
             <div className="sec-hd">3. 底层防裸连防火墙（硬核锁定时生效）</div>
+            <section className="sec-box drill-card service-mode-card" ref={serviceCardRef} tabIndex={-1} aria-label="防裸连授权模式（服务模式）">
+              <div className="drill-row service-mode-heading">
+                <strong>防裸连授权模式（服务模式）</strong>
+                <span className={`phase-pill sp-${serviceTone}`} role="status"><Lamp tone={serviceTone} size={8} />{serviceLabel}</span>
+              </div>
+              <p className="trow-sub"><strong>按需授权（默认）</strong>　不装常驻系统后台。{snap.os === "windows" ? "请以管理员身份启动 VaneLock 以操作防火墙，普通权限下只能查看有限信息。" : "锁定与解锁时按需请求管理员授权，后台持续监测 TUN 网卡身份，但不重复读取内核规则。"}</p>
+              <p className="trow-sub"><strong>服务模式（可选）</strong>　安装独立受限系统服务，只接受固定防裸连指令，不接受任意规则或命令。安装后锁定和解锁免重复授权，后台每 15 秒实时核验内核规则。解锁撤防后可一键卸载，回到按需授权。</p>
+              {service.detail && <p className={`service-mode-detail sp-${serviceTone}`}>{service.detail}</p>}
+              <div className="drill-actions">
+                {service.state !== "running" && <button className="btn" disabled={!!busy || isLocked} onClick={() => void handleManageService(true)}>
+                  {busy === "install_service" ? "正在处理…" : service.state === "version_mismatch" ? "更新服务模式" : service.state === "offline" ? "修复 / 重装服务" : "安装服务模式"}
+                </button>}
+                {serviceInstalled && <button className="btn" disabled={!!busy || isLocked || hasResidualFirewall} onClick={() => setModal({ type: "uninstall_service" })}>
+                  {busy === "uninstall_service" ? "正在卸载…" : "卸载服务模式"}
+                </button>}
+              </div>
+              {isLocked ? <p className="trow-sub">锁定期间不可变更服务模式，请先解锁。{effectiveLevel === "hardcore" && rescueNotice}</p>
+                : serviceInstalled && hasResidualFirewall ? <p className="trow-sub">仍有防裸连保护或残留规则，请先关闭保护并清除规则，再卸载服务模式。可先更新或修复服务。</p>
+                : <p className="trow-sub">安装、更新、修复或卸载服务时需要管理员授权。</p>}
+            </section>
             <div className="sec-box">
               <div className="trow">
                 <div>
@@ -2175,10 +2277,20 @@ export default function App() {
       {modal && (
         <div className="modal-mask" onClick={() => setModal(null)}>
           <div className="modal-box" ref={modalRef} role="dialog" aria-modal="true" aria-label="操作确认" tabIndex={-1} onClick={(e) => e.stopPropagation()} onKeyDown={(e) => { if (e.key === "Escape") setModal(null); }}>
+            {modal.type === "uninstall_service" && (
+              <>
+                <div className="modal-title">卸载服务模式？</div>
+                <div className="modal-body">卸载后恢复「按需授权（默认）」，不再有常驻系统服务与每 15 秒内核规则核验。<p>{snap.os === "windows" ? "此后请以管理员身份启动 VaneLock，普通权限下只能查看有限信息。" : "此后锁定与解锁时会按需请求管理员授权。后台持续监测 TUN 网卡身份，但不重复读取内核规则。"}</p></div>
+                <div className="modal-actions">
+                  <button className="btn" onClick={() => setModal(null)}>取消</button>
+                  <button className="btn" disabled={!!busy || isLocked || hasResidualFirewall} onClick={() => void handleManageService(false)}>确认卸载并恢复按需授权</button>
+                </div>
+              </>
+            )}
             {modal.type === "rebind" && (
               <>
                 <div className="modal-title modal-title-amber">重新绑定当前 Clash TUN？</div>
-                <div className="modal-body">{snap.firewallDetail}<p>这一步会请求管理员授权，更新保护规则。更新失败时保留已有防线，完成后请重新检测出口。</p></div>
+                <div className="modal-body">{snap.firewallDetail}<p>{serviceRunning ? "这一步由服务更新保护规则。" : serviceInstalled ? "服务当前不可用，请先更新或修复服务，再重新绑定。" : snap.os === "windows" ? "请以管理员身份启动 VaneLock 后更新保护规则。" : "这一步会请求管理员授权，更新保护规则。"}更新失败时保留已有防线，完成后请重新检测出口。</p></div>
                 <div className="modal-actions">
                   <button className="btn" onClick={() => setModal(null)}>取消</button>
                   <button className="btn btn-amber" disabled={!!busy} onClick={() => void runFirewall("rebind_firewall")}>确认重新绑定</button>
@@ -2224,6 +2336,7 @@ export default function App() {
                   <span>确认解锁当前监控会话？</span>
                 </div>
                 <div className="modal-body">
+                  {effectiveLevel === "hardcore" && rescueNotice && <p>{rescueNotice}</p>}
                   {effectiveLevel === "hardcore" && (
                     <p style={{ marginTop: 0, marginBottom: 8 }}>
                       解锁会同时关闭系统防裸连防火墙（不会改动 Clash，Clash 正常开着时仍照常走代理）。关闭后不再有意外断线兜底，如稍后要关/重启 Clash 或切节点，请先退出敏感应用。
@@ -2253,7 +2366,7 @@ export default function App() {
                     onClick={handleConfirmUnlock}
                   >
                     <Icon name="unlock" size={13} />
-                    <span>确认解锁</span>
+                    <span>{effectiveLevel === "hardcore" && rescueNotice ? "授权撤防并解锁" : "确认解锁"}</span>
                   </button>
                 </div>
               </>
@@ -2263,6 +2376,7 @@ export default function App() {
               <>
                 <div className="modal-title modal-title-red">确认关闭防裸连防火墙并解锁？</div>
                 <div className="modal-body">
+                  {rescueNotice && <p>{rescueNotice}</p>}
                   <p style={{ marginTop: 0, marginBottom: 8 }}>
                     仅清除 VaneLock 写入的系统规则并解除锁定，<strong>不会改动 Clash 配置</strong>。撤防后请自行确认 Clash 的 TUN 和分流规则，当前出口是否安全仍需复核。
                   </p>

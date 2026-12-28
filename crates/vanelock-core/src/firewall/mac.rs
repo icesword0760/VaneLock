@@ -12,6 +12,8 @@ const DIR: &str = "/Library/Application Support/VaneLock/pf";
 const PLIST: &str = "/Library/LaunchDaemons/com.vanelock.pf.plist";
 const SCRIPT: &str = include_str!("pf.sh");
 pub struct MacPfFirewallDriver;
+static LAST_PF_PERMISSION_DENIED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 fn elevated(action: &'static str, keep: bool, rules: &str) -> Result<String> {
     // Re-read the open, unlinked descriptor and check its contents before elevation.
@@ -44,14 +46,23 @@ fn elevated(action: &'static str, keep: bool, rules: &str) -> Result<String> {
         )
         .replace("@RULES@", rules.trim_end())
         .replace("@MANAGER@", &manager);
-    let command = format!(
-        r#"on run argv
+    let out = if unsafe { libc::geteuid() } == 0 {
+        // The service executes only the fixed embedded program, never an installed script.
+        Command::new("/bin/sh")
+            .env_clear()
+            .env("LC_ALL", "C")
+            .args(["-c", &body, "vanelock", action, policy])
+            .output()?
+    } else {
+        let command = format!(
+            r#"on run argv
 return do shell script "/bin/sh -c " & quoted form of (item 1 of argv) & " vanelock {action} {policy}" with administrator privileges
 end run"#
-    );
-    let out = Command::new("/usr/bin/osascript")
-        .args(["-e", &command, &body])
-        .output()?;
+        );
+        Command::new("/usr/bin/osascript")
+            .args(["-e", &command, &body])
+            .output()?
+    };
     ensure!(
         out.status.success(),
         "PF 授权取消或执行失败：{}",
@@ -59,10 +70,46 @@ end run"#
     );
     Ok(String::from_utf8(out.stdout)?.replace('\r', "\n"))
 }
+#[derive(Debug)]
+struct PfReadError {
+    permission_denied: bool,
+    detail: String,
+}
+impl std::fmt::Display for PfReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "无法读取 PF 内核状态：{}", self.detail)
+    }
+}
+impl std::error::Error for PfReadError {}
+fn permission_denied(stderr: &str) -> bool {
+    let text = stderr.to_ascii_lowercase();
+    text.lines().any(|line| {
+        line.contains("/dev/pf")
+            && (line.contains("permission denied") || line.contains("operation not permitted"))
+    })
+}
 fn pf(args: &[&str]) -> Result<String> {
-    let out = Command::new("/sbin/pfctl").args(args).output()?;
-    ensure!(out.status.success(), "无法读取 PF 内核状态");
+    use std::sync::atomic::Ordering;
+    LAST_PF_PERMISSION_DENIED.store(false, Ordering::Relaxed);
+    let out = Command::new("/sbin/pfctl")
+        .env("LC_ALL", "C")
+        .args(args)
+        .output()?;
+    if !out.status.success() {
+        let detail = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        LAST_PF_PERMISSION_DENIED.store(permission_denied(&detail), Ordering::Relaxed);
+        return Err(PfReadError {
+            permission_denied: permission_denied(&detail),
+            detail,
+        }
+        .into());
+    }
     Ok(String::from_utf8(out.stdout)?)
+}
+fn is_permission_denied(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<PfReadError>()
+        .is_some_and(|error| error.permission_denied)
 }
 fn read(name: &str) -> Result<String> {
     Ok(fs::read_to_string(Path::new(DIR).join(name))?
@@ -76,7 +123,18 @@ fn mode() -> Result<FirewallState> {
         _ => bail!("未知 PF 状态"),
     }
 }
+fn stateless_policy(rules: &str) -> bool {
+    let mut seen_pass = false;
+    for line in rules.lines().filter(|line| line.starts_with("pass ")) {
+        seen_pass = true;
+        if !line.contains(" no state") || line.contains(" flags S/SA") {
+            return false;
+        }
+    }
+    seen_pass
+}
 fn kernel() -> Result<String> {
+    ensure!(records_intact(), "PF 保护记录不完整或不属于本次启动");
     if mode()? == FirewallState::ArmedVerified {
         ensure!(
             binding_identity_matches(),
@@ -87,7 +145,7 @@ fn kernel() -> Result<String> {
     ensure!(
         pf(&["-s", "info"])?.contains("Status: Enabled")
             && pf(&["-sr"])?.contains("anchor \"com.vanelock\"")
-            && !rules.trim().is_empty()
+            && stateless_policy(&rules)
             && rules.trim() == read("kernel.rules")?,
         "PF 规则不匹配"
     );
@@ -103,18 +161,8 @@ impl MacPfFirewallDriver {
             );
         }
         let keep = c.prefs.reboot_policy == RebootPolicy::KeepProtect;
-        if keep {
-            let desktop =
-                std::path::PathBuf::from(std::env::var_os("HOME").context("无法定位桌面")?)
-                    .join("Desktop");
-            let tmp = desktop.join(uuid::Uuid::new_v4().to_string());
-            let mut file = fs::OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .mode(0o600)
-                .open(&tmp)?;
-            file.write_all(self.offline_rescue_commands().join("\n").as_bytes())?;
-            fs::rename(tmp, desktop.join("VaneLock-断网急救.txt"))?;
+        if keep && unsafe { libc::geteuid() } != 0 {
+            write_rescue_file()?;
         }
         elevated(if hard { "hard_blocked" } else { "armed" }, keep, &rules)?;
         if !hard {
@@ -137,48 +185,72 @@ impl FirewallDriver for MacPfFirewallDriver {
     fn inspect_status(&self) -> FirewallState {
         let dir = Path::new(DIR);
         if !dir.join("mode.state").exists() {
-            if Path::new(PLIST).exists()
-                || dir.join("pf.token").exists()
-                || pf(&["-a", "com.vanelock", "-sr"]).is_ok_and(|r| !r.trim().is_empty())
-            {
+            if has_local_records() {
                 return FirewallState::RecoveryFailed;
             }
-            return FirewallState::Disabled;
+            return match (pf(&["-a", "com.vanelock", "-sr"]), pf(&["-sr"])) {
+                (Ok(rules), Ok(main))
+                    if rules.trim().is_empty() && !main.contains("anchor \"com.vanelock\"") =>
+                {
+                    FirewallState::Disabled
+                }
+                (Err(anchor), Err(main))
+                    if is_permission_denied(&anchor) && is_permission_denied(&main) =>
+                {
+                    FirewallState::Disabled
+                }
+                _ => FirewallState::RecoveryFailed,
+            };
+        }
+        if mode().is_err() {
+            return FirewallState::RecoveryFailed;
         }
         let boot = current_boot_id();
         let saved_boot = read("boot.id").ok();
-        let boot_matches = boot
-            .as_deref()
-            .zip(saved_boot.as_deref())
-            .is_some_and(|(current, saved)| current == saved);
-        if !boot_matches {
-            let confirmed_new_boot = boot
-                .as_deref()
-                .zip(saved_boot.as_deref())
-                .is_some_and(|(current, saved)| !saved.is_empty() && current != saved);
-            if confirmed_new_boot
-                && !Path::new(PLIST).exists()
-                && !pf(&["-a", "com.vanelock", "-sr"]).is_ok_and(|r| !r.trim().is_empty())
+        if boot.as_deref().is_none_or(str::is_empty)
+            || saved_boot.as_deref().is_none_or(str::is_empty)
+        {
+            return FirewallState::RecoveryFailed;
+        }
+        if !binding_boot_matches(saved_boot.as_deref(), boot.as_deref()) {
+            if !Path::new(PLIST).exists()
+                && pf(&["-a", "com.vanelock", "-sr"]).is_ok_and(|rules| rules.trim().is_empty())
+                && pf(&["-sr"]).is_ok_and(|main| !main.contains("anchor \"com.vanelock\""))
             {
                 return FirewallState::Disabled;
             }
             return residual_status(read("mode.state").ok().as_deref());
         }
-        if mode().ok() == Some(FirewallState::ArmedVerified)
-            && (read("tun.index").is_err()
-                || !binding_boot_matches(read("binding.boot.id").ok().as_deref(), boot.as_deref()))
-        {
+        if mode().is_err() || !records_intact() {
+            return FirewallState::RecoveryFailed;
+        }
+        if mode().ok() == Some(FirewallState::ArmedVerified) && !binding_identity_matches() {
             return FirewallState::ResidualArmed;
         }
         match kernel() {
             Ok(_) => mode().unwrap_or(FirewallState::RecoveryFailed),
-            Err(_) if pf(&["-s", "info"]).is_err() => {
+            Err(error) if is_permission_denied(&error) => {
                 residual_status(read("mode.state").ok().as_deref())
             }
             Err(_) => FirewallState::RecoveryFailed,
         }
     }
+    fn verification_unavailable(&self) -> bool {
+        mode().ok() == Some(FirewallState::ArmedVerified)
+            && records_intact()
+            && binding_identity_matches()
+            && LAST_PF_PERMISSION_DENIED.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    fn binding_identity(&self) -> Option<u32> {
+        if !records_intact() || !binding_identity_matches() {
+            return None;
+        }
+        read("tun.index").ok()?.parse().ok()
+    }
     fn bound_tun_device(&self) -> Option<String> {
+        if !records_intact() {
+            return None;
+        }
         let current_boot = current_boot_id()?;
         if !binding_boot_matches(read("binding.boot.id").ok().as_deref(), Some(&current_boot)) {
             return None;
@@ -214,7 +286,13 @@ impl FirewallDriver for MacPfFirewallDriver {
         Ok((mode()?, summary))
     }
     fn verify_kernel_rules(&self) -> Result<String> {
-        let rules = kernel().or_else(|_| elevated("verify", false, ""))?;
+        ensure!(records_intact(), "PF 保护记录不完整或不属于本次启动");
+        let rules = match kernel() {
+            Err(e) if is_permission_denied(&e) && unsafe { libc::geteuid() } != 0 => {
+                elevated("verify", false, "")?
+            }
+            result => result?,
+        };
         ensure!(!rules.trim().is_empty(), "PF 未加载规则");
         if mode()? == FirewallState::ArmedVerified {
             ensure!(
@@ -228,16 +306,8 @@ impl FirewallDriver for MacPfFirewallDriver {
             "关闭"
         };
         let config = read("vanelock.anchor.conf")?;
-        let dns = config
-            .lines()
-            .find(|l| l.ends_with(" port 53"))
-            .and_then(|l| l.split(" to ").nth(1))
-            .unwrap_or("无");
-        let tun = config
-            .lines()
-            .find(|l| l.starts_with("pass quick on utun"))
-            .and_then(|l| l.split_whitespace().nth(3))
-            .unwrap_or("关闭");
+        let dns = company_dns_summary(&config);
+        let tun = parse_bound_tun(&config).unwrap_or_else(|| "关闭".to_owned());
         Ok(format!(
             "com.vanelock · TUN {tun} · LAN {lan} · DNS 例外 {dns}\n{rules}"
         ))
@@ -252,6 +322,133 @@ impl FirewallDriver for MacPfFirewallDriver {
     }
 }
 
+pub(crate) fn write_rescue_file() -> Result<()> {
+    ensure!(
+        unsafe { libc::geteuid() } != 0,
+        "急救文件必须由当前桌面用户写入"
+    );
+    let desktop =
+        std::path::PathBuf::from(std::env::var_os("HOME").context("无法定位桌面")?).join("Desktop");
+    let tmp = desktop.join(uuid::Uuid::new_v4().to_string());
+    let result = (|| -> Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        file.write_all(
+            MacPfFirewallDriver
+                .offline_rescue_commands()
+                .join("\n")
+                .as_bytes(),
+        )?;
+        fs::rename(&tmp, desktop.join("VaneLock-断网急救.txt"))?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
+}
+fn has_local_records() -> bool {
+    Path::new(PLIST).symlink_metadata().is_ok()
+        || [
+            "mode.state",
+            "pf.token",
+            "boot.id",
+            "binding.boot.id",
+            "tun.index",
+            "kernel.rules",
+            "vanelock.anchor.conf",
+            "pf.wrapper.conf",
+            "manage.sh",
+        ]
+        .iter()
+        .any(|name| Path::new(DIR).join(name).symlink_metadata().is_ok())
+}
+pub(crate) fn service_can_uninstall() -> Result<()> {
+    ensure!(
+        unsafe { libc::geteuid() } == 0,
+        "服务卸载检查需要管理员权限"
+    );
+    ensure!(!has_local_records(), "保护记录仍存在，请先解锁并撤防");
+    ensure!(
+        pf(&["-a", "com.vanelock", "-sr"])?.trim().is_empty(),
+        "PF 保护规则仍存在"
+    );
+    ensure!(
+        !pf(&["-sr"])?.contains("anchor \"com.vanelock\""),
+        "PF 保护入口仍存在"
+    );
+    Ok(())
+}
+fn records_intact() -> bool {
+    records_intact_with(current_boot_id().as_deref(), |name| {
+        if name == "pf.token" && unsafe { libc::geteuid() } != 0 {
+            // The PF reference token is deliberately root-only (0600).
+            // Ordinary users may validate its presence, never read its contents.
+            use std::os::unix::fs::MetadataExt;
+            let meta = Path::new(DIR).join(name).symlink_metadata().ok()?;
+            return (meta.is_file()
+                && meta.uid() == 0
+                && meta.mode() & 0o777 == 0o600
+                && meta.len() > 0)
+                .then(|| "1".to_owned());
+        }
+        read(name).ok()
+    })
+}
+fn records_intact_with(current_boot: Option<&str>, get: impl Fn(&str) -> Option<String>) -> bool {
+    let Some(mode) = get("mode.state") else {
+        return false;
+    };
+    if !["armed", "hard_blocked"].contains(&mode.as_str())
+        || !binding_boot_matches(get("boot.id").as_deref(), current_boot)
+    {
+        return false;
+    }
+    if !get("pf.token").is_some_and(|s| {
+        !s.is_empty()
+            && s.bytes().all(|b| b.is_ascii_digit())
+            && s.parse::<u64>().is_ok_and(|v| v > 0)
+    }) {
+        return false;
+    }
+    if ![
+        "kernel.rules",
+        "vanelock.anchor.conf",
+        "pf.wrapper.conf",
+        "manage.sh",
+    ]
+    .iter()
+    .all(|name| get(name).is_some_and(|s| !s.trim().is_empty()))
+    {
+        return false;
+    }
+    if mode == "armed" {
+        return binding_boot_matches(get("binding.boot.id").as_deref(), current_boot)
+            && get("tun.index").is_some_and(|s| s.parse::<u32>().is_ok_and(|v| v > 0))
+            && get("vanelock.anchor.conf")
+                .and_then(|s| parse_bound_tun(&s))
+                .is_some();
+    }
+    true
+}
+fn company_dns_summary(config: &str) -> String {
+    config
+        .lines()
+        .find_map(|line| {
+            let words: Vec<_> = line.split_whitespace().collect();
+            if !line.starts_with("pass out quick inet proto ") {
+                return None;
+            }
+            let to = words.iter().position(|word| *word == "to")?;
+            let ip = words.get(to + 1)?.parse::<std::net::Ipv4Addr>().ok()?;
+            (words.get(to + 2..to + 4)? == ["port", "53"]).then(|| ip.to_string())
+        })
+        .unwrap_or_else(|| "无".to_owned())
+}
+
 fn residual_status(mode: Option<&str>) -> FirewallState {
     match mode {
         Some("hard_blocked") => FirewallState::ResidualHardBlocked,
@@ -264,7 +461,7 @@ fn parse_bound_tun(config: &str) -> Option<String> {
         .lines()
         .filter_map(|line| {
             let words: Vec<_> = line.split_whitespace().collect();
-            if words.len() == 5
+            if (words.len() == 5 || (words.len() == 7 && words[5..] == ["no", "state"]))
                 && words[..3] == ["pass", "quick", "on"]
                 && words[4] == "all"
                 && words[3]
@@ -286,6 +483,17 @@ fn parse_bound_tun(config: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_saved_stateful_policy_is_not_proof_of_stateless_protection() {
+        assert!(stateless_policy("pass quick on lo0 all no state"));
+        assert!(!stateless_policy(
+            "pass quick on lo0 all no state\npass out quick proto tcp all flags S/SA keep state"
+        ));
+        assert!(!stateless_policy(
+            "pass quick on lo0 all flags S/SA no state"
+        ));
+        assert!(!stateless_policy(""));
+    }
     #[test]
     fn residual_hard_block_is_red_but_never_kernel_verified() {
         assert_eq!(
@@ -377,13 +585,25 @@ mod binding_tests {
 }
 
 fn current_boot_id() -> Option<String> {
-    Command::new("/usr/sbin/sysctl")
+    // A process cannot survive a reboot. Reuse its successful boot query instead
+    // of spawning sysctl repeatedly for every UI observation and binding check.
+    static BOOT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    if let Some(boot) = BOOT.get() {
+        return Some(boot.clone());
+    }
+    let out = Command::new("/usr/sbin/sysctl")
         .args(["-n", "kern.bootsessionuuid"])
         .output()
-        .ok()
-        .filter(|output| output.status.success())
-        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
-        .filter(|value| !value.is_empty())
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let boot = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    if boot.is_empty() {
+        return None;
+    }
+    let _ = BOOT.set(boot.clone());
+    Some(boot)
 }
 
 fn binding_boot_matches(recorded: Option<&str>, current: Option<&str>) -> bool {
@@ -400,5 +620,99 @@ mod boot_binding_tests {
         assert!(!binding_boot_matches(Some("boot-a"), Some("boot-b")));
         assert!(!binding_boot_matches(None, Some("boot-b")));
         assert!(!binding_boot_matches(Some("boot-a"), None));
+    }
+}
+
+#[cfg(test)]
+mod validation_tests {
+    use super::*;
+    #[test]
+    fn only_explicit_dev_pf_denial_is_temporarily_unavailable() {
+        assert!(permission_denied("pfctl: /dev/pf: Permission denied"));
+        assert!(permission_denied("pfctl: /dev/pf: Operation not permitted"));
+        assert!(!permission_denied(
+            "pfctl: DIOCGETSTATUS: Device not configured"
+        ));
+        assert!(!permission_denied("pfctl: syntax error"));
+        assert!(!permission_denied("pfctl: /dev/pf: Input/output error"));
+        assert!(!permission_denied("pfctl: config: Permission denied"));
+    }
+    #[test]
+    fn parser_and_dns_summary_accept_legacy_and_stateless_source() {
+        for suffix in ["", " no state"] {
+            assert_eq!(
+                parse_bound_tun(&format!("pass quick on utun42 all{suffix}")),
+                Some("utun42".into())
+            );
+            assert_eq!(
+                company_dns_summary(&format!(
+                    "pass out quick inet proto {{ tcp, udp }} to 198.51.100.53 port 53{suffix}"
+                )),
+                "198.51.100.53"
+            );
+        }
+        for bad in [
+            "pass quick on utun42 all keep state",
+            "pass quick on utun42 all no state trailing",
+            "pass quick on utun42 all no state\npass quick on utun7 all",
+        ] {
+            assert_eq!(parse_bound_tun(bad), None);
+        }
+        assert_eq!(
+            company_dns_summary("pass out quick inet proto udp to 224.0.0.251 port 5353 no state"),
+            "无"
+        );
+    }
+}
+
+#[cfg(test)]
+mod record_tests {
+    use super::*;
+    #[test]
+    fn permission_fallback_requires_complete_current_boot_records() {
+        let records = std::collections::BTreeMap::from([
+            ("mode.state", "armed"),
+            ("boot.id", "boot-a"),
+            ("binding.boot.id", "boot-a"),
+            ("tun.index", "42"),
+            ("pf.token", "123"),
+            ("kernel.rules", "compiled snapshot"),
+            ("vanelock.anchor.conf", "pass quick on utun42 all no state"),
+            ("pf.wrapper.conf", "wrapper"),
+            ("manage.sh", "manager"),
+        ]);
+        assert!(records_intact_with(Some("boot-a"), |key| records
+            .get(key)
+            .map(|s| s.to_string())));
+        assert!(!records_intact_with(Some("boot-b"), |key| records
+            .get(key)
+            .map(|s| s.to_string())));
+        for missing in records.keys() {
+            assert!(
+                !records_intact_with(Some("boot-a"), |key| if key == *missing {
+                    None
+                } else {
+                    records.get(key).map(|s| s.to_string())
+                }),
+                "{missing}"
+            );
+        }
+        for (key, bad) in [
+            ("mode.state", "unknown"),
+            ("tun.index", "0"),
+            ("tun.index", "invalid"),
+            ("pf.token", "invalid"),
+            ("binding.boot.id", "boot-b"),
+            ("kernel.rules", ""),
+        ] {
+            assert!(
+                !records_intact_with(Some("boot-a"), |name| if name == key {
+                    Some(bad.into())
+                } else {
+                    records.get(name).map(|s| s.to_string())
+                }),
+                "{key}={bad}"
+            );
+        }
     }
 }

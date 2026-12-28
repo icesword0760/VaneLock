@@ -16,11 +16,58 @@ const FIREWALL_REFRESH: Duration = Duration::from_secs(15);
 #[derive(Default)]
 pub(super) struct DriftAlerts {
     pub revision: u64,
+    firewall_incident: Option<(String, &'static str)>,
     session: Option<String>,
     signatures: BTreeMap<String, (DriftKind, String)>,
 }
 
 impl DriftAlerts {
+    pub fn new_firewall_incident(&mut self, snap: &AppSnapshot) -> Option<&'static str> {
+        use vanelock_core::models::FirewallState;
+        use vanelock_core::service_protocol::ServiceState;
+        let current = snap
+            .session
+            .as_ref()
+            .filter(|session| {
+                session.level == LockLevel::Hardcore
+                    && snap.firewall_severity == "danger"
+                    && !matches!(
+                        snap.firewall_state,
+                        FirewallState::HardBlocked | FirewallState::ResidualHardBlocked
+                    )
+            })
+            .map(|session| {
+                let message = match snap.service_mode.state {
+                    ServiceState::Offline => {
+                        "服务未运行，无法核验防裸连规则。请暂停联网并检查 VaneLock。"
+                    }
+                    ServiceState::VersionMismatch => {
+                        "服务版本不匹配，无法继续核验。请暂停联网并更新 VaneLock 服务。"
+                    }
+                    _ if snap.firewall_state == FirewallState::Disabled => {
+                        "防裸连规则已被清除，请暂停联网并重新锁定。"
+                    }
+                    _ if snap.rebind_required => {
+                        "防火墙网卡身份已变化，请暂停联网并重新绑定当前 TUN。"
+                    }
+                    _ => "防裸连规则核验失败，请暂停联网并打开 VaneLock 检查。",
+                };
+                (session.session_id.clone(), message)
+            });
+        self.update_firewall_incident(current)
+    }
+
+    fn update_firewall_incident(
+        &mut self,
+        current: Option<(String, &'static str)>,
+    ) -> Option<&'static str> {
+        if self.firewall_incident == current {
+            return None;
+        }
+        self.firewall_incident = current;
+        self.firewall_incident.as_ref().map(|(_, message)| *message)
+    }
+
     pub fn update<'a>(&mut self, snap: &'a AppSnapshot) -> Vec<&'a DriftItem> {
         self.revision = snap.snapshot_revision;
         let Some(session) = &snap.session else {
@@ -126,12 +173,27 @@ pub(super) fn spawn_local_clash_watcher(
     profiler: Arc<IpRiskProfiler>,
     handle_slot: Arc<Mutex<Option<tauri::async_runtime::JoinHandle<()>>>>,
 ) {
+    // Slow topology samples and the unlocked 10-second cadence must not defer
+    // the next kernel check. Network changes still trigger an extra observation.
+    let fw_app = app.clone();
+    let fw_engine = Arc::clone(&engine);
+    tauri::async_runtime::spawn(async move {
+        let first = tokio::time::Instant::now() + FIREWALL_REFRESH;
+        let mut timer = tokio::time::interval_at(first, FIREWALL_REFRESH);
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            timer.tick().await;
+            let mut eng = fw_engine.lock().await;
+            if tokio::task::block_in_place(|| eng.refresh_firewall()) {
+                emit_snapshot(&fw_app, &eng.snapshot());
+            }
+        }
+    });
     tauri::async_runtime::spawn(async move {
         let mut local = LocalTopologyWatcher::new();
         let mut last_key: Option<LocalKey> = None;
         let mut last_sample = None;
         let mut last_wall = SystemTime::now();
-        let mut last_firewall = Instant::now();
         let mut last_scan = Instant::now();
         let mut ticker = tokio::time::interval(Duration::from_secs(1));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -170,13 +232,7 @@ pub(super) fn spawn_local_clash_watcher(
                     });
                 if changed {
                     eng.bump_network_generation();
-                }
-                let refresh = changed || last_firewall.elapsed() >= FIREWALL_REFRESH;
-                let fw_changed = refresh && tokio::task::block_in_place(|| eng.refresh_firewall());
-                if refresh {
-                    last_firewall = Instant::now();
-                }
-                if changed || fw_changed {
+                    tokio::task::block_in_place(|| eng.refresh_firewall());
                     emit_snapshot(&app, &eng.snapshot());
                 }
                 if !changed && eng.is_locked() && key.safe_route() && !eng.observing_topology() {
@@ -349,6 +405,24 @@ mod tests {
             ipv6: AuditTriState::Pass,
             ipv6_detail: String::new(),
         }
+    }
+
+    #[test]
+    fn a_confirmed_clear_after_service_loss_is_a_new_alert() {
+        let mut alerts = DriftAlerts::default();
+        for (message, expected) in [
+            ("offline", true),
+            ("offline", false),
+            ("cleared", true),
+            ("cleared", false),
+        ] {
+            let alert = alerts.update_firewall_incident(Some(("lock".into(), message)));
+            assert_eq!(alert.is_some(), expected);
+        }
+        assert!(alerts.update_firewall_incident(None).is_none());
+        assert!(alerts
+            .update_firewall_incident(Some(("lock".into(), "cleared")))
+            .is_some());
     }
 
     #[test]

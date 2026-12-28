@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.3.1)"
+        description: "Release tag (e.g. v0.4.0)"
         required: true
-        default: "v0.3.1"
+        default: "v0.4.0"
 
 permissions:
   contents: write
@@ -47,10 +47,16 @@ jobs:
         run: cargo test --workspace
 
       - name: Build macOS Apple Silicon (.dmg)
-        run: pnpm tauri build --bundles dmg --target aarch64-apple-darwin
+        run: pnpm tauri build --bundles app,dmg --target aarch64-apple-darwin
+
+      - name: Verify Apple Silicon DMG sidecar
+        run: node scripts/verify-macos-sidecar.mjs aarch64-apple-darwin
 
       - name: Build macOS Intel (.dmg)
-        run: pnpm tauri build --bundles dmg --target x86_64-apple-darwin
+        run: pnpm tauri build --bundles app,dmg --target x86_64-apple-darwin
+
+      - name: Verify Intel DMG sidecar
+        run: node scripts/verify-macos-sidecar.mjs x86_64-apple-darwin
 
       - name: Upload macOS DMG artifacts
         uses: actions/upload-artifact@v4
@@ -93,15 +99,19 @@ jobs:
         run: cargo test --workspace
 
       - name: Build Windows installers (.exe + .msi)
-        run: pnpm tauri build --bundles nsis,msi
+        run: pnpm tauri build --bundles nsis,msi --target x86_64-pc-windows-msvc
+
+      - name: Verify Windows installer sidecars without installing
+        shell: powershell
+        run: ./scripts/verify-windows-sidecar.ps1
 
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
         with:
           name: vanelock-windows-x64
           path: |
-            target/release/bundle/nsis/*.exe
-            target/release/bundle/msi/*.msi
+            target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
+            target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi
           if-no-files-found: error
 
   publish:
@@ -172,10 +182,10 @@ jobs:
               "releaseDate": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
               "releasePageUrl": f"https://github.com/{repo}/releases/tag/{tag}",
               "notes": [
-                  "修复 Chrome 后台 googleapis.com 连接误判为 Antigravity 多出口、导致无法锁定或误报漂移的问题",
-                  "修复 macOS/Windows 下 Antigravity（language_server）、CodexCLI 与 Claude Helper 的进程识别与硬核单连接精准止损",
-                  "出口分叉或冲突提示明确展示具体进程、域名与节点，并修复圆盘兜底文案误报「暂无活跃流量」",
-                  "优化纯路由目标锁定后短暂空闲时的稳定性，以及未锁定时忽略无关策略组自动测速切换",
+                  "修复 macOS pf 放行规则缺少 no state 导致一锁定就卡断已有连接与 Clash 上游隧道的问题",
+                  "新增可选「服务模式（Service Mode）」（支持 macOS 与 Windows）：一键安装/卸载，锁定解锁免输密码并每 15 秒实时核验系统内核规则",
+                  "修复按需授权模式下锁定 15ms 后误变黄的问题，清晰区分「防裸连已启用（按需授权）」与「防裸连规则已核验（服务模式）」",
+                  "新增每 4 小时后台静默检查更新（启动 5 秒后首次检查，后续自动定时巡检）",
               ],
               "targets": targets,
           }
@@ -191,10 +201,11 @@ jobs:
           开源本地代理健康监控与底层防裸连工具（**Proxy Health & Kill-Switch**），支持 **macOS（Apple Silicon & Intel）** 与 **Windows（x64）**。
 
           ### 本次更新
-          - **修复共享 Google 域名误伤**：`googleapis.com` 宽泛后缀仅归属 Antigravity 自身进程/应用包，Chrome 后台安全浏览与自动填充流量不再导致无法锁定或误报漂移（Antigravity 专属主域名仍全量监控）。
-          - **补齐双端进程识别与精准断流**：支持 macOS/Windows 下的 `Antigravity`（`language_server` / `language_server_windows_x64.exe`）、`CodexCLI.app`、`Codex` 变体包与 `Claude Helper` 子进程，硬核模式下漂移止损真正生效。
-          - **冲突来源一目了然**：锁定前或监控中发现分叉连接时，直接提示具体进程、域名与偏离节点；修复全部体检通过但被分叉拦截时圆盘误显「暂无活跃流量」的文案问题（改为「出口待复核」）。
-          - **减少无谓变黄打扰**：纯路由守卫目标在锁定后短暂空闲、且 Clash 规则/模式/基线策略组均未变化时保持绿灯继续监听；未锁定时同样忽略无关策略组（如 `url-test`）自动测速切节点，不再反复作废刚跑完的体检。
+          - **修复 macOS 一锁定就断网的底层 `pf` 问题**：所有 `pf` 放行规则显式加入 `no state`，消除系统自动注入 `flags S/SA keep state` 导致的已有 TCP 长连接与 Clash 上游代理隧道静默丢包卡死问题，同步升级内核规则核验。
+          - **新增可选「服务模式（Service Mode）」（macOS & Windows 双端支持）**：
+            - **默认按需授权（模式 A）**：不安装常驻系统后台；修复锁定后 15ms 误变黄的问题，本会话刚安装且 TUN 网卡身份完好时诚实显示 `防裸连已启用`，冷启动历史遗留照旧黄灯提醒。
+            - **可选服务模式（模式 B）**：在「设置 → 底层防裸连防火墙」中一键安装或卸载独立受限系统服务 `vanelock-service`（规则模板写死在服务端，仅接受 5 种固定结构化指令 + 进程路径/UID/随机凭据/版本多层校验）。安装后锁定、解锁、重绑与核验免重复输密码，后台每 15 秒实时核验内核规则，外部手动清除规则立刻红灯告警。
+          - **常驻自动更新检查**：应用启动 5 秒后首次静默检查更新，此后每 4 小时后台自动静默巡检新版本。
 
           ### 安装包说明
           - **macOS Apple Silicon (M1–M4)**：`*_aarch64.dmg`

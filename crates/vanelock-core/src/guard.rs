@@ -4,6 +4,7 @@ pub use drift::CloseCandidate;
 use std::time::{Duration, Instant};
 
 use crate::firewall::{FirewallArmConfig, FirewallDriver};
+use crate::service_protocol::{ServiceModeSnapshot, ServiceState};
 use std::sync::Arc;
 use crate::models::{
     default_targets, is_valid_ipv4, mask_ip, normalize_valid_domain, short_ip_fingerprint,
@@ -35,6 +36,12 @@ pub struct GuardEngine {
     bound_tun_device: Option<String>,
     recorded_tun_device: Option<String>,
     verification_unavailable: bool,
+    // Never persisted. A name alone cannot authenticate a reused utun interface.
+    verified_index: Option<u32>,
+    session_verified: bool,
+    binding_lost: bool,
+    service_rules_lost: bool,
+    service_mode: ServiceModeSnapshot,
     settle_until: Option<Instant>,
     confirming_targets: Vec<String>,
     handled_ids: BTreeMap<String, drift::CloseAttempt>,
@@ -89,13 +96,19 @@ impl GuardEngine {
         } else {
             "linux"
         };
+        let initial = driver.observe();
         Self {
             os: os.to_string(),
             snapshot_revision: 1,
-            firewall_state: driver.inspect_status(),
-            bound_tun_device: driver.bound_tun_device(),
-            recorded_tun_device: driver.recorded_tun_device(),
-            verification_unavailable: driver.verification_unavailable(),
+            firewall_state: initial.state,
+            bound_tun_device: initial.bound,
+            recorded_tun_device: initial.recorded,
+            verification_unavailable: initial.verification_unavailable,
+            verified_index: None,
+            session_verified: false,
+            binding_lost: false,
+            service_rules_lost: false,
+            service_mode: initial.service,
             settle_until: None,
             confirming_targets: vec![],
             handled_ids: BTreeMap::new(),
@@ -606,6 +619,11 @@ impl GuardEngine {
         if self.is_locked() {
             return Err("当前已处于锁定状态".to_string());
         }
+        if self.lock_level == LockLevel::Hardcore
+            && matches!(self.service_mode.state, ServiceState::Offline | ServiceState::VersionMismatch)
+        {
+            return Err("系统服务不可用，请先在设置中更新、修复或卸载服务模式".into());
+        }
         if matches!(
             self.firewall_state,
             FirewallState::HardBlocked
@@ -862,12 +880,14 @@ impl GuardEngine {
         let (firewall_label, firewall_detail, firewall_severity) = self.firewall_copy();
         AppSnapshot {
             firewall_label, firewall_detail, firewall_severity,
+            service_mode: self.service_mode.clone(),
+            session_verified: self.session_verified,
             bound_tun_device: self.bound_tun_device.clone(),
             rebind_required: self.rebind_required(),
             confirming_targets: self.confirming_targets.clone(),
             snapshot_revision: self.snapshot_revision,
             os: self.os.clone(),
-            phase_notice: "硬核锁定会请求管理员权限启用系统防火墙，并可关闭已确认异常的目标连接。标准锁定仅监控报警。".to_string(),
+            phase_notice: "硬核锁定启用系统防火墙，并可关闭已确认异常的目标连接。标准锁定仅监控报警。".to_string(),
             firewall_state: self.firewall_state,
             network_state: self.network_state,
             session_state: self.session_state,

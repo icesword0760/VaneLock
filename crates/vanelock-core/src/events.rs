@@ -382,6 +382,7 @@ mod tests {
     fn snapshot() -> AppSnapshot {
         serde_json::from_value(serde_json::json!({
             "snapshotRevision": 1, "os": "test", "phaseNotice": "test", "firewallState": "disabled",
+            "serviceMode": crate::service_protocol::ServiceModeSnapshot::default(), "sessionVerified": false,
             "firewallLabel": "test", "firewallDetail": "test", "firewallSeverity": "neutral",
             "boundTunDevice": null, "rebindRequired": false, "confirmingTargets": [],
             "networkState": "healthy", "sessionState": "unlocked", "probeState": "idle",

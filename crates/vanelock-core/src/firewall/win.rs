@@ -450,8 +450,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 // A user-readable marker is only evidence of possible residual rules, never proof of protection.
 fn marker_path() -> Option<PathBuf> {
-    std::env::var_os("PROGRAMDATA")
-        .map(|base| PathBuf::from(base).join("VaneLock").join("firewall.state"))
+    crate::service_windows::data_dir()
+        .ok()
+        .map(|base| base.join("firewall.state"))
 }
 fn residual_status(marker: Option<&str>) -> FirewallState {
     match marker {
@@ -467,14 +468,51 @@ fn status_after_access_denied(marker: Option<&str>, unavailable: &AtomicBool) ->
 }
 fn read_marker() -> Option<String> {
     marker_path()
-        .and_then(|p| fs::read_to_string(p).ok())
+        .and_then(|p| {
+            let meta = p.symlink_metadata().ok()?;
+            if !meta.is_file() || meta.len() > 64 {
+                return None;
+            }
+            fs::read_to_string(p).ok()
+        })
         .map(|s| s.trim().to_owned())
+}
+fn remove_marker() -> Result<()> {
+    let path = marker_path().context("无法定位 Windows 防火墙状态记录")?;
+    let parent = path.parent().context("缺少状态目录")?;
+    if parent.try_exists()? {
+        crate::service_windows::secure_existing(parent, true)?;
+        match fs::remove_file(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            result => result?,
+        }
+    }
+    Ok(())
 }
 fn write_marker(mode: &str) -> Result<()> {
     let path = marker_path().context("无法定位 Windows 防火墙状态记录")?;
-    fs::create_dir_all(path.parent().context("缺少状态目录")?)?;
-    fs::write(path, mode)?;
-    Ok(())
+    use std::io::Write;
+    let parent = path.parent().context("缺少状态目录")?;
+    fs::create_dir_all(parent)?;
+    crate::service_windows::secure_existing(parent, true)?;
+    // Never open an existing target for privileged writes. Renaming a newly
+    // created sibling also prevents following stale hard links or junctions.
+    let staged = parent.join(format!("{}.tmp", uuid::Uuid::new_v4()));
+    let mut file = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&staged)?;
+    let result = (|| -> Result<()> {
+        file.write_all(mode.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&staged, &path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(staged);
+    }
+    result
 }
 fn layer(r: &WfpFilter) -> GUID {
     if r.v6 {
@@ -537,8 +575,8 @@ impl WinWfpFirewallDriver {
             // The transaction aborted before commit, leaving pre-update filters intact.
             if let Some(mode) = prior_marker {
                 let _ = write_marker(&mode);
-            } else if let Some(path) = marker_path() {
-                let _ = fs::remove_file(path);
+            } else {
+                let _ = remove_marker();
             }
             return Err(failure
                 .error
@@ -598,11 +636,7 @@ impl FirewallDriver for WinWfpFirewallDriver {
         let e = Engine::open()?;
         e.transaction(|| e.clear())?;
         ensure!(e.inspect()?.0 == FirewallState::Disabled, "WFP 撤防残留");
-        if let Some(path) = marker_path() {
-            if path.exists() {
-                fs::remove_file(path)?;
-            }
-        }
+        remove_marker()?;
         Ok(FirewallState::Disabled)
     }
     fn verify_kernel_rules(&self) -> Result<String> {

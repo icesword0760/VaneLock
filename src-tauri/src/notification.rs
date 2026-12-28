@@ -1,6 +1,10 @@
 //! Best-effort local notifications. Call only for a new, deduplicated target event.
 //! Notification availability is controlled by the operating system and app identity.
 
+pub fn notify_firewall_loss(message: &'static str) {
+    platform_notify(message);
+}
+
 /// Shows the target name and a fixed warning without exporting routing evidence.
 /// Delivery failure leaves the in-app warning and tray indication as the fallback.
 pub fn notify_drift(target: &str, direct: bool) {

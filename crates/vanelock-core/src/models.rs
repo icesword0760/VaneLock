@@ -212,7 +212,7 @@ pub enum RebootPolicy {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct FirewallPrefs {
     pub allow_lan: bool,
     pub reboot_policy: RebootPolicy,
@@ -609,6 +609,8 @@ pub struct AppSnapshot {
     pub os: String,
     pub phase_notice: String,
     pub firewall_state: FirewallState,
+    pub service_mode: crate::service_protocol::ServiceModeSnapshot,
+    pub session_verified: bool,
     pub firewall_label: String,
     pub firewall_detail: String,
     pub firewall_severity: String,

@@ -10,6 +10,7 @@ mod tests;
 mod win;
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FirewallArmConfig {
     pub prefs: FirewallPrefs,
     pub tun_device: String,
@@ -85,7 +86,34 @@ fn execute_firewall_update(
         error,
     })
 }
+/// One observation carries state and binding from the same authorization mode.
+#[derive(Clone, Debug)]
+pub struct FirewallObservation {
+    pub state: FirewallState,
+    pub bound: Option<String>,
+    pub recorded: Option<String>,
+    pub binding_identity: Option<u32>,
+    pub verification_unavailable: bool,
+    pub service: crate::service_protocol::ServiceModeSnapshot,
+}
+
 pub trait FirewallDriver: Send + Sync {
+    fn observe(&self) -> FirewallObservation {
+        FirewallObservation {
+            state: self.inspect_status(),
+            bound: self.bound_tun_device(),
+            recorded: self.recorded_tun_device(),
+            binding_identity: self.binding_identity(),
+            verification_unavailable: self.verification_unavailable(),
+            service: self.service_mode(),
+        }
+    }
+    fn service_mode(&self) -> crate::service_protocol::ServiceModeSnapshot {
+        Default::default()
+    }
+    fn manage_service(&self, _install: bool) -> Result<()> {
+        anyhow::bail!("当前驱动不支持管理系统服务")
+    }
     fn driver_name(&self) -> &'static str;
     fn inspect_status(&self) -> FirewallState;
     fn bound_tun_device(&self) -> Option<String> {
@@ -95,12 +123,19 @@ pub trait FirewallDriver: Send + Sync {
     fn recorded_tun_device(&self) -> Option<String> {
         None
     }
+    fn binding_identity(&self) -> Option<u32> {
+        None
+    }
     fn verification_unavailable(&self) -> bool {
         false
     }
     fn arm(&self, cfg: &FirewallArmConfig) -> Result<FirewallState>;
     fn hard_block(&self, prefs: &FirewallPrefs) -> Result<FirewallState>;
     fn disarm(&self) -> Result<FirewallState>;
+    /// Explicit user-confirmed recovery when the installed service is unavailable.
+    fn rescue_disarm(&self) -> Result<FirewallState> {
+        self.disarm()
+    }
     fn verify_kernel_rules(&self) -> Result<String>;
     fn verified_snapshot(&self) -> Result<(FirewallState, String)> {
         let rules = self.verify_kernel_rules()?;
@@ -109,6 +144,17 @@ pub trait FirewallDriver: Send + Sync {
     fn offline_rescue_commands(&self) -> Vec<String>;
 }
 pub fn platform_driver() -> Arc<dyn FirewallDriver> {
+    #[cfg(any(windows, target_os = "macos"))]
+    return Arc::new(crate::service::ServiceDriver::new(direct_driver()));
+    #[cfg(not(any(windows, target_os = "macos")))]
+    direct_driver()
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) use mac::{service_can_uninstall as macos_service_can_uninstall, write_rescue_file};
+
+/// The service and the explicit elevated Windows rescue entry bypass IPC.
+pub fn direct_driver() -> Arc<dyn FirewallDriver> {
     #[cfg(target_os = "macos")]
     {
         Arc::new(mac::MacPfFirewallDriver)
@@ -155,21 +201,21 @@ pub fn render_macos_pf_anchor_rules(c: &FirewallArmConfig, hard_block: bool) -> 
     if c.prefs.allow_lan {
         s += &format!("table <lan> const {{ {} }}\n", LAN.join(", "));
     }
-    s += "pass quick on lo0 all\n";
+    s += "pass quick on lo0 all no state\n";
     if c.prefs.allow_lan {
         if let Some(ip) = company {
-            s += &format!("pass out quick inet proto {{ tcp, udp }} to {ip} port 53\n");
+            s += &format!("pass out quick inet proto {{ tcp, udp }} to {ip} port 53 no state\n");
         }
         s += concat!(
             "block drop out quick proto { tcp, udp } to <lan> port { 53, 853 }\n",
-            "pass out quick to <lan>\n",
-            "pass out quick inet proto udp from any port 68 to 255.255.255.255 port 67\n",
-            "pass out quick inet proto udp to 224.0.0.251 port 5353\n",
-            "pass out quick inet6 proto udp to ff02::fb port 5353\n",
+            "pass out quick to <lan> no state\n",
+            "pass out quick inet proto udp from any port 68 to 255.255.255.255 port 67 no state\n",
+            "pass out quick inet proto udp to 224.0.0.251 port 5353 no state\n",
+            "pass out quick inet6 proto udp to ff02::fb port 5353 no state\n",
         );
     }
     if !hard_block {
-        s += &format!("pass quick on {dev} all\npass out quick proto {{ tcp, udp }} user root\n");
+        s += &format!("pass quick on {dev} all no state\npass out quick proto {{ tcp, udp }} user root no state\n");
     }
     s += "block drop out quick inet all\nblock drop out quick inet6 all\n";
     Ok(s)

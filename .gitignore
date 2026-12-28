@@ -22,3 +22,6 @@ Thumbs.db
 .env.*
 *.log
 *.bak*
+
+# Generated, target-specific Tauri sidecar binaries
+src-tauri/binaries/

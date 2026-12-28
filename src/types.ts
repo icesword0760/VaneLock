@@ -184,11 +184,20 @@ export interface IpRiskReport {
   checkedAt: string;
 }
 
+export interface ServiceModeStatus {
+  state: "not_installed" | "running" | "version_mismatch" | "offline";
+  serviceVersion: string | null;
+  protocolVersion: number | null;
+  detail: string | null;
+}
+
 export interface AppSnapshot {
   snapshotRevision: number;
   os: string;
   phaseNotice: string;
   firewallState: FirewallState;
+  serviceMode: ServiceModeStatus;
+  sessionVerified: boolean;
   firewallLabel: string;
   firewallDetail: string;
   firewallSeverity: "neutral" | "warning" | "danger" | "success";
