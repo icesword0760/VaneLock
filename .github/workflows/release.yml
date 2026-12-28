@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.4.1)"
+        description: "Release tag (e.g. v0.4.2)"
         required: true
-        default: "v0.4.1"
+        default: "v0.4.2"
 
 permissions:
   contents: write
@@ -206,9 +206,9 @@ jobs:
               "releaseDate": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
               "releasePageUrl": f"https://github.com/{repo}/releases/tag/{tag}",
               "notes": [
-                  "硬核模式下发生过真实出口偏离（包括短命命令行工具偷跑后退出）不再静默自动变绿，锁存至待人工确认状态",
-                  "待确认状态完整保留当时偏离的目标、原基线节点、偏离节点及具体进程/域名，确认后无需重装防火墙即可恢复监控",
-                  "标准锁定仍保持切回原基线自动复绿，硬核模式下 Clash 短暂重载/TUN 闪断仍自动恢复不打扰",
+                  "macOS 双架构正式包已完成 Apple Developer ID 签名与苹果官方公证：下载双击即开（无需 xattr），服务模式可直接在 macOS 上正常运行",
+                  "硬核模式下发生过真实出口偏离（含短命命令行工具）锁存为待人工确认状态并保留偏离明细",
+                  "未公证构建若被 macOS AppleSystemPolicy 拦截将直接给出明确提示与切换引导",
               ],
               "targets": targets,
           }
