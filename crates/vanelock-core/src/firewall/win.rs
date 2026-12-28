@@ -3,6 +3,8 @@ use super::*;
 use crate::models::RebootPolicy;
 use anyhow::{bail, Context};
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, Ordering};
+static VERIFICATION_UNAVAILABLE: AtomicBool = AtomicBool::new(false);
 use windows_sys::{
     core::GUID,
     Win32::{
@@ -174,7 +176,11 @@ impl Engine {
             name: name.as_mut_ptr(),
             description: null_mut(),
         };
-        let mut meta = serde_json::to_vec(&(c, hard))?;
+        let mut meta = serde_json::to_vec(&InstalledWfpPolicy {
+            schema_version: 1,
+            config: c.clone(),
+            hard_blocked: hard,
+        })?;
         let mut provider = FWPM_PROVIDER0 {
             providerKey: VANELOCK_WFP_PROVIDER_GUID,
             displayData: display,
@@ -307,6 +313,22 @@ impl Engine {
         }
         Ok(())
     }
+    fn installed_config(&self) -> Result<(FirewallArmConfig, bool)> {
+        unsafe {
+            let mut provider = Owned(null_mut());
+            check(FwpmProviderGetByKey0(
+                self.0,
+                &VANELOCK_WFP_PROVIDER_GUID,
+                &mut provider.0,
+            ))?;
+            let blob = (*provider.0).providerData;
+            ensure!(blob.size > 0 && !blob.data.is_null(), "WFP 配置缺失");
+            decode_windows_policy_metadata(std::slice::from_raw_parts(
+                blob.data,
+                blob.size as usize,
+            ))
+        }
+    }
     fn inspect(&self) -> Result<(FirewallState, String)> {
         unsafe {
             let mut provider = Owned(null_mut());
@@ -328,8 +350,9 @@ impl Engine {
             );
             let blob = (*provider.0).providerData;
             ensure!(blob.size > 0 && !blob.data.is_null(), "WFP 配置缺失");
-            let (c, hard): (FirewallArmConfig, bool) =
-                serde_json::from_slice(std::slice::from_raw_parts(blob.data, blob.size as usize))?;
+            let (c, hard): (FirewallArmConfig, bool) = decode_windows_policy_metadata(
+                std::slice::from_raw_parts(blob.data, blob.size as usize),
+            )?;
             let keep = c.prefs.reboot_policy == RebootPolicy::KeepProtect;
             ensure!(
                 (sub.flags & FWPM_SUBLAYER_FLAG_PERSISTENT != 0) == keep
@@ -366,10 +389,30 @@ impl Engine {
                         !f.filterCondition.is_null() && !f.providerData.data.is_null(),
                         "WFP 缺少过滤条件"
                     );
-                    let actual = condition_bytes(std::slice::from_raw_parts(
+                    let conditions = std::slice::from_raw_parts(
                         f.filterCondition,
                         f.numFilterConditions as usize,
-                    ))?;
+                    );
+                    if let Destination::Interface(dev) = &expected[idx].destination {
+                        let mut live_luid = NET_LUID_LH::default();
+                        check(ConvertInterfaceAliasToLuid(
+                            wide(dev).as_ptr(),
+                            &mut live_luid,
+                        ))?;
+                        let binding = conditions
+                            .iter()
+                            .find(|condition| {
+                                same(condition.fieldKey, FWPM_CONDITION_IP_LOCAL_INTERFACE)
+                            })
+                            .context("WFP 缺少 TUN 绑定")?;
+                        ensure!(
+                            binding.conditionValue.r#type == FWP_UINT64
+                                && !binding.conditionValue.Anonymous.uint64.is_null()
+                                && *binding.conditionValue.Anonymous.uint64 == live_luid.Value,
+                            "WFP 绑定的 TUN 身份已变化，请重新绑定或解锁重建"
+                        );
+                    }
+                    let actual = condition_bytes(conditions)?;
                     ensure!(
                         actual
                             == std::slice::from_raw_parts(
@@ -403,7 +446,36 @@ impl Engine {
         }
     }
 }
-use std::path::Path;
+use std::fs;
+use std::path::{Path, PathBuf};
+// A user-readable marker is only evidence of possible residual rules, never proof of protection.
+fn marker_path() -> Option<PathBuf> {
+    std::env::var_os("PROGRAMDATA")
+        .map(|base| PathBuf::from(base).join("VaneLock").join("firewall.state"))
+}
+fn residual_status(marker: Option<&str>) -> FirewallState {
+    match marker {
+        Some("armed") => FirewallState::ResidualArmed,
+        Some("hard_blocked") => FirewallState::ResidualHardBlocked,
+        Some(_) => FirewallState::Preparing,
+        None => FirewallState::Disabled,
+    }
+}
+fn status_after_access_denied(marker: Option<&str>, unavailable: &AtomicBool) -> FirewallState {
+    unavailable.store(marker.is_none(), Ordering::Relaxed);
+    residual_status(marker)
+}
+fn read_marker() -> Option<String> {
+    marker_path()
+        .and_then(|p| fs::read_to_string(p).ok())
+        .map(|s| s.trim().to_owned())
+}
+fn write_marker(mode: &str) -> Result<()> {
+    let path = marker_path().context("无法定位 Windows 防火墙状态记录")?;
+    fs::create_dir_all(path.parent().context("缺少状态目录")?)?;
+    fs::write(path, mode)?;
+    Ok(())
+}
 fn layer(r: &WfpFilter) -> GUID {
     if r.v6 {
         FWPM_LAYER_ALE_AUTH_CONNECT_V6
@@ -422,23 +494,57 @@ impl WinWfpFirewallDriver {
     fn apply(&self, c: &FirewallArmConfig, hard: bool) -> Result<FirewallState> {
         let plan = build_windows_wfp_plan(c, hard)?;
         let e = Engine::open()?;
-        e.transaction(|| {
-            e.clear()?;
-            e.install(c, hard, &plan)
-        })?;
         let expected = if hard {
             FirewallState::HardBlocked
         } else {
             FirewallState::ArmedVerified
         };
-        match e.inspect() {
-            Ok((state, _)) if state == expected => Ok(state),
-            _ => {
-                e.transaction(|| e.clear())
-                    .context("WFP 核验和回滚失败，请立即执行离线急救")?;
-                bail!("WFP 内核核验失败，已回滚")
+        let prior_marker = read_marker()
+            .or_else(|| {
+                e.installed_config().ok().map(|(_, was_hard)| {
+                    if was_hard {
+                        "hard_blocked".into()
+                    } else {
+                        "armed".into()
+                    }
+                })
+            })
+            .or_else(|| match e.inspect() {
+                Ok((FirewallState::Disabled, _)) => None,
+                _ => Some("unknown".into()),
+            });
+        // Save possible-residual evidence before the transaction can commit.
+        write_marker(if hard { "hard_blocked" } else { "armed" })?;
+        let result = execute_firewall_update(
+            || unsafe { check(FwpmTransactionBegin0(e.0, 0)) },
+            || {
+                e.clear()?;
+                e.install(c, hard, &plan)
+            },
+            || {
+                ensure!(e.inspect()?.0 == expected, "WFP 内核核验失败");
+                Ok(())
+            },
+            || unsafe { check(FwpmTransactionCommit0(e.0)) },
+            || unsafe {
+                FwpmTransactionAbort0(e.0);
+            },
+        );
+        if let Err(failure) = result {
+            if failure.committed {
+                return Err(failure.error.context("WFP 提交后无法确认保护，规则已保留"));
             }
+            // The transaction aborted before commit, leaving pre-update filters intact.
+            if let Some(mode) = prior_marker {
+                let _ = write_marker(&mode);
+            } else if let Some(path) = marker_path() {
+                let _ = fs::remove_file(path);
+            }
+            return Err(failure
+                .error
+                .context("WFP 更新失败，事务已中止，原有规则保留"));
         }
+        Ok(expected)
     }
 }
 impl FirewallDriver for WinWfpFirewallDriver {
@@ -446,16 +552,41 @@ impl FirewallDriver for WinWfpFirewallDriver {
         "Windows WFP"
     }
     fn inspect_status(&self) -> FirewallState {
-        // Non-admin users get ERROR_ACCESS_DENIED on FwpmEngineOpen0; NEVER misreport that as
-        // RecoveryFailed (which would falsely pop up the red rescue modal on normal launch!).
+        // Access denied cannot distinguish an absent policy from a persistent policy.
+        // A clean launch stays neutral, while prior arming remains explicitly unverified.
+        VERIFICATION_UNAVAILABLE.store(false, Ordering::Relaxed);
         match Engine::open_if_permitted() {
             Ok(Some(e)) => e
                 .inspect()
                 .map(|x| x.0)
                 .unwrap_or(FirewallState::RecoveryFailed),
-            Ok(None) => FirewallState::Disabled,
+            Ok(None) => {
+                status_after_access_denied(read_marker().as_deref(), &VERIFICATION_UNAVAILABLE)
+            }
             Err(_) => FirewallState::RecoveryFailed,
         }
+    }
+    fn verification_unavailable(&self) -> bool {
+        VERIFICATION_UNAVAILABLE.load(Ordering::Relaxed)
+    }
+    fn recorded_tun_device(&self) -> Option<String> {
+        Engine::open_if_permitted()
+            .ok()
+            .flatten()?
+            .installed_config()
+            .ok()
+            .filter(|(_, hard)| !hard)
+            .map(|(config, _)| config.tun_device)
+    }
+    fn bound_tun_device(&self) -> Option<String> {
+        let e = Engine::open_if_permitted().ok().flatten()?;
+        if e.inspect().ok()?.0 != FirewallState::ArmedVerified {
+            return None;
+        }
+        e.installed_config()
+            .ok()
+            .filter(|(_, hard)| !hard)
+            .map(|(c, _)| c.tun_device)
     }
     fn arm(&self, c: &FirewallArmConfig) -> Result<FirewallState> {
         self.apply(c, false)
@@ -467,6 +598,11 @@ impl FirewallDriver for WinWfpFirewallDriver {
         let e = Engine::open()?;
         e.transaction(|| e.clear())?;
         ensure!(e.inspect()?.0 == FirewallState::Disabled, "WFP 撤防残留");
+        if let Some(path) = marker_path() {
+            if path.exists() {
+                fs::remove_file(path)?;
+            }
+        }
         Ok(FirewallState::Disabled)
     }
     fn verify_kernel_rules(&self) -> Result<String> {
@@ -477,5 +613,33 @@ impl FirewallDriver for WinWfpFirewallDriver {
     fn offline_rescue_commands(&self) -> Vec<String> {
         let exe = std::env::current_exe().unwrap_or_else(|_| "VaneLock.exe".into());
         vec![format!("$p = Start-Process -Verb RunAs -Wait -PassThru -FilePath '{}' -ArgumentList '--clear-firewall'\nif ($p.ExitCode -ne 0) {{ throw 'WFP 撤防失败' }}",exe.display().to_string().replace('\'',"''"))]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn absent_legacy_marker_keeps_neutral_state_with_explicit_unverified_flag() {
+        let unavailable = AtomicBool::new(false);
+        assert_eq!(
+            status_after_access_denied(None, &unavailable),
+            FirewallState::Disabled
+        );
+        assert!(unavailable.load(Ordering::Relaxed));
+        assert_eq!(
+            status_after_access_denied(Some("armed"), &unavailable),
+            FirewallState::ResidualArmed
+        );
+        assert!(!unavailable.load(Ordering::Relaxed));
+    }
+    #[test]
+    fn fresh_non_admin_start_is_neutral_and_prior_arming_is_unverified() {
+        assert_eq!(residual_status(None), FirewallState::Disabled);
+        assert_eq!(residual_status(Some("armed")), FirewallState::ResidualArmed);
+        assert_eq!(
+            residual_status(Some("hard_blocked")),
+            FirewallState::ResidualHardBlocked
+        );
     }
 }

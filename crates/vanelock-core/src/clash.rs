@@ -3,7 +3,7 @@ use serde::Deserialize;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -12,7 +12,7 @@ use tokio::net::UnixStream;
 
 const MAX_CONTROLLER_BODY_BYTES: usize = 8 * 1024 * 1024; // 8 MiB hard safety cap
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClashEndpoint {
     #[cfg(unix)]
     UnixSocket(PathBuf),
@@ -192,11 +192,12 @@ fn discover_clash_macos() -> Option<ClashDiscovery> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
     use std::process::Command;
 
-    let current_uid = Command::new("id")
-        .arg("-u")
-        .output()
-        .ok()
-        .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u32>().ok());
+    let current_uid = Command::new("id").arg("-u").output().ok().and_then(|o| {
+        String::from_utf8_lossy(&o.stdout)
+            .trim()
+            .parse::<u32>()
+            .ok()
+    });
 
     let mut candidates: Vec<ClashDiscovery> = Vec::new();
 
@@ -334,12 +335,17 @@ fn discover_clash_fallback() -> Option<ClashDiscovery> {
         });
     }
 
+    #[cfg(windows)]
+    let identity = ctrl.and_then(|addr| windows_controller_identity(addr.port()));
     ctrl.map(|addr| ClashDiscovery {
         endpoint: ClashEndpoint::LoopbackHttp { addr, secret },
         #[cfg(windows)]
-        mihomo_exe_path: windows_controller_path(addr.port()),
+        mihomo_exe_path: identity.as_ref().map(|(_, path)| path.clone()),
         #[cfg(not(windows))]
         mihomo_exe_path: None,
+        #[cfg(windows)]
+        mihomo_pid: identity.as_ref().map(|(pid, _)| *pid),
+        #[cfg(not(windows))]
         mihomo_pid: None,
         mihomo_uid: None,
         service_mode_root: false,
@@ -411,6 +417,16 @@ pub async fn mihomo_get_json<T: for<'de> Deserialize<'de>>(
 /// Handles multi-byte UTF-8 characters split across chunk boundaries without panic and caps size.
 #[cfg(unix)]
 async fn unix_http_get_bytes(sock: &PathBuf, path: &str) -> Result<Vec<u8>> {
+    unix_http_request_bytes(sock, "GET", path, &[200]).await
+}
+
+#[cfg(unix)]
+async fn unix_http_request_bytes(
+    sock: &PathBuf,
+    method: &str,
+    path: &str,
+    accepted: &[u16],
+) -> Result<Vec<u8>> {
     if path.contains('\r') || path.contains('\n') || !path.starts_with('/') {
         return Err(anyhow!("invalid controller path"));
     }
@@ -418,32 +434,49 @@ async fn unix_http_get_bytes(sock: &PathBuf, path: &str) -> Result<Vec<u8>> {
         let mut stream = UnixStream::connect(sock)
             .await
             .with_context(|| format!("connect unix socket {}", sock.display()))?;
-        let req = format!(
-            "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nAccept: application/json\r\n\r\n"
-        );
-        stream.write_all(req.as_bytes()).await?;
-
-        let mut buf = Vec::with_capacity(16 * 1024);
-        let mut chunk = [0u8; 8192];
-        loop {
-            let n = stream.read(&mut chunk).await?;
-            if n == 0 {
-                break;
-            }
-            if buf.len() + n > MAX_CONTROLLER_BODY_BYTES + 16384 {
-                return Err(anyhow!("Mihomo unix response exceeded 8 MiB safety limit"));
-            }
-            buf.extend_from_slice(&chunk[..n]);
-        }
-        parse_http_response_bytes(&buf)
+        controller_http_exchange(&mut stream, method, path, accepted).await
     };
     tokio::time::timeout(Duration::from_millis(1800), fut)
         .await
         .map_err(|_| anyhow!("Mihomo unix socket timeout for {path}"))?
 }
 
+#[cfg(unix)]
+async fn controller_http_exchange<S>(
+    stream: &mut S,
+    method: &str,
+    path: &str,
+    accepted: &[u16],
+) -> Result<Vec<u8>>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nAccept: application/json\r\n\r\n"
+        );
+    stream.write_all(req.as_bytes()).await?;
+
+    let mut buf = Vec::with_capacity(16 * 1024);
+    let mut chunk = [0u8; 8192];
+    loop {
+        let n = stream.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        if buf.len() + n > MAX_CONTROLLER_BODY_BYTES + 16384 {
+            return Err(anyhow!("Mihomo unix response exceeded 8 MiB safety limit"));
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    parse_http_response_with_status(&buf, accepted)
+}
+
 /// Pure byte-level HTTP/1.1 response parser (tested directly against UTF-8 split across chunks).
 pub fn parse_http_response_bytes(raw: &[u8]) -> Result<Vec<u8>> {
+    parse_http_response_with_status(raw, &[200])
+}
+
+fn parse_http_response_with_status(raw: &[u8], accepted: &[u16]) -> Result<Vec<u8>> {
     let split_pos = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
@@ -458,7 +491,7 @@ pub fn parse_http_response_bytes(raw: &[u8]) -> Result<Vec<u8>> {
         .nth(1)
         .and_then(|s| s.parse::<u16>().ok())
         .ok_or_else(|| anyhow!("malformed HTTP status line"))?;
-    if status_code != 200 {
+    if !accepted.contains(&status_code) {
         return Err(anyhow!("Mihomo HTTP status {status_code}"));
     }
 
@@ -550,8 +583,8 @@ pub async fn fetch_runtime_snapshot() -> ClashSnapshotOutcome {
         Ok(r) => (r.rules, None),
         Err(e) => (vec![], Some(e.to_string())),
     };
-    let (connections, connections_error) = match conn_r {
-        Ok(c) => (c.connections.unwrap_or_default(), None),
+    let (connections, connections_error) = match conn_r.and_then(require_connections) {
+        Ok(c) => (c, None),
         Err(e) => (vec![], Some(e.to_string())),
     };
 
@@ -582,67 +615,246 @@ pub async fn query_mihomo_dns_answers(endpoint: &ClashEndpoint) -> Option<usize>
 /// (while the keep-alive socket is still open) to verify the probe's REAL runtime proxy chain.
 pub async fn fetch_connections_only(endpoint: &ClashEndpoint) -> Result<Vec<MihomoConnection>> {
     let resp = mihomo_get_json::<MihomoConnectionsResp>(endpoint, "/connections").await?;
-    Ok(resp.connections.unwrap_or_default())
+    require_connections(resp)
+}
+
+fn require_connections(resp: MihomoConnectionsResp) -> Result<Vec<MihomoConnection>> {
+    resp.connections
+        .ok_or_else(|| anyhow!("Mihomo connections response is missing its connection list"))
 }
 
 /// Lightweight local IPC fingerprint for 2s watcher (ZERO external traffic!).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalTopologyFingerprint {
+    pub mihomo_pid: Option<u32>,
+    pub configs_fingerprint: u64,
     pub mode: String,
-    pub group_choices: String,
+    pub group_choices: Vec<(String, String)>,
     pub tun_device: Option<String>,
     pub rules_fingerprint: u64,
 }
 
-pub async fn fetch_local_topology_fingerprint() -> Option<LocalTopologyFingerprint> {
-    use std::hash::{Hash, Hasher};
+/// Reads only a validated single connection resource. A successful response means
+/// the request was accepted. Callers must re-read `/connections` to verify disappearance.
+pub fn is_valid_connection_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 128 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
 
-    let discovery = discover_clash()?;
-    let (cfg, prox, rules) = tokio::join!(
-        mihomo_get_json::<MihomoConfigs>(&discovery.endpoint, "/configs"),
-        mihomo_get_json::<MihomoProxiesResp>(&discovery.endpoint, "/proxies"),
-        mihomo_get_json::<MihomoRulesResp>(&discovery.endpoint, "/rules"),
+pub async fn close_mihomo_connection_by_id(endpoint: &ClashEndpoint, conn_id: &str) -> Result<()> {
+    anyhow::ensure!(
+        is_valid_connection_id(conn_id),
+        "invalid Mihomo connection ID"
     );
-    let cfg = cfg.ok()?;
-    let prox = prox.ok()?;
-    let mut pairs: Vec<(String, String)> = prox
+    let path = format!("/connections/{conn_id}");
+    match endpoint {
+        #[cfg(unix)]
+        ClashEndpoint::UnixSocket(sock) => {
+            unix_http_request_bytes(sock, "DELETE", &path, &[200, 204]).await?;
+        }
+        ClashEndpoint::LoopbackHttp { addr, secret } => {
+            let response = single_connection_delete_request(*addr, secret.as_deref(), &path)?
+                .send()
+                .await?;
+            anyhow::ensure!(
+                matches!(response.status().as_u16(), 200 | 204),
+                "Mihomo rejected single connection close"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn single_connection_delete_request(
+    addr: SocketAddr,
+    secret: Option<&str>,
+    path: &str,
+) -> Result<reqwest::RequestBuilder> {
+    anyhow::ensure!(
+        addr.ip().is_loopback(),
+        "refusing non-loopback Mihomo controller address"
+    );
+    // Build exclusively from an already validated single-resource path.
+    let id = path
+        .strip_prefix("/connections/")
+        .ok_or_else(|| anyhow!("invalid single connection resource"))?;
+    anyhow::ensure!(is_valid_connection_id(id), "invalid Mihomo connection ID");
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_millis(1800))
+        .build()?;
+    let request = client.delete(format!("http://{addr}{path}"));
+    Ok(if let Some(secret) = secret {
+        request.bearer_auth(secret)
+    } else {
+        request
+    })
+}
+
+/// Endpoint equality alone cannot identify an instance. Missing process identity
+/// or ambiguous discovery fails closed for destructive controller requests.
+pub fn same_controller_instance(expected: &ClashDiscovery, current: &ClashDiscovery) -> bool {
+    !expected.multiple_instances_detected
+        && !current.multiple_instances_detected
+        && expected.mihomo_pid.is_some()
+        && expected.mihomo_pid == current.mihomo_pid
+        && expected.mihomo_exe_path.is_some()
+        && expected.mihomo_exe_path == current.mihomo_exe_path
+        && expected.mihomo_uid == current.mihomo_uid
+        && expected.endpoint == current.endpoint
+}
+
+pub fn revalidate_controller_instance(expected: &ClashDiscovery) -> Option<ClashDiscovery> {
+    let current = discover_clash()?;
+    same_controller_instance(expected, &current).then_some(current)
+}
+
+/// Cached local control-plane sampler. System route/proxy auditing stays with
+/// the caller and need not wait for the much heavier rules collection.
+#[derive(Default)]
+pub struct LocalTopologyWatcher {
+    discovery: Option<ClashDiscovery>,
+    discovered_at: Option<Instant>,
+    rules_checked_at: Option<Instant>,
+    configs_fingerprint: Option<String>,
+    rules_fingerprint: u64,
+}
+impl LocalTopologyWatcher {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn discovery(&self) -> Option<&ClashDiscovery> {
+        self.discovery.as_ref()
+    }
+
+    fn update_rules(&mut self, result: Result<MihomoRulesResp>) {
+        use std::hash::{Hash, Hasher};
+        if let Ok(response) = result {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            response.rules.len().hash(&mut hasher);
+            for rule in response.rules {
+                rule.rule_type.hash(&mut hasher);
+                rule.payload.hash(&mut hasher);
+                rule.proxy.hash(&mut hasher);
+            }
+            self.rules_fingerprint = hasher.finish();
+        }
+    }
+
+    fn rules_due(&self, config_key: &str) -> bool {
+        self.configs_fingerprint.as_deref() != Some(config_key)
+            || self
+                .rules_checked_at
+                .is_none_or(|at| at.elapsed() >= Duration::from_secs(20))
+    }
+
+    pub async fn sample(&mut self) -> Option<LocalTopologyFingerprint> {
+        if self.discovery.is_none()
+            || self
+                .discovered_at
+                .is_none_or(|at| at.elapsed() >= Duration::from_secs(30))
+        {
+            self.discovery = discover_clash();
+            self.discovered_at = Some(Instant::now());
+        }
+        let discovery = self.discovery.as_ref()?;
+        let (cfg, prox) = tokio::join!(
+            mihomo_get_json::<serde_json::Value>(&discovery.endpoint, "/configs"),
+            mihomo_get_json::<MihomoProxiesResp>(&discovery.endpoint, "/proxies"),
+        );
+        let (cfg, prox) = match (cfg, prox) {
+            (Ok(cfg), Ok(prox)) => (cfg, prox),
+            _ => {
+                self.discovery = discover_clash();
+                self.discovered_at = Some(Instant::now());
+                return None;
+            }
+        };
+        // These fields include DNS/TUN configuration, not transient request errors.
+        let config_key = serde_json::to_string(&cfg).ok()?;
+        let cfg: MihomoConfigs = serde_json::from_value(cfg).ok()?;
+        if self.rules_due(&config_key) {
+            let rules = mihomo_get_json::<MihomoRulesResp>(&discovery.endpoint, "/rules").await;
+            self.rules_checked_at = Some(Instant::now());
+            self.update_rules(rules);
+        }
+        self.configs_fingerprint = Some(config_key.clone());
+        Some(topology_fingerprint(
+            cfg,
+            prox,
+            &config_key,
+            self.discovery.as_ref().and_then(|d| d.mihomo_pid),
+            self.rules_fingerprint,
+        ))
+    }
+}
+
+fn topology_fingerprint(
+    cfg: MihomoConfigs,
+    prox: MihomoProxiesResp,
+    config_key: &str,
+    mihomo_pid: Option<u32>,
+    rules_fingerprint: u64,
+) -> LocalTopologyFingerprint {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    config_key.hash(&mut hasher);
+    let mut pairs: Vec<_> = prox
         .proxies
         .values()
         .filter(|p| p.all.is_some())
         .map(|p| (p.name.clone(), p.now.clone().unwrap_or_default()))
         .collect();
     pairs.sort();
-    let group_choices = pairs
-        .into_iter()
-        .map(|(k, v)| format!("{k}={v}"))
-        .collect::<Vec<_>>()
-        .join("|");
-    let tun_device = if cfg.tun.enable && !cfg.tun.device.is_empty() {
-        Some(cfg.tun.device)
-    } else {
-        None
-    };
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    match rules {
-        Ok(r) => {
-            1u8.hash(&mut hasher);
-            r.rules.len().hash(&mut hasher);
-            for rule in &r.rules {
-                rule.rule_type.hash(&mut hasher);
-                rule.payload.hash(&mut hasher);
-                rule.proxy.hash(&mut hasher);
-            }
-        }
-        Err(_) => {
-            0u8.hash(&mut hasher);
-        }
-    }
-    Some(LocalTopologyFingerprint {
+    LocalTopologyFingerprint {
+        mihomo_pid,
+        configs_fingerprint: hasher.finish(),
         mode: cfg.mode,
-        group_choices,
-        tun_device,
-        rules_fingerprint: hasher.finish(),
-    })
+        group_choices: pairs,
+        tun_device: (cfg.tun.enable && !cfg.tun.device.is_empty()).then_some(cfg.tun.device),
+        rules_fingerprint,
+    }
+}
+
+/// Revalidates the process-bound local controller and current lightweight
+/// configuration immediately before an action. Rules fetch failures cannot
+/// turn this comparison into a destructive request on a different instance.
+pub async fn matches_live_topology(
+    expected: &LocalTopologyFingerprint,
+    discovery: &ClashDiscovery,
+) -> bool {
+    let Some(current) = revalidate_controller_instance(discovery) else {
+        return false;
+    };
+    let (cfg, prox) = tokio::join!(
+        mihomo_get_json::<serde_json::Value>(&current.endpoint, "/configs"),
+        mihomo_get_json::<MihomoProxiesResp>(&current.endpoint, "/proxies"),
+    );
+    match (cfg, prox) {
+        (Ok(raw_cfg), Ok(prox)) => {
+            let Ok(config_key) = serde_json::to_string(&raw_cfg) else {
+                return false;
+            };
+            let Ok(cfg) = serde_json::from_value(raw_cfg) else {
+                return false;
+            };
+            topology_fingerprint(
+                cfg,
+                prox,
+                &config_key,
+                current.mihomo_pid,
+                expected.rules_fingerprint,
+            ) == *expected
+        }
+        _ => false,
+    }
+}
+
+/// Compatibility helper for one-shot consumers. Repeated polling should retain
+/// a LocalTopologyWatcher so transient rules errors never alter its fingerprint.
+pub async fn fetch_local_topology_fingerprint() -> Option<LocalTopologyFingerprint> {
+    LocalTopologyWatcher::new().sample().await
 }
 
 #[cfg(test)]
@@ -682,7 +894,7 @@ mod tests {
 }
 
 #[cfg(windows)]
-fn windows_controller_path(port: u16) -> Option<String> {
+fn windows_controller_identity(port: u16) -> Option<(u32, String)> {
     // Only trust the process that actually owns the discovered controller listener.
     let raw = crate::sys_audit::powershell(
         r#"
@@ -690,16 +902,25 @@ fn windows_controller_path(port: u16) -> Option<String> {
         [Console]::OutputEncoding=[Text.Encoding]::UTF8
         $items=@(Get-Process -Name mihomo,verge-mihomo,verge-mihomo-alpha -ErrorAction SilentlyContinue)
          $listeners=@(Get-NetTCPConnection -State Listen | Where-Object { $items.Id -contains $_.OwningProcess } | ForEach-Object {
-            @{port=$_.LocalPort;path=(Get-Process -Id $_.OwningProcess).Path}
+            @{port=$_.LocalPort;pid=$_.OwningProcess;path=(Get-Process -Id $_.OwningProcess).Path}
         })
         ConvertTo-Json -InputObject $listeners -Compress
     "#,
     )?;
     let entries: Vec<serde_json::Value> = serde_json::from_str(&raw).ok()?;
-    let paths: std::collections::BTreeSet<_> = entries
+    let identities: std::collections::BTreeSet<_> = entries
         .iter()
         .filter(|e| e["port"].as_u64() == Some(port.into()))
-        .filter_map(|e| e["path"].as_str())
+        .filter_map(|e| {
+            Some((
+                u32::try_from(e["pid"].as_u64()?).ok()?,
+                e["path"].as_str()?.to_owned(),
+            ))
+        })
         .collect();
-    (paths.len() == 1).then(|| paths.into_iter().next().unwrap().to_owned())
+    (identities.len() == 1).then(|| identities.into_iter().next().unwrap())
 }
+
+#[cfg(test)]
+#[path = "clash/v030_tests.rs"]
+mod v030_tests;

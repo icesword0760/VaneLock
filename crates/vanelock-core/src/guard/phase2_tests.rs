@@ -32,16 +32,16 @@ fn cancelled_authorization_never_commits() {
     assert_eq!(eng.firewall_state, FirewallState::Disabled);
 }
 #[test]
-fn drift_blocks_until_verified_manual_rearm() {
+fn drift_and_recovery_leave_rules_untouched() {
     let (mut eng, d) = ready();
     eng.lock(false, None).unwrap();
-    assert_eq!(d.inspect_status(), FirewallState::ArmedVerified);
     scan(&mut eng, "B");
-    assert_eq!(d.inspect_status(), FirewallState::HardBlocked);
-    scan(&mut eng, "A");
-    assert_eq!(eng.session_state(), SessionState::AwaitingManualRecover);
-    eng.confirm_manual_recover().unwrap();
+    assert_eq!(eng.session_state(), SessionState::TrippedDrift);
     assert_eq!(d.inspect_status(), FirewallState::ArmedVerified);
+    scan(&mut eng, "A");
+    assert_eq!(eng.session_state(), SessionState::LockedGreen);
+    assert_eq!(d.arm_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(d.hard_block_calls.load(Ordering::Relaxed), 0);
 }
 #[test]
 fn failed_clear_retains_session_and_rescue() {
@@ -76,31 +76,46 @@ fn standard_never_writes() {
 }
 
 #[test]
-fn prerequisite_and_down_need_fresh_manual_recovery() {
+fn prerequisite_and_down_recover_without_elevation() {
     for up in [true, false] {
         let (mut eng, d) = ready();
         eng.lock(false, None).unwrap();
         let ep = eng.begin_scan();
         eng.apply_scan_report(make_report(ep, up, false, 1, 0, vec![]), Ok(vec![]));
-        assert_eq!(d.inspect_status(), FirewallState::HardBlocked);
+        assert_eq!(d.inspect_status(), FirewallState::ArmedVerified);
         assert!(eng.confirm_manual_recover().is_err());
-        scan(&mut eng, "A");
-        assert_eq!(eng.session_state(), SessionState::AwaitingManualRecover);
+        assert_eq!(
+            eng.session_state(),
+            if up {
+                SessionState::TrippedPrerequisite
+            } else {
+                SessionState::TrippedDown
+            }
+        );
         d.fail_arm.store(true, Ordering::Relaxed);
-        assert!(eng.confirm_manual_recover().is_err());
-        assert_eq!(eng.firewall_state, FirewallState::HardBlocked);
-        assert_eq!(eng.session_state(), SessionState::AwaitingManualRecover);
+        scan(&mut eng, "A");
+        assert_eq!(eng.session_state(), SessionState::LockedGreen);
+        assert_eq!(d.arm_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(d.hard_block_calls.load(Ordering::Relaxed), 0);
     }
 }
 
 #[test]
-fn failed_block_never_claims_hard_block() {
+fn manual_only_hard_block_failure_preserves_old_rules_and_success_requires_clear() {
     let (mut eng, d) = ready();
+    assert!(eng.emergency_hard_block().is_err());
     eng.lock(false, None).unwrap();
     d.fail_block.store(true, Ordering::Relaxed);
-    scan(&mut eng, "B");
-    assert_eq!(eng.firewall_state, FirewallState::RecoveryFailed);
-    assert_eq!(eng.session_state(), SessionState::TrippedDrift);
+    assert!(eng.emergency_hard_block().is_err());
+    assert_eq!(eng.firewall_state, FirewallState::ArmedVerified);
+    d.fail_block.store(false, Ordering::Relaxed);
+    eng.emergency_hard_block().unwrap();
+    scan(&mut eng, "A");
+    assert_eq!(eng.firewall_state, FirewallState::HardBlocked);
+    assert_eq!(eng.session_state(), SessionState::TrippedPrerequisite);
+    assert!(eng.rebind_firewall().is_err());
+    eng.unlock().unwrap();
+    assert_eq!(d.inspect_status(), FirewallState::Disabled);
 }
 
 #[test]
@@ -147,4 +162,463 @@ fn target_policy_switch_marks_stale_and_freezes_when_locked() {
     assert!(eng
         .set_target_policy("claude", TargetPolicy::StableRegion)
         .is_err());
+}
+
+#[test]
+fn t01_blink_does_not_block_or_require_reinstall() {
+    let (mut eng, d) = ready();
+    eng.lock(false, None).unwrap();
+    d.fail_arm.store(true, Ordering::Relaxed);
+    for _ in 0..3 {
+        let ep = eng.begin_scan();
+        eng.apply_scan_report(make_report(ep, false, false, 1, 0, vec![]), Ok(vec![]));
+        assert_eq!(d.inspect_status(), FirewallState::ArmedVerified);
+        scan(&mut eng, "A");
+        assert_eq!(eng.session_state(), SessionState::LockedGreen);
+    }
+    assert_eq!(d.arm_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(d.hard_block_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(d.disarm_calls.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn t04_changed_tun_cannot_show_green() {
+    let (mut eng, d) = ready();
+    eng.lock(false, None).unwrap();
+    let mut report = make_report(
+        eng.begin_scan(),
+        true,
+        true,
+        0,
+        0,
+        vec![make_obs("claude", EvidenceGrade::B, None, &["A"])],
+    );
+    report.tun_device = Some("utun5".into());
+    eng.apply_scan_report(report, Ok(vec![]));
+    assert_eq!(eng.session_state(), SessionState::TrippedPrerequisite);
+    assert_eq!(d.inspect_status(), FirewallState::ArmedVerified);
+
+    assert!(eng.snapshot().rebind_required);
+    for dev in ["utun4", "utun5"] {
+        assert!(eng.snapshot().firewall_detail.contains(dev));
+    }
+    d.fail_arm.store(true, Ordering::Relaxed);
+    assert!(eng.rebind_firewall().is_err());
+    assert_eq!(d.disarm_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(eng.snapshot().bound_tun_device.as_deref(), Some("utun4"));
+    assert!(eng.snapshot().rebind_required);
+    d.fail_arm.store(false, Ordering::Relaxed);
+    eng.rebind_firewall().unwrap();
+    assert_eq!(eng.session_state(), SessionState::LockedGreen);
+    assert_eq!(eng.snapshot().bound_tun_device.as_deref(), Some("utun5"));
+    assert_eq!(d.disarm_calls.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn t05_unknown_or_reused_tun_cannot_recover_by_name_alone() {
+    let (mut eng, d) = ready();
+    eng.lock(false, None).unwrap();
+    *d.bound_tun.lock().unwrap() = None;
+    assert!(eng.refresh_firewall());
+    scan(&mut eng, "A");
+    assert_eq!(eng.session_state(), SessionState::TrippedPrerequisite);
+    assert!(eng.snapshot().rebind_required);
+    assert_eq!(d.hard_block_calls.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn t13_unverified_residual_cannot_be_reported_as_verified_or_restore_a_baseline() {
+    let d = Arc::new(MockDriver::default());
+    *d.state.lock().unwrap() = FirewallState::ResidualHardBlocked;
+    let mut eng = GuardEngine::with_driver(d.clone());
+    let snap = eng.snapshot();
+    assert_eq!(snap.firewall_severity, "danger");
+    assert!(snap.firewall_detail.contains("未核验"));
+    assert!(snap.session.is_none());
+    *d.state.lock().unwrap() = FirewallState::ResidualArmed;
+    eng.refresh_firewall();
+    assert_eq!(eng.snapshot().firewall_severity, "warning");
+    assert!(eng.snapshot().firewall_detail.contains("基线"));
+    scan(&mut eng, "A");
+    assert_eq!(eng.snapshot().firewall_severity, "warning");
+    assert!(eng.snapshot().session.is_none());
+    assert_eq!(d.arm_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(d.hard_block_calls.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn refresh_does_not_freeze_old_verified_or_failure_state() {
+    let (mut eng, d) = ready();
+    eng.lock(false, None).unwrap();
+    for state in [
+        FirewallState::ResidualArmed,
+        FirewallState::RecoveryFailed,
+        FirewallState::ArmedVerified,
+    ] {
+        *d.state.lock().unwrap() = state;
+        assert!(eng.refresh_firewall());
+        assert_eq!(eng.firewall_state(), state);
+        assert_eq!(
+            eng.session_state() == SessionState::LockedGreen,
+            state == FirewallState::ArmedVerified
+        );
+    }
+    assert_eq!(d.arm_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(d.hard_block_calls.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn reconnecting_holds_for_stabilization_and_ignores_old_scan() {
+    let (mut eng, d) = ready();
+    eng.lock(false, None).unwrap();
+    let stale = eng.begin_scan();
+    eng.bump_network_generation();
+    assert_eq!(eng.probe_state(), ProbeState::Scanning);
+    assert!(!eng.apply_scan_report(make_report(stale, false, false, 1, 0, vec![]), Ok(vec![])));
+    scan(&mut eng, "B");
+    assert_eq!(eng.snapshot().network_state, NetworkState::Reconnecting);
+    assert!(eng.snapshot().drifted.is_empty());
+    assert!(!eng.recheck_due());
+    eng.settle_until = Some(Instant::now());
+    assert!(eng.recheck_due());
+    scan(&mut eng, "A");
+    assert_eq!(eng.session_state(), SessionState::LockedGreen);
+    assert_eq!(d.arm_calls.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn t10_static_guess_timeout_or_one_new_ip_never_confirms_drift() {
+    use crate::models::IpConfirmation;
+    let mut eng = GuardEngine::new();
+    only_claude(&mut eng);
+    let obs = |ip| make_obs("claude", EvidenceGrade::A, Some(ip), &["A"]);
+    let ep = eng.begin_scan();
+    eng.apply_scan_report(
+        make_report(ep, true, true, 0, 0, vec![obs("198.51.100.1")]),
+        Ok(vec![]),
+    );
+    eng.lock(false, None).unwrap();
+    for o in [
+        make_obs("claude", EvidenceGrade::C, None, &["B"]),
+        make_obs("claude", EvidenceGrade::B, None, &["A"]),
+        obs("198.51.100.2"),
+    ] {
+        let ep = eng.begin_scan();
+        eng.apply_scan_report(make_report(ep, true, true, 0, 0, vec![o]), Ok(vec![]));
+        assert_eq!(eng.session_state(), SessionState::EvidenceInsufficient);
+        assert!(eng.snapshot().drifted.is_empty());
+    }
+    let ep = eng.begin_scan();
+    assert!(eng.mark_confirming(&ep, "claude".into()));
+    let mut o = obs("198.51.100.2");
+    o.ip_confirmation = IpConfirmation::Confirmed;
+    eng.apply_scan_report(make_report(ep, true, true, 0, 0, vec![o]), Ok(vec![]));
+    let snap = eng.snapshot();
+    assert_eq!(snap.drifted[0].kind, crate::models::DriftKind::ProbeIp);
+    assert_eq!(snap.drifted[0].action.requested, 0);
+    assert!(snap.confirming_targets.is_empty());
+}
+
+#[test]
+fn t07_t08_t09_direct_and_other_node_drift_are_both_visible_despite_blocking_issue() {
+    let mut eng = GuardEngine::new();
+    eng.toggle_target("antigravity").unwrap();
+    let obs = |id, node| make_obs(id, EvidenceGrade::B, None, &[node]);
+    let ep = eng.begin_scan();
+    eng.apply_scan_report(
+        make_report(
+            ep,
+            true,
+            true,
+            0,
+            0,
+            vec![obs("claude", "A"), obs("codex", "X")],
+        ),
+        Ok(vec![]),
+    );
+    eng.lock(false, None).unwrap();
+    let mut claude = obs("claude", "A");
+    claude
+        .live_connections
+        .extend(obs("claude", "DIRECT").live_connections);
+    let ep = eng.begin_scan();
+    eng.apply_scan_report(
+        make_report(ep, true, true, 1, 0, vec![claude, obs("codex", "Y")]),
+        Ok(vec![]),
+    );
+    let snap = eng.snapshot();
+    assert_eq!(snap.session_state, SessionState::TrippedDrift);
+    assert_eq!(snap.drifted.len(), 2);
+    assert_eq!(snap.drifted[0].kind, crate::models::DriftKind::Direct);
+    assert_eq!(snap.drifted[1].kind, crate::models::DriftKind::Node);
+}
+
+pub(super) fn controller() -> crate::clash::ClashDiscovery {
+    crate::clash::ClashDiscovery {
+        endpoint: crate::clash::ClashEndpoint::LoopbackHttp {
+            addr: "127.0.0.1:8080".parse().unwrap(),
+            secret: Some("test-only-secret".into()),
+        },
+        mihomo_pid: Some(42),
+        mihomo_uid: Some(0),
+        mihomo_exe_path: Some("test-mihomo".into()),
+        multiple_instances_detected: false,
+        service_mode_root: true,
+    }
+}
+fn connection(id: &str, process: &str, node: &str) -> crate::clash::MihomoConnection {
+    crate::clash::MihomoConnection {
+        id: id.into(),
+        chains: vec![node.into(), "new-group".into()],
+        rule: String::new(),
+        rule_payload: String::new(),
+        metadata: crate::clash::MihomoConnMetadata {
+            process: process.into(),
+            host: "api.anthropic.com".into(),
+            ..Default::default()
+        },
+    }
+}
+fn locked_controller(level: LockLevel) -> GuardEngine {
+    let (mut eng, _) = ready();
+    eng.set_lock_level(level).unwrap();
+    eng.last_report.as_mut().unwrap().controller = Some(controller());
+    eng.lock(false, None).unwrap();
+    eng
+}
+
+#[test]
+fn t08_t11_mixed_connections_recheck_id_and_count_only_verified_disappearance() {
+    let mut eng = locked_controller(LockLevel::Hardcore);
+    let c = controller();
+    let conns = vec![
+        connection("healthy", "claude", "A"),
+        connection("wrong", "claude.exe", "B"),
+        connection("direct", "Claude", "DIRECT"),
+        connection("browser", "Chrome", "DIRECT"),
+        connection("host", "Matou", "DIRECT"),
+        connection("other", "Codex", "Y"),
+        connection("", "Claude", "DIRECT"),
+        connection("slash/id", "Claude", "B"),
+        connection("unknown", "Claude", "B"),
+    ];
+    let candidates = eng.observe_connections(&c, &conns);
+    assert_eq!(
+        candidates.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+        ["wrong", "direct", "unknown"]
+    );
+    assert!(!eng.authorize_close(&candidates[0], &c, &[]));
+    assert!(!eng.authorize_close(&candidates[0], &c, &[connection("wrong", "claude", "A")]));
+    assert!(!eng.authorize_close(&candidates[0], &c, &[connection("wrong", "Chrome", "B")]));
+    let mut duplicate = conns.clone();
+    duplicate.push(connection("wrong", "Claude", "B"));
+    assert!(!eng.authorize_close(&candidates[0], &c, &duplicate));
+    for (candidate, present) in candidates.iter().zip([Some(false), Some(true), None]) {
+        assert!(eng.authorize_close(candidate, &c, &conns));
+        eng.record_close(candidate, present);
+        assert!(!eng.authorize_close(candidate, &c, &conns));
+    }
+    assert!(eng.observe_connections(&c, &conns).is_empty());
+    let snap = eng.snapshot();
+    let counts = &snap.drifted[0].action;
+    assert_eq!(
+        (
+            counts.requested,
+            counts.closed,
+            counts.still_present,
+            counts.unknown
+        ),
+        (3, 1, 1, 1)
+    );
+    assert!(!serde_json::to_string(&snap)
+        .unwrap()
+        .contains("test-only-secret"));
+    assert_eq!(
+        eng.observe_connections(&c, &[connection("new-conn", "claude", "DIRECT")])
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn standard_and_ambiguous_connections_alert_only_even_with_direct() {
+    let c = controller();
+    for (level, proc) in [
+        (LockLevel::Standard, "claude"),
+        (LockLevel::Hardcore, "Chrome"),
+        (LockLevel::Hardcore, ""),
+    ] {
+        let mut eng = locked_controller(level);
+        assert!(eng
+            .observe_connections(&c, &[connection("id", proc, "DIRECT")])
+            .is_empty());
+        assert_eq!(eng.session_state(), SessionState::TrippedDrift);
+    }
+}
+
+#[test]
+fn stale_disconnect_work_dies_on_unlock_relock_controller_restart_or_topology_change() {
+    let c = controller();
+    let conns = [connection("bad", "Claude", "DIRECT")];
+    let mut eng = locked_controller(LockLevel::Hardcore);
+    let pending = eng.observe_connections(&c, &conns).pop().unwrap();
+    let mut restarted = c.clone();
+    restarted.mihomo_pid = Some(43);
+    assert!(!eng.authorize_close(&pending, &restarted, &conns));
+    eng.unlock().unwrap();
+    assert!(!eng.authorize_close(&pending, &c, &conns));
+    eng.lock(false, None).unwrap();
+    let next = eng.observe_connections(&c, &conns).pop().unwrap();
+    assert!(!eng.authorize_close(&pending, &c, &conns));
+    eng.bump_network_generation();
+    assert!(!eng.authorize_close(&next, &c, &conns));
+    assert!(eng.observe_connections(&c, &conns).is_empty());
+}
+
+#[test]
+fn unverified_refresh_does_not_erase_a_newer_live_direct_hit() {
+    let (mut eng, d) = ready();
+    eng.last_report.as_mut().unwrap().controller = Some(controller());
+    eng.lock(false, None).unwrap();
+    let conns = [connection("bad", "Claude", "DIRECT")];
+    let pending = eng
+        .observe_connections(&controller(), &conns)
+        .pop()
+        .unwrap();
+    *d.state.lock().unwrap() = FirewallState::ResidualArmed;
+    assert!(eng.refresh_firewall());
+    assert_eq!(eng.session_state(), SessionState::TrippedDrift);
+    assert!(eng.authorize_close(&pending, &controller(), &conns));
+}
+
+#[test]
+fn unknown_process_with_bundle_path_never_authorizes_close() {
+    let mut eng = locked_controller(LockLevel::Hardcore);
+    let mut ambiguous = connection("bad", "", "DIRECT");
+    ambiguous.metadata.process_path = "/Applications/Claude.app/Contents/MacOS/unknown".into();
+    assert!(eng
+        .observe_connections(&controller(), &[ambiguous])
+        .is_empty());
+}
+
+#[test]
+fn slow_report_cannot_turn_a_newer_direct_incident_green() {
+    let mut eng = locked_controller(LockLevel::Hardcore);
+    let ep = eng.begin_scan();
+    let mut older = make_report(
+        ep,
+        true,
+        true,
+        0,
+        0,
+        vec![make_obs("claude", EvidenceGrade::B, None, &["A"])],
+    );
+    older.controller = Some(controller());
+    eng.observe_connections(&controller(), &[connection("active", "Claude", "DIRECT")]);
+    assert!(eng.apply_scan_report(older, Ok(vec![])));
+    assert_eq!(eng.session_state(), SessionState::TrippedDrift);
+    scan(&mut eng, "A");
+    assert_eq!(eng.session_state(), SessionState::LockedGreen);
+}
+
+#[test]
+fn failed_delete_has_only_one_delayed_retry_and_counts_unique_connections() {
+    let mut eng = locked_controller(LockLevel::Hardcore);
+    let c = controller();
+    let conns = [connection("id", "claude", "B")];
+    let work = eng.observe_connections(&c, &conns).pop().unwrap();
+    assert!(eng.authorize_close(&work, &c, &conns));
+    eng.record_close(&work, None);
+    assert!(eng.observe_connections(&c, &conns).is_empty());
+    eng.handled_ids.get_mut("id").unwrap().retry_at = Some(Instant::now());
+    let retry = eng.observe_connections(&c, &conns).pop().unwrap();
+    assert!(eng.authorize_close(&retry, &c, &conns));
+    eng.record_close(&retry, Some(true));
+    assert!(eng.observe_connections(&c, &conns).is_empty());
+    let counts = &eng.drifted[0].action;
+    assert_eq!(
+        (counts.requested, counts.unknown, counts.still_present),
+        (1, 0, 1)
+    );
+}
+
+#[test]
+fn t05_controller_without_process_identity_cannot_confirm_the_same_named_tun() {
+    let mut eng = locked_controller(LockLevel::Hardcore);
+    let mut report = make_report(
+        eng.begin_scan(),
+        true,
+        true,
+        0,
+        0,
+        vec![make_obs("claude", EvidenceGrade::B, None, &["A"])],
+    );
+    let mut ambiguous = controller();
+    ambiguous.mihomo_pid = None;
+    report.controller = Some(ambiguous);
+    eng.apply_scan_report(report, Ok(vec![]));
+    assert_eq!(eng.session_state(), SessionState::TrippedPrerequisite);
+    assert_ne!(eng.snapshot().firewall_severity, "success");
+}
+
+#[test]
+fn target_only_probe_direct_is_a_warning_not_a_machine_failure_or_termination() {
+    let mut eng = locked_controller(LockLevel::Hardcore);
+    let mut obs = make_obs("claude", EvidenceGrade::C, None, &["DIRECT"]);
+    obs.live_connections.clear();
+    let mut report = make_report(eng.begin_scan(), true, true, 1, 0, vec![obs]);
+    report.per_target_checks.insert(
+        "claude".into(),
+        vec![crate::models::CheckItem {
+            number: 9,
+            title: String::new(),
+            status: crate::models::CheckStatus::Fail,
+            blocking: true,
+            badge: String::new(),
+            detail: String::new(),
+        }],
+    );
+    eng.apply_scan_report(report, Ok(vec![]));
+    assert_eq!(eng.session_state(), SessionState::EvidenceInsufficient);
+    assert!(eng.drifted.is_empty());
+}
+
+#[test]
+fn stable_local_watch_can_detect_drift_before_slow_ip_profile_completes() {
+    let mut eng = locked_controller(LockLevel::Hardcore);
+    let c = controller();
+    let conns = [connection("new", "Claude", "B")];
+    eng.bump_network_generation();
+    assert!(eng.observe_connections(&c, &conns).is_empty());
+    eng.settle_until = Some(Instant::now());
+    eng.begin_scan();
+    let pending = eng.observe_connections(&c, &conns);
+    assert_eq!(pending.len(), 1);
+    assert_eq!(eng.session_state(), SessionState::TrippedDrift);
+    assert!(eng.authorize_close(&pending[0], &c, &conns));
+}
+
+#[test]
+fn standard_monitoring_cannot_claim_green_over_a_stale_standalone_binding() {
+    let (mut eng, d) = ready();
+    eng.arm_firewall_preview().unwrap();
+    eng.set_lock_level(LockLevel::Standard).unwrap();
+    let mut report = make_report(
+        eng.begin_scan(),
+        true,
+        true,
+        0,
+        0,
+        vec![make_obs("claude", EvidenceGrade::B, None, &["A"])],
+    );
+    report.tun_device = Some("utun5".into());
+    eng.apply_scan_report(report, Ok(vec![]));
+    eng.lock(false, None).unwrap();
+    assert_ne!(eng.session_state(), SessionState::LockedGreen);
+    assert_eq!(eng.snapshot().firewall_severity, "danger");
+    assert!(eng.rebind_firewall().is_err());
+    eng.unlock().unwrap();
+    assert_eq!(d.arm_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(d.disarm_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(d.inspect_status(), FirewallState::ArmedVerified);
 }

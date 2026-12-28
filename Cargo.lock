@@ -3674,20 +3674,23 @@ dependencies = [
 
 [[package]]
 name = "vanelock"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "anyhow",
+ "objc2",
+ "objc2-foundation",
  "serde",
  "serde_json",
  "tauri",
  "tauri-build",
  "tokio",
  "vanelock-core",
+ "windows",
 ]
 
 [[package]]
 name = "vanelock-core"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "chrono",

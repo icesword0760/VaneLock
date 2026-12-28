@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.2.1)"
+        description: "Release tag (e.g. v0.3.0)"
         required: true
-        default: "v0.2.1"
+        default: "v0.3.0"
 
 permissions:
   contents: write
@@ -172,10 +172,10 @@ jobs:
               "releaseDate": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
               "releasePageUrl": f"https://github.com/{repo}/releases/tag/{tag}",
               "notes": [
-                  "应用内自动更新（GitHub Releases 源 + 顶栏新版本气泡与悬浮卡片 + SHA-256 强制校验 + 锁定态防误重启）",
-                  "住宅节点偶发复测超时自动静默重试，黄灯「待复核」明确提示当前未断网",
-                  "第 8 项改标为「冷启动延迟（含冷建连与 TLS 握手）」，第 11 项无首页 404 说明更直白",
-                  "撤防与解锁确认弹窗文案更直白，设置页新增更新与开源仓库卡片",
+                  "取消自动全网硬断流，Clash 重载/闪断不再弹窗锁死全网，新增 5 秒网络恢复观察期",
+                  "新增 TUN 绑定身份核验与手动重新绑定，防火墙规则更新失败自动保留原有防线",
+                  "硬核模式目标漂移/直连改为单连接精准止损（含 api.anthropic.com 与 api.openai.com），不动其他应用",
+                  "统一首页/托盘/演练页残留防火墙状态显示，新增严格脱敏本地事件日志（events.log）",
               ],
               "targets": targets,
           }
@@ -191,9 +191,10 @@ jobs:
           开源本地代理健康监控与底层防裸连工具（**Proxy Health & Kill-Switch**），支持 **macOS（Apple Silicon & Intel）** 与 **Windows（x64）**。
 
           ### 本次更新
-          - **应用内自动更新（GitHub Releases 源）**：启动自动静默检查、菜单栏/托盘与设置页支持一键检查、流式下载并强制 **SHA-256 校验**、macOS DMG 自动提取校验替换（支持失败自动回滚）与 Windows 安装包拉起；锁定防裸连期间严格拦截自动重启，防止断网误伤。
-          - **住宅代理偶发超时防误报**：`cdn-cgi/trace` 超时自动静默重试 1 次（遇 `DIRECT` 绝不重试）；代理链未变时黄灯明确提示「待复核 · 当前未断网，仅本次复测 IP 超时」。
-          - **文案与细节打磨**：第 8 项改标为「冷启动延迟（含冷建连与 TLS 握手）」；撤防与解锁弹窗改用更直白的安全带说明；设置页新增版本更新与 GitHub 开源仓库入口。
+          - **彻底告别误断全网**：移除 Clash 重载、TUN 闪断及漂移时的自动全网硬断流，新增 5 秒 `Reconnecting` 恢复观察期，同一网卡恢复后自动继续监控、不弹管理员密码框（手动紧急断流保留在演练页高级区）。
+          - **TUN 身份绑定与失败保底**：核验防火墙绑定的真实 TUN 网卡身份，换网卡时禁止假绿并支持一键重新绑定；规则更新中途失败自动保留已有防线，绝不清空保护。
+          - **目标级精准断连与处置卡**：硬核模式下确认目标命中 `DIRECT` 或节点漂移后，仅通过 Mihomo 单连接接口精准切断该目标的异常连接（覆盖 `api.anthropic.com` / `api.openai.com`，不动微信/浏览器和其他目标），支持逐目标系统通知与防误按回车确认；同节点 IP 变化需间隔 1.5 秒两次独立复测确认。
+          - **状态口径统一与脱敏事件日志**：统一首页、托盘和演练页的防火墙状态（残留紧急硬断流明确红灯警告，绝不伪造已核验）；新增严格字段白名单脱敏的本地诊断日志 `events.log`（总上限 200 KB）。
 
           ### 安装包说明
           - **macOS Apple Silicon (M1–M4)**：`*_aarch64.dmg`

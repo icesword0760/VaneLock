@@ -1,29 +1,30 @@
+mod monitor;
+mod notification;
+use monitor::{spawn_local_clash_watcher, DriftAlerts};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent, Wry};
 use tokio::sync::Mutex;
-use vanelock_core::clash::{fetch_local_topology_fingerprint, LocalTopologyFingerprint};
 use vanelock_core::drill;
+use vanelock_core::events::{EventCode, EventLog, ReasonCode};
 use vanelock_core::guard::GuardEngine;
 use vanelock_core::ip_risk::IpRiskProfiler;
 use vanelock_core::models::{
     AppSnapshot, FirewallPrefs, IpRiskReport, LockLevel, SessionState, TargetPolicy,
 };
-use vanelock_core::probe::run_full_scan;
+use vanelock_core::probe::run_full_scan_with_confirmation;
 use vanelock_core::process::scan_target_processes;
 use vanelock_core::prompt::generate_sanitized_ai_prompt;
-use vanelock_core::sys_audit::{run_network_audit, AuditTriState};
 use vanelock_core::updater::{
     check_for_update, compute_file_sha256, download_verified_release, launch_verified_installer,
     InstallHandoffOutcome, UpdatePhase, UpdateSnapshot,
 };
 
 const PREFS_SCHEMA_VERSION: u32 = 1;
-const LOCKED_REVERIFY_INTERVAL: Duration = Duration::from_secs(120);
 
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -51,6 +52,8 @@ struct PersistedPrefsV1 {
 }
 
 struct AppState {
+    events: EventLog,
+    alerts: std::sync::Mutex<DriftAlerts>,
     engine: Arc<Mutex<GuardEngine>>,
     profiler: Arc<IpRiskProfiler>,
     /// Tracks active scan JoinHandle so superseded/cancelled scans are physically aborted (Codex P0-10!).
@@ -109,12 +112,7 @@ impl AppState {
 }
 
 fn update_tray_tooltip(app: &AppHandle, snap: &AppSnapshot) {
-    let fw_tag = match snap.firewall_state {
-        vanelock_core::models::FirewallState::ArmedVerified => "防裸连已武装",
-        vanelock_core::models::FirewallState::HardBlocked => "已硬断流",
-        vanelock_core::models::FirewallState::RecoveryFailed => "撤防异常",
-        _ => "防裸连未武装",
-    };
+    let fw_tag = &snap.firewall_label;
     let status = match snap.session_state {
         SessionState::Unlocked => format!("VaneLock · 未锁定（{fw_tag}）"),
         SessionState::LockedGreen => format!("VaneLock · 🟢 已锁定（{fw_tag}）"),
@@ -124,6 +122,13 @@ fn update_tray_tooltip(app: &AppHandle, snap: &AppSnapshot) {
         SessionState::TrippedDown => format!("VaneLock · 🚨 Clash 离线（{fw_tag}）"),
         SessionState::EvidenceInsufficient => format!("VaneLock · 🟡 出口证据待复核（{fw_tag}）"),
         SessionState::AwaitingManualRecover => format!("VaneLock · 🟡 待人工确认复核（{fw_tag}）"),
+    };
+    let status = if snap.firewall_severity == "danger" {
+        format!("VaneLock · 🔴 {fw_tag} · {}", snap.firewall_detail)
+    } else if snap.network_state == vanelock_core::models::NetworkState::Reconnecting {
+        format!("VaneLock · 🟡 网络恢复观察中（{fw_tag}）")
+    } else {
+        status
     };
     if let Some(tray) = app.tray_by_id("vanelock-tray") {
         let _ = tray.set_tooltip(Some(status.as_str()));
@@ -138,6 +143,28 @@ fn update_tray_tooltip(app: &AppHandle, snap: &AppSnapshot) {
 }
 
 fn emit_snapshot(app: &AppHandle, snap: &AppSnapshot) {
+    if let Some(state) = app.try_state::<AppState>() {
+        let Ok(mut alerts) = state.alerts.lock() else {
+            return;
+        };
+        if snap.snapshot_revision < alerts.revision {
+            return;
+        }
+        state.events.record_snapshot(snap);
+        let new_alerts = alerts.update(snap);
+        drop(alerts);
+        for item in new_alerts {
+            notification::notify_drift(
+                &item.target_name,
+                item.kind == vanelock_core::models::DriftKind::Direct,
+            );
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.unminimize();
+                let _ = w.show();
+                let _ = w.request_user_attention(Some(tauri::UserAttentionType::Critical));
+            }
+        }
+    }
     update_tray_tooltip(app, snap);
     let _ = app.emit("vanelock://state", snap);
 }
@@ -232,44 +259,61 @@ async fn spawn_coordinated_scan(
     engine: Arc<Mutex<GuardEngine>>,
     profiler: Arc<IpRiskProfiler>,
     handle_slot: Arc<Mutex<Option<tauri::async_runtime::JoinHandle<()>>>>,
-    bump_network: bool,
 ) -> AppSnapshot {
     let mut slot = handle_slot.lock().await;
-    if let Some(old) = slot.take() {
-        old.abort();
-    }
-
-    let (epoch, targets, guarded_browsers, initial_snap) = {
+    let (epoch, initial_snap) = {
         let mut eng = engine.lock().await;
-        if bump_network {
-            eng.bump_network_generation();
+        // Coalesce concurrent scans. Only abort tasks already invalidated by a user change.
+        if eng.probe_state() == vanelock_core::models::ProbeState::Scanning {
+            return eng.snapshot();
+        }
+        if let Some(old) = slot.take() {
+            old.abort();
         }
         let epoch = eng.begin_scan();
-        let snap = eng.snapshot();
-        emit_snapshot(&app, &snap);
-        (epoch, eng.targets().to_vec(), eng.guarded_browsers().to_vec(), snap)
+        (epoch, eng.snapshot())
     };
-
-    let app_c = app.clone();
-    let eng_c = Arc::clone(&engine);
-    let prof_c = Arc::clone(&profiler);
+    emit_snapshot(&app, &initial_snap);
+    let targets = initial_snap.targets.clone();
+    let guarded_browsers = initial_snap.guarded_browsers.clone();
+    let baselines = initial_snap
+        .session
+        .as_ref()
+        .map(|s| s.baselines.clone())
+        .unwrap_or_default();
     let armed = matches!(
         initial_snap.firewall_state,
         vanelock_core::models::FirewallState::ArmedVerified
             | vanelock_core::models::FirewallState::HardBlocked
     );
-    let handle = tauri::async_runtime::spawn(async move {
-        let report = run_full_scan(epoch, &targets, &guarded_browsers, prof_c, armed).await;
-        let procs = scan_target_processes(&targets);
-        let snap = {
-            let mut eng = eng_c.lock().await;
-            let _accepted = eng.apply_scan_report(report, procs);
-            eng.snapshot()
+    *slot = Some(tauri::async_runtime::spawn(async move {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let scan = run_full_scan_with_confirmation(
+            epoch.clone(),
+            &targets,
+            &guarded_browsers,
+            profiler,
+            armed,
+            &baselines,
+            tx,
+        );
+        tokio::pin!(scan);
+        let report = loop {
+            tokio::select! {
+                result = &mut scan => break result,
+                Some(id) = rx.recv() => {
+                    let mut eng = engine.lock().await;
+                    if eng.mark_confirming(&epoch, id) {
+                        emit_snapshot(&app, &eng.snapshot());
+                    }
+                }
+            }
         };
-        emit_snapshot(&app_c, &snap);
-    });
-
-    *slot = Some(handle);
+        let procs = scan_target_processes(&targets);
+        let mut eng = engine.lock().await;
+        eng.apply_scan_report(report, procs);
+        emit_snapshot(&app, &eng.snapshot());
+    }));
     initial_snap
 }
 
@@ -465,7 +509,6 @@ async fn run_scan(app: AppHandle, state: State<'_, AppState>) -> Result<AppSnaps
         Arc::clone(&state.engine),
         Arc::clone(&state.profiler),
         Arc::clone(&state.active_scan_handle),
-        false,
     )
     .await)
 }
@@ -623,13 +666,61 @@ async fn get_firewall_info(state: State<'_, AppState>) -> Result<serde_json::Val
     )
 }
 
+fn log_action<T>(
+    state: &AppState,
+    reason: ReasonCode,
+    run: impl FnOnce() -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    state.events.action(EventCode::ActionStarted, reason);
+    let result = tokio::task::block_in_place(run);
+    state.events.action(
+        if result.is_ok() {
+            EventCode::ActionSucceeded
+        } else {
+            EventCode::ActionFailed
+        },
+        reason,
+    );
+    result
+}
+
+#[tauri::command]
+async fn rebind_firewall(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<AppSnapshot, String> {
+    let mut eng = state.engine.lock().await;
+    let result = log_action(&state, ReasonCode::Rebind, || eng.rebind_firewall());
+    let snap = eng.snapshot();
+    emit_snapshot(&app, &snap);
+    result.map(|_| snap).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn emergency_hard_block(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<AppSnapshot, String> {
+    let mut slot = state.active_scan_handle.lock().await;
+    let mut eng = state.engine.lock().await;
+    let result = log_action(&state, ReasonCode::HardBlock, || eng.emergency_hard_block());
+    if result.is_ok() {
+        if let Some(handle) = slot.take() {
+            handle.abort();
+        }
+    }
+    let snap = eng.snapshot();
+    emit_snapshot(&app, &snap);
+    result.map(|_| snap).map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 async fn arm_firewall_preview(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<AppSnapshot, String> {
     let mut eng = state.engine.lock().await;
-    let result = tokio::task::block_in_place(|| eng.arm_firewall_preview());
+    let result = log_action(&state, ReasonCode::Arm, || eng.arm_firewall_preview());
     let snap = eng.snapshot();
     emit_snapshot(&app, &snap);
     result.map(|_| snap).map_err(|e| e.to_string())
@@ -664,7 +755,9 @@ async fn run_drill_disarm_verify(
 ) -> Result<drill::DrillResult, String> {
     let mut slot = state.active_scan_handle.lock().await;
     let mut eng = state.engine.lock().await;
-    let result = tokio::task::block_in_place(|| drill::run_drill_disarm_verify(&mut eng));
+    let result = log_action(&state, ReasonCode::Clear, || {
+        drill::run_drill_disarm_verify(&mut eng)
+    });
     if result.is_ok() {
         if let Some(h) = slot.take() {
             h.abort();
@@ -690,7 +783,13 @@ async fn lock_session(
     expected_probe_id: Option<u64>,
 ) -> Result<AppSnapshot, String> {
     let mut eng = state.engine.lock().await;
-    let result = tokio::task::block_in_place(|| eng.lock(allow_warnings, expected_probe_id));
+    let result = if eng.lock_level() == LockLevel::Hardcore {
+        log_action(&state, ReasonCode::Arm, || {
+            eng.lock(allow_warnings, expected_probe_id)
+        })
+    } else {
+        eng.lock(allow_warnings, expected_probe_id)
+    };
     let snap = eng.snapshot();
     emit_snapshot(&app, &snap);
     result.map(|_| snap).map_err(|e| e.to_string())
@@ -700,7 +799,11 @@ async fn lock_session(
 async fn unlock_session(app: AppHandle, state: State<'_, AppState>) -> Result<AppSnapshot, String> {
     let mut slot = state.active_scan_handle.lock().await;
     let mut eng = state.engine.lock().await;
-    let result = tokio::task::block_in_place(|| eng.unlock());
+    let result = if eng.lock_level() == LockLevel::Hardcore {
+        log_action(&state, ReasonCode::Clear, || eng.unlock())
+    } else {
+        eng.unlock()
+    };
     if result.is_ok() {
         if let Some(h) = slot.take() {
             h.abort();
@@ -758,93 +861,6 @@ async fn build_ai_fix_prompt(state: State<'_, AppState>) -> Result<AiPromptPaylo
         text: generate_sanitized_ai_prompt(&snap),
         probe_id,
     })
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct CombinedLocalWatchKey {
-    clash: Option<LocalTopologyFingerprint>,
-    sys_proxy: AuditTriState,
-    sys_proxy_detail: String,
-    route_iface: Option<String>,
-    route_gateway: Option<String>,
-    ipv6_state: AuditTriState,
-    ipv6_detail: String,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum WatcherState {
-    Uninitialized,
-    Observed(CombinedLocalWatchKey),
-}
-
-fn spawn_local_clash_watcher(
-    app: AppHandle,
-    engine: Arc<Mutex<GuardEngine>>,
-    profiler: Arc<IpRiskProfiler>,
-    handle_slot: Arc<Mutex<Option<tauri::async_runtime::JoinHandle<()>>>>,
-) {
-    tauri::async_runtime::spawn(async move {
-        let mut state = WatcherState::Uninitialized;
-        let mut last_firewall_read = Instant::now();
-        let mut last_locked_reverify = Instant::now();
-        let mut ticker = tokio::time::interval(Duration::from_secs(2));
-        loop {
-            ticker.tick().await;
-
-            // ALWAYS enforce 300s report TTL independently of network jitter (Codex P0-08 & NEW-P1-02!).
-            let periodic_due = {
-                let mut eng = engine.lock().await;
-                if last_firewall_read.elapsed() >= Duration::from_secs(15) {
-                    last_firewall_read = Instant::now();
-                    if eng.refresh_firewall() {
-                        emit_snapshot(&app, &eng.snapshot());
-                    }
-                }
-                if eng.check_report_expiry() {
-                    emit_snapshot(&app, &eng.snapshot());
-                }
-                eng.is_locked() && last_locked_reverify.elapsed() >= LOCKED_REVERIFY_INTERVAL
-            };
-
-            // Check Clash local topology (including rules fingerprint) + OS proxy/route/gateway/IPv6 (ZERO external traffic!)
-            let clash_fp = fetch_local_topology_fingerprint().await;
-            let sys = run_network_audit();
-            let key = CombinedLocalWatchKey {
-                clash: clash_fp,
-                sys_proxy: sys.system_proxy,
-                sys_proxy_detail: sys.system_proxy_detail,
-                route_iface: sys.route_1111_interface,
-                route_gateway: sys.route_1111_gateway,
-                ipv6_state: sys.ipv6_public_route,
-                ipv6_detail: sys.ipv6_detail,
-            };
-
-            let next = WatcherState::Observed(key);
-            let mut should_rescan = periodic_due;
-            let mut bump_net = false;
-
-            if next != state {
-                let was_uninit = state == WatcherState::Uninitialized;
-                state = next;
-                if !was_uninit {
-                    should_rescan = true;
-                    bump_net = true;
-                }
-            }
-
-            if should_rescan {
-                last_locked_reverify = Instant::now();
-                let _ = spawn_coordinated_scan(
-                    app.clone(),
-                    Arc::clone(&engine),
-                    Arc::clone(&profiler),
-                    Arc::clone(&handle_slot),
-                    bump_net,
-                )
-                .await;
-            }
-        }
-    });
 }
 
 fn restore_main_window(app: &AppHandle) {
@@ -917,7 +933,11 @@ pub fn run() {
             let quit_i = MenuItem::with_id(app, "quit", "退出 VaneLock", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&status_i, &sep1, &show_i, &scan_i, &update_i, &sep2, &quit_i])?;
 
+            // A missing data directory disables diagnostics only, never protection.
+            let events = app.path().app_data_dir().map(EventLog::new).unwrap_or_default();
             app.manage(AppState {
+                events,
+                alerts: Default::default(),
                 engine: Arc::clone(&engine),
                 profiler: Arc::clone(&profiler),
                 active_scan_handle: Arc::clone(&active_scan_handle),
@@ -961,7 +981,7 @@ pub fn run() {
                         let p_c = Arc::clone(&prof_for_menu);
                         let h_c = Arc::clone(&handle_for_menu);
                         tauri::async_runtime::spawn(async move {
-                            let _ = spawn_coordinated_scan(app_c, e_c, p_c, h_c, false).await;
+                            let _ = spawn_coordinated_scan(app_c, e_c, p_c, h_c).await;
                         });
                     }
                     "check_update" => {
@@ -974,7 +994,10 @@ pub fn run() {
                             let _ = run_update_check_inner(app_c, u_c, dir_c, false).await;
                         });
                     }
-                    "quit" => app.exit(0),
+                    "quit" => {
+                        app.state::<AppState>().events.flush();
+                        app.exit(0)
+                    }
                     _ => {}
                 })
                 .on_tray_icon_event(|tray, event| {
@@ -998,6 +1021,9 @@ pub fn run() {
                 .show_menu_on_left_click(false);
 
             let _tray = tray_builder.build(app)?;
+            if let Ok(guard) = engine.try_lock() {
+                emit_snapshot(app.handle(), &guard.snapshot());
+            }
 
             spawn_local_clash_watcher(
                 app.handle().clone(),
@@ -1018,6 +1044,8 @@ pub fn run() {
             get_snapshot,
             get_firewall_info,
             arm_firewall_preview,
+            rebind_firewall,
+            emergency_hard_block,
             emergency_clear_firewall,
             run_drill_verify_firewall,
             run_drill_leak_probe,

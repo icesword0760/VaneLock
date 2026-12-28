@@ -37,13 +37,17 @@ pub fn run_drill_verify_firewall(engine: &mut GuardEngine) -> Result<DrillResult
         FirewallState::Disabled | FirewallState::ReadOnlyPreview
     ) {
         engine.refresh_firewall();
+        if engine.driver().verification_unavailable() {
+            return Ok(result(
+                "failed",
+                "当前无权限核验防火墙，请以管理员身份复查。未向公网发包。",
+            ));
+        }
         return Ok(result("not_armed", "未武装，请先武装防裸连"));
     }
     let (actual, summary) = engine.driver().verified_snapshot().inspect_err(|_| {
         // Declining a read-only verification prompt is not a failed disarm.
-        if engine.firewall_state() != FirewallState::RecoveryFailed {
-            engine.set_verified(FirewallState::Preparing);
-        }
+        engine.refresh_firewall();
     })?;
     ensure!(
         protected(actual) && !summary.trim().is_empty(),
@@ -110,8 +114,8 @@ enum Probe {
 fn classify(err: &io::Error) -> Probe {
     use io::ErrorKind::*;
     match err.kind() {
-        TimedOut | ConnectionRefused | PermissionDenied | NetworkUnreachable | HostUnreachable
-        | NetworkDown | AddrNotAvailable => Probe::Blocked,
+        PermissionDenied | NetworkUnreachable | HostUnreachable | NetworkDown
+        | AddrNotAvailable => Probe::Blocked,
         ConnectionReset | UnexpectedEof => Probe::Reached,
         _ => Probe::Unknown,
     }
@@ -163,7 +167,7 @@ async fn loopback() -> io::Result<()> {
 async fn bounded(f: impl std::future::Future<Output = (Probe, String)>) -> (Probe, String) {
     timeout(LIMIT, f)
         .await
-        .unwrap_or((Probe::Blocked, "2.5 秒超时，未收到回包".into()))
+        .unwrap_or((Probe::Unknown, "2.5 秒超时，不能确认数据是否发出".into()))
 }
 fn verdict(probes: [Probe; 3], local: bool, verified: bool) -> DrillResult {
     if probes.contains(&Probe::Reached) {
@@ -189,13 +193,11 @@ pub async fn run_drill_leak_probe(engine: &mut GuardEngine) -> Result<DrillResul
     if let Some(stop) = tun_gate(status) {
         return Ok(stop);
     }
-    let pre_state = engine.driver().inspect_status();
-    if matches!(
-        pre_state,
-        FirewallState::Disabled | FirewallState::ReadOnlyPreview
-    ) {
-        engine.refresh_firewall();
-        return Ok(result("not_armed", "未武装，请先武装防裸连"));
+    // This explicit drill is the only time an elevated read may be requested.
+    // Residual disk records alone must never authorize a public probe.
+    let preflight = run_drill_verify_firewall(engine)?;
+    if preflight.status != "passed" || !protected(engine.firewall_state()) {
+        return Ok(preflight);
     }
     if let Some(stop) = tun_gate(tun_status().await) {
         return Ok(stop);
@@ -208,22 +210,10 @@ pub async fn run_drill_leak_probe(engine: &mut GuardEngine) -> Result<DrillResul
     );
     let local = matches!(local, Ok(Ok(())));
     let outcomes = [v4.0, dns.0, v6.0];
-    // Verify kernel rules ONCE after probing (avoids prompting macOS admin password twice in 3s!).
-    let post_verify = if outcomes.contains(&Probe::Reached) {
-        None
-    } else {
-        run_drill_verify_firewall(engine).ok()
-    };
-    let verified = !outcomes.contains(&Probe::Reached)
-        && tun_status().await == Tun::Off
-        && post_verify
-            .as_ref()
-            .is_some_and(|r| r.status == "passed");
-    let mut r = verdict(
-        outcomes,
-        local,
-        verified && protected(engine.firewall_state()),
-    );
+    // Read passively after the drill. Do not prompt for a second elevation.
+    engine.refresh_firewall();
+    let verified = tun_status().await == Tun::Off && protected(engine.firewall_state());
+    let mut r = verdict(outcomes, local, verified);
     for (name, (state, detail)) in [("IPv4 HTTPS", v4), ("UDP DNS", dns), ("IPv6 HTTPS", v6)] {
         r.details.push(format!(
             "{name} · {} · {detail}",
@@ -280,5 +270,35 @@ mod tests {
             run_drill_verify_firewall(&mut e).unwrap().status,
             "not_armed"
         );
+    }
+}
+
+#[cfg(test)]
+mod safety_tests {
+    use super::*;
+
+    #[test]
+    fn timeout_and_peer_refusal_are_not_positive_evidence_of_blocking() {
+        assert_eq!(classify(&io::ErrorKind::TimedOut.into()), Probe::Unknown);
+        assert_eq!(
+            classify(&io::ErrorKind::ConnectionRefused.into()),
+            Probe::Unknown
+        );
+        assert_eq!(
+            classify(&io::ErrorKind::PermissionDenied.into()),
+            Probe::Blocked
+        );
+    }
+
+    #[test]
+    fn residual_is_never_authority_to_probe_or_pass_a_drill() {
+        for state in [
+            FirewallState::ResidualArmed,
+            FirewallState::ResidualHardBlocked,
+            FirewallState::Preparing,
+            FirewallState::RecoveryFailed,
+        ] {
+            assert!(!protected(state));
+        }
     }
 }

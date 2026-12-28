@@ -30,7 +30,7 @@ clear_rules() {
     rules=$(pfctl -a com.vanelock -sr) || return 1
     main=$(pfctl -sr) || return 1
     [ -z "$rules" ] && ! echo "$main" | grep -q 'anchor "com.vanelock"' || return 1
-    rm -f mode.state kernel.rules vanelock.anchor.conf pf.wrapper.conf manage.sh
+    rm -f mode.state kernel.rules vanelock.anchor.conf pf.wrapper.conf manage.sh tun.index binding.boot.id
 }
 verify() {
     info=$(pfctl -s info)
@@ -58,6 +58,39 @@ case "$1" in
  armed|hard_blocked) mode=$1;;
  *) exit 1;;
 esac
+# Snapshot before replacing any file. An update failure must restore the existing
+# anchor without flushing its rules, releasing its token, or reloading the main ruleset.
+had_protection=no
+previous_rules=$(pfctl -a com.vanelock -sr)
+main_rules=$(pfctl -sr)
+if [ -n "$previous_rules" ] || [ -f mode.state ] || [ -f vanelock.anchor.conf ]; then had_protection=yes; fi
+backup=$(mktemp -d "$dir/rollback.XXXXXXXX")
+for file in mode.state kernel.rules vanelock.anchor.conf pf.wrapper.conf manage.sh tun.index binding.boot.id; do
+    if [ -f "$file" ]; then cp -p "$file" "$backup/$file"; fi
+done
+if [ -f "$plist" ]; then cp -p "$plist" "$backup/plist"; fi
+rollback() {
+    trap - EXIT
+    if [ "$had_protection" = yes ]; then
+        for file in mode.state kernel.rules vanelock.anchor.conf pf.wrapper.conf manage.sh tun.index binding.boot.id; do
+            if [ -f "$backup/$file" ]; then cp -p "$backup/$file" "$file"; else rm -f "$file"; fi
+        done
+        if [ -f "$backup/plist" ]; then cp -p "$backup/plist" "$plist"; else rm -f "$plist"; fi
+        if [ -f "$backup/vanelock.anchor.conf" ]; then
+            pfctl -a com.vanelock -f vanelock.anchor.conf || echo '恢复旧防护失败，现有拒绝规则未主动清除' >&2
+        else
+            # A pre-versioned installation may have no saved config. Preserve the
+            # captured kernel rules rather than treating it as an initial arm.
+            echo "$previous_rules" > "$backup/previous.rules"
+            pfctl -a com.vanelock -f "$backup/previous.rules" || echo '旧防护无法重载，规则未主动清除' >&2
+        fi
+    else
+        clear_rules || echo '撤防失败，请执行离线急救命令' >&2
+    fi
+    rm -rf "$backup"
+    exit 1
+}
+trap rollback EXIT
 # BEGIN_INSTALL
 if [ "$1" != boot ]; then
     cat > manage.sh.new <<'END_MANAGER'
@@ -75,14 +108,10 @@ load anchor "com.vanelock" from "/Library/Application Support/VaneLock/pf/vanelo
 WRAPPER
     pfctl -n -a com.vanelock -f vanelock.anchor.conf.new
     mv vanelock.anchor.conf.new vanelock.anchor.conf
+    printf '%s\n' '@TUN_INDEX@' > tun.index
+    echo "$boot" > binding.boot.id
 fi
 # END_INSTALL
-rollback() {
-    trap - EXIT
-    clear_rules || echo '撤防失败，请执行离线急救命令' >&2
-    exit 1
-}
-trap rollback EXIT
 if [ ! -s pf.token ] || [ "$(cat boot.id 2>/dev/null || :)" != "$boot" ]; then
     echo "$boot" > boot.id
     result=$(pfctl -E 2>&1)
@@ -90,7 +119,11 @@ if [ ! -s pf.token ] || [ "$(cat boot.id 2>/dev/null || :)" != "$boot" ]; then
     case "$token" in ''|*[!0-9]*) echo "无法取得 PF token" >&2; exit 1;; esac
     (umask 077; echo "$token" > pf.token)
 fi
-pfctl -f pf.wrapper.conf
+if [ "$had_protection" = yes ] && echo "$main_rules" | grep -q 'anchor "com.vanelock"'; then
+    pfctl -a com.vanelock -f vanelock.anchor.conf
+else
+    pfctl -f pf.wrapper.conf
+fi
 if [ "$mode" = hard_blocked ]; then
     pfctl -k 0.0.0.0/0
     pfctl -K 0.0.0.0/0
@@ -114,3 +147,4 @@ PLIST
     else rm -f "$plist"; fi
 fi
 trap - EXIT
+rm -rf "$backup"

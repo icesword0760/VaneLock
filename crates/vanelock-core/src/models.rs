@@ -236,6 +236,8 @@ pub enum FirewallState {
     ReadOnlyPreview,
     Preparing,
     ArmedVerified,
+    ResidualArmed,
+    ResidualHardBlocked,
     HardBlocked,
     Recovering,
     RecoveryFailed,
@@ -338,9 +340,30 @@ pub struct SanitizedIssue {
     pub blocking: bool,
 }
 
+/// In-memory only. Never export controller connection IDs or process metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetConnectionEvidence {
+    pub id: String,
+    pub proxy_chain: Vec<String>,
+    pub actionable: bool,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum IpConfirmation {
+    #[default]
+    NotNeeded,
+    Confirmed,
+    Unstable,
+    Inconclusive,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TargetObservation {
+    #[serde(skip)]
+    pub live_connections: Vec<TargetConnectionEvidence>,
+    #[serde(skip)]
+    pub ip_confirmation: IpConfirmation,
     pub target_id: String,
     pub evidence: EvidenceGrade,
     pub evidence_label: String,
@@ -450,6 +473,8 @@ pub struct BrowserAuditInfo {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScanReport {
+    #[serde(skip)]
+    pub controller: Option<crate::clash::ClashDiscovery>,
     pub epoch: ProbeEpoch,
     pub clash_up: bool,
     pub controller_error: Option<String>,
@@ -498,9 +523,29 @@ pub struct ProtectionSession {
     pub manual_recovery_required: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DriftKind {
+    Direct,
+    Node,
+    ProbeIp,
+    UnstableIp,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectionAction {
+    pub requested: usize,
+    pub closed: usize,
+    pub still_present: usize,
+    pub unknown: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DriftItem {
+    pub kind: DriftKind,
+    pub action: ConnectionAction,
     pub target_id: String,
     pub target_name: String,
     pub expected_display: String,
@@ -554,6 +599,12 @@ pub struct AppSnapshot {
     pub os: String,
     pub phase_notice: String,
     pub firewall_state: FirewallState,
+    pub firewall_label: String,
+    pub firewall_detail: String,
+    pub firewall_severity: String,
+    pub bound_tun_device: Option<String>,
+    pub rebind_required: bool,
+    pub confirming_targets: Vec<String>,
     pub network_state: NetworkState,
     pub session_state: SessionState,
     pub probe_state: ProbeState,

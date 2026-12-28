@@ -4,7 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import { Icon, Lamp, type IconName, type LampTone } from "./icons";
 import type {
   AppSnapshot,
-  FirewallInfo, FirewallState, DrillResult,
+  FirewallInfo, DrillResult,
   CheckItem,
   IpRiskReport,
   LockLevel,
@@ -21,10 +21,12 @@ type ModalKind =
   | { type: "force_lock"; warnCount: number; probeId: number }
   | { type: "unlock"; refreshError?: string }
   | { type: "clear"; drill: boolean }
-  | { type: "offline_rescue" };
+  | { type: "offline_rescue" }
+  | { type: "rebind" }
+  | { type: "hard_block" };
 
 const GITHUB_REPO_URL = "https://github.com/icesword0760/VaneLock";
-const APP_VERSION = "v0.2.1";
+const APP_VERSION = "v0.3.0";
 
 function formatBytes(bytes: number): string {
   if (!bytes || bytes <= 0) return "0 B";
@@ -32,11 +34,6 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-const firewallLabels: Record<FirewallState, [string, LampTone]> = {
-  disabled: ["防裸连未开启", "gray"], read_only_preview: ["仅监控", "gray"],
-  armed_verified: ["防裸连生效中", "green"], hard_blocked: ["已硬断流", "red"],
-  recovery_failed: ["撤防异常", "red"], preparing: ["检测到残留规则", "amber"], recovering: ["关闭中", "amber"],
-};
 const drills = [
   [
     "run_drill_verify_firewall",
@@ -47,7 +44,7 @@ const drills = [
   [
     "run_drill_leak_probe",
     "模拟 Clash 崩溃，测会不会漏真 IP",
-    "先手动关掉 Clash 的虚拟网卡（TUN）或退出 Clash，再点右侧按钮。软件会尝试直连公网发 3 个测试包，全被拦死才算过关。",
+    "先手动关掉 Clash 的虚拟网卡（TUN）或退出 Clash，再点右侧按钮。软件会进行有限范围的直连测试，超时或无响应不能单独证明数据没有发出。",
     "开始测漏",
   ],
   [
@@ -115,6 +112,7 @@ export default function App() {
   const [ddOpen, setDdOpen] = useState(false);
   const [updatePopoverOpen, setUpdatePopoverOpen] = useState(false);
   const [modal, setModal] = useState<ModalKind>(null);
+  const modalRef = useRef<HTMLDivElement>(null);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
 
   // Pure-IP Risk Profiler state with in-flight + sequence guard (Codex P2-04 & NEW-P1-09)
@@ -158,15 +156,40 @@ export default function App() {
     if (snap?.firewallState === "recovery_failed") setModal({ type: "offline_rescue" });
   }, [snap?.firewallState]);
 
+  useEffect(() => {
+    // A restored window or newly opened dialog must never focus a destructive action.
+    if (modal) modalRef.current?.focus();
+  }, [modal]);
+  useEffect(() => {
+    const clearDestructiveFocus = () => {
+      const active = document.activeElement;
+      if (active instanceof HTMLElement && (active.dataset.destructive || active.classList.contains("btn-danger"))) active.blur();
+    };
+    const onRestore = () => {
+      clearDestructiveFocus();
+      window.requestAnimationFrame(clearDestructiveFocus);
+    };
+    window.addEventListener("focus", onRestore);
+    document.addEventListener("visibilitychange", onRestore);
+    return () => {
+      window.removeEventListener("focus", onRestore);
+      document.removeEventListener("visibilitychange", onRestore);
+    };
+  }, []);
+
   const runFirewall = async (cmd: string) => {
     if (busy) return;
     setBusy(cmd);
     setModal(null);
     try {
-      if (cmd === "arm_firewall_preview") {
+      if (["arm_firewall_preview", "rebind_firewall", "emergency_hard_block"].includes(cmd)) {
         acceptSnapshot(await invoke<AppSnapshot>(cmd));
         setResults({});
-        showToast("防裸连已武装，演练结束后请撤防");
+        showToast(cmd === "rebind_firewall"
+          ? "防火墙已重新绑定，请重新检测出口"
+          : cmd === "emergency_hard_block"
+            ? "已执行紧急断流，需要手动解除"
+            : "防裸连已武装，演练结束后请撤防");
       } else {
         const result = await invoke<DrillResult>(cmd);
         if (cmd === "emergency_clear_firewall") {
@@ -373,7 +396,7 @@ export default function App() {
       acceptSnapshot(updated);
       if (updated.probeState === "scanning" && updated.activeProbeId !== null) {
         manualScanProbeIdRef.current = updated.activeProbeId;
-        showToast("已开始只读体检，请稍候…");
+        showToast("已开始体检，请稍候…");
       }
     } catch (e) {
       manualScanProbeIdRef.current = null;
@@ -610,7 +633,7 @@ export default function App() {
   }
 
   let centerMain = "待检测";
-  let centerSub = "点击圆盘开始只读体检";
+  let centerSub = "点击圆盘开始体检";
   if (report && !clashUp) {
     centerMain = report.controllerError ? "接口异常" : "Clash 离线";
     centerSub = report.controllerError ? "本地控制接口读取失败" : "请先启动 Clash Verge（虚拟网卡）";
@@ -687,7 +710,7 @@ export default function App() {
       centerSub = `${snap.drifted[0].targetName} 偏离基线 ${snap.drifted[0].expectedDisplay}`;
     }
     guideCls = "gc-red";
-    guideText = `出口偏离：${snap.drifted.map((d) => `${d.targetName} (${d.expectedDisplay} → ${d.actualDisplay})`).join("、")}。`;
+    guideText = `检测到出口偏离。${snap.drifted.map((d) => `${d.targetName} (${d.expectedDisplay} → ${d.actualDisplay})`).join("、")}。`;
   } else if (snap.sessionState === "tripped_down") {
     dialCls = "dial-tripped";
     arcStroke = "#d1342c";
@@ -697,7 +720,18 @@ export default function App() {
     pillTxt = "Clash 离线";
     centerMain = "Clash 离线";
     guideCls = "gc-red";
-    guideText = "检测到 Clash 已退出或失联！请尽快恢复 Clash。";
+    guideText = "检测到 Clash 已退出或失联，请检查 Clash。";
+  } else if (snap.networkState === "reconnecting" || snap.confirmingTargets.length > 0) {
+    dialCls = "dial-locked-warn";
+    arcStroke = "#d99007";
+    dashOffset = C * 0.15;
+    pillCls = "sp-amber";
+    pillIcon = "refresh";
+    pillTxt = snap.confirmingTargets.length > 0 ? "出口变化复核中" : "网络恢复观察中";
+    guideCls = "gc-amber";
+    guideText = snap.confirmingTargets.length > 0
+      ? "正在独立复测出口变化，复核期间不会因此关闭业务连接。"
+      : "正在等待 Clash 和 TUN 稳定，随后会自动复核。";
   } else if (snap.sessionState === "evidence_insufficient") {
     dialCls = "dial-locked-warn";
     arcStroke = "#d99007";
@@ -708,8 +742,8 @@ export default function App() {
     guideCls = "gc-amber";
     guideText =
       snap.degradedTargets.length > 0
-        ? `当前未断网，仅本次出口复测未拿到 IP 回显：${snap.degradedTargets.join("、")}。可点圆盘立即重测，或等下轮自动复核。`
-        : "体检报告已超过 5 分钟有效期，当前未断网。请点击圆盘重新检测以确认出口未漂移。";
+        ? `本次未拿到 ${snap.degradedTargets.join("、")} 的充分出口证据。可点圆盘重测，或等下轮自动复核。`
+        : "当前出口证据待复核。请点击圆盘重新检测，防火墙状态以页面提示为准。";
   } else if (snap.sessionState === "awaiting_manual_recover") {
     dialCls = "dial-locked-warn";
     arcStroke = "#d99007";
@@ -718,7 +752,7 @@ export default function App() {
     pillIcon = "alertTriangle";
     pillTxt = "策略已切回 · 待确认复核";
     guideCls = "gc-amber";
-    guideText = "检测到出口已回到原基线。硬核策略要求人工确认复核后才恢复绿灯，防止静默自动放行。";
+    guideText = "检测到出口已回到原基线，可确认复核并继续监控。复核监控不会重新安装仍有效的防火墙。";
   } else if (isScanning) {
     dialCls = "dial-scanning";
     arcStroke = "#e55b0c";
@@ -736,7 +770,7 @@ export default function App() {
     guideCls = "gc-green";
     guideText = ipDegradedToNode
       ? "部分目标暂未回显 IP，锁定期间仅监控其代理链变化。"
-      : `正在监控出口与路由变化（${lvlShort}策略，${activeTargets.length} 个守卫目标已冻结，每 2 分钟自动复核）。`;
+      : `正在监控出口与路由变化（${lvlShort}策略，${activeTargets.length} 个守卫目标已冻结，定期自动复核）。`;
   } else if (snap.sessionState === "locked_with_warnings") {
     dialCls = "dial-locked-warn";
     arcStroke = "#d99007";
@@ -800,7 +834,8 @@ export default function App() {
     guideText = "收到纯 IP 回显，但这次请求是否经过代理仍待确认。";
   }
 
-  const [fwLabel, fwTone] = firewallLabels[snap.firewallState];
+  const fwLabel = snap.firewallLabel;
+  const fwTone: LampTone = { neutral: "gray", warning: "amber", danger: "red", success: "green" }[snap.firewallSeverity] as LampTone;
   const rescue = (
     <div className="drill-rescue">
       在{snap.os === "windows" ? " PowerShell " : "终端"}执行以下命令，仅清除 VaneLock 保护。
@@ -810,25 +845,56 @@ export default function App() {
       }}>复制急救命令</button>
     </div>
   );
-  const hasResidualFirewall =
-    !isLocked &&
-    (snap.firewallState === "preparing" ||
-      snap.firewallState === "armed_verified" ||
-      snap.firewallState === "hard_blocked");
-  if (snap.firewallState === "hard_blocked") {
+  const hasResidualFirewall = !isLocked && !["disabled", "read_only_preview"].includes(snap.firewallState);
+  const hardBlocked = ["hard_blocked", "residual_hard_blocked"].includes(snap.firewallState);
+  if (hardBlocked || snap.rebindRequired || snap.firewallSeverity === "danger") {
     guideCls = "gc-red";
-    guideText = isLocked
-      ? "已硬断流。请恢复 Clash 和原节点后重检并人工复核。如需直接恢复联网，请解锁撤防。"
-      : "检测到上次留下的紧急硬断流仍在生效（软件可能曾异常退出）。点击下方按钮即可关闭防火墙恢复联网。";
-  } else if (snap.firewallState === "recovery_failed") {
+    guideText = snap.firewallDetail;
+    dialCls = "dial-tripped";
+    arcStroke = "#d1342c";
+    pillCls = "sp-red";
+    pillIcon = "alertOctagon";
+    pillTxt = fwLabel;
+    leftStatusLamp = "red";
+    leftStatusTxt = isLocked ? "保护告警" : "未锁定";
+    if (hardBlocked) {
+      centerMain = snap.firewallState === "residual_hard_blocked" ? "可能仍在断流" : "已紧急断流";
+      centerSub = "可手动清除规则恢复网络";
+    } else if (snap.rebindRequired) {
+      centerMain = "网卡绑定已变化";
+      centerSub = "请重新绑定当前 TUN";
+    }
+  } else if (snap.drifted.length > 0) {
+    // A loss of firewall verification must not hide an independently confirmed target drift.
     guideCls = "gc-red";
-    guideText = "无法确认防火墙状态。请前往演练页检查规则，或执行离线急救恢复联网。";
-  } else if (hasResidualFirewall) {
+    guideText += ` ${snap.firewallDetail}`;
+    dialCls = "dial-tripped";
+    arcStroke = "#d1342c";
+    pillCls = "sp-red";
+    pillIcon = "alertOctagon";
+    pillTxt = `${snap.drifted.length} 个目标出口偏离`;
+    leftStatusLamp = "red";
+    leftStatusTxt = "漂移告警";
+  } else if (isLocked && (snap.networkState === "reconnecting" || snap.confirmingTargets.length > 0 || snap.sessionState === "tripped_down" || snap.sessionState === "tripped_prerequisite")) {
+    guideText += ` ${snap.firewallDetail}`;
+  } else if (hasResidualFirewall || ["residual_armed", "preparing"].includes(snap.firewallState)) {
     guideCls = "gc-amber";
-    guideText =
-      "检测到上次留下的防裸连防火墙仍在系统中生效（软件可能曾重启或异常退出）。你可以直接点右上角重新「锁定」继续监控，或点下方按钮关闭防火墙恢复普通上网。";
+    guideText = snap.firewallDetail;
+    leftStatusLamp = "amber";
+    leftStatusTxt = isLocked ? "监控中" : "未锁定";
+    dialCls = "dial-locked-warn";
+    arcStroke = "#d99007";
+    pillCls = "sp-amber";
+    pillIcon = "alertTriangle";
+    pillTxt = fwLabel;
   } else if (snap.firewallState === "armed_verified") {
-    guideText += " 系统防裸连生效中。";
+    guideText += ` ${snap.firewallDetail}`;
+  }
+  if (snap.networkState === "reconnecting" || snap.confirmingTargets.length > 0) {
+    if (leftStatusLamp === "green") {
+      leftStatusLamp = "amber";
+      leftStatusTxt = snap.confirmingTargets.length > 0 ? "出口变化复核中" : "网络恢复观察中";
+    }
   }
   const driftIds = new Set(snap.drifted.map((d) => d.targetId));
   const displayTargetId =
@@ -873,7 +939,7 @@ export default function App() {
             <Lamp tone={leftStatusLamp} size={11} />
             <span>{leftStatusTxt}</span>
           </span>
-          <span className={`phase-pill sp-${fwTone}`} title={snap.phaseNotice}>
+          <span className={`phase-pill sp-${fwTone}`} title={snap.firewallDetail}>
             {fwLabel}
           </span>
         </div>
@@ -1061,8 +1127,8 @@ export default function App() {
                 </span>
                 <span>{snap.lockLevel === "hardcore" ? <Icon name="check" size={13} /> : null}</span>
                 <div className="dd-tip">
-                  <strong>硬核策略 · 漂移须人工复核</strong>
-                  请求管理员权限启用系统级防火墙。出口偏离、Clash 离线或接管失效时硬断流。
+                  <strong>硬核策略 · 防裸连与目标止损</strong>
+                  请求管理员权限启用系统防火墙。网络抖动保持现有保护，确认异常后仅尝试关闭对应连接，客户端仍可重连。
                 </div>
               </div>
               <div
@@ -1138,7 +1204,7 @@ export default function App() {
                 {activeTargets.map((t) => {
                   const obs = report.observations[t.id];
                   const checks = report.perTargetChecks[t.id] ?? [];
-                  const hasFail = checks.some((c) => c.status === "fail");
+                  const hasFail = checks.some((c) => c.status === "fail") || !!obs?.directDetected;
                   const hasWarn = checks.some((c) => c.status === "warn");
                   const isDrift = driftIds.has(t.id);
                   const routeOnly = isRouteOnlyTarget(t);
@@ -1200,7 +1266,36 @@ export default function App() {
 
             <div className={`guide-card ${guideCls}`}>{guideText}</div>
 
+            {snap.drifted.length > 0 && (
+              <section className="drift-action-card" aria-label="出口漂移处置" aria-live="polite">
+                <h2><Icon name="alertOctagon" size={15} />出口变化需要处理</h2>
+                {snap.drifted.map((drift) => (
+                  <div className="drift-action-item" key={drift.targetId}>
+                    <strong>{drift.targetName}{drift.kind === "direct" ? " 命中 DIRECT 直连" : drift.kind === "probe_ip" || drift.kind === "unstable_ip" ? " 探针出口发生变化" : " 使用了其他节点"}</strong>
+                    <div className="drift-route"><span>原来 {drift.expectedDisplay}</span><Icon name="arrowRight" size={12} /><span>现在 {drift.actualDisplay}</span></div>
+                    <p>{drift.reason}</p>
+                    {drift.action.requested > 0 ? (
+                      <p>已请求切断 {drift.action.requested} 条异常连接，确认关闭 {drift.action.closed} 条。其他软件与网页未受影响。
+                        {drift.action.stillPresent > 0 && `仍有 ${drift.action.stillPresent} 条连接存在。`}
+                        {drift.action.unknown > 0 && `另有 ${drift.action.unknown} 条无法确认关闭结果。`}
+                      </p>
+                    ) : (
+                      <p>{effectiveLevel === "standard" ? "标准锁定仅监控报警，本次未请求关闭连接。" : "本次没有执行连接关闭。只有能明确归属并确认异常的连接才会尝试止损。"}</p>
+                    )}
+                  </div>
+                ))}
+                <p className="drift-action-note">切回原节点前，请暂停向该目标发请求。客户端继续使用时会建立新连接，一次断连无法持续拦截。</p>
+                <div className="drift-action-buttons">
+                  <button className="btn" disabled={isScanning || !!busy} onClick={handleScan}><Icon name="refresh" size={13} />已切回原节点，重新检测</button>
+                  <button className="btn" data-destructive="true" disabled={!!busy} onClick={() => void openUnlockModal()}>解锁并改用新出口</button>
+                </div>
+              </section>
+            )}
+
             <div className="action-row">
+              {snap.rebindRequired && (
+                <button className="btn btn-amber" disabled={!!busy || isScanning} onClick={() => setModal({ type: "rebind" })}>重新绑定当前 TUN</button>
+              )}
               {snap.sessionState === "awaiting_manual_recover" && (
                 <button className="btn btn-green" onClick={handleConfirmManualRecover}>
                   <Icon name="check" size={13} />
@@ -1215,7 +1310,7 @@ export default function App() {
                   <span>排查与恢复步骤</span>
                 </button>
               )}
-              {hasResidualFirewall && (
+              {(hasResidualFirewall || hardBlocked) && (
                 <button className="btn btn-danger" disabled={!!busy} onClick={() => setModal({ type: "clear", drill: false })}>
                   <Icon name="unlock" size={13} />
                   <span>关闭残留防火墙</span>
@@ -1504,7 +1599,7 @@ export default function App() {
               <span className="page-title"><Icon name="flask" size={15} />防裸连自检演习</span>
             </div>
             <div className="policy-legend" style={{ marginTop: -4, marginBottom: 10 }}>
-              像消防演习一样提前验证：万一 Clash 突然崩溃，防火墙是不是真的能把外网拦死、一滴真实 IP 都不漏（<strong>平时日常使用无需点这页</strong>）。
+              检查规则与有限范围的连通性结果。此演习不能替代物理网卡抓包，也不能单独证明零泄漏（<strong>平时日常使用无需点这页</strong>）。
             </div>
             <section className="sec-box drill-card">
               <div className="drill-row">
@@ -1517,11 +1612,9 @@ export default function App() {
                 <span className={`phase-pill sp-${fwTone}`}><Lamp tone={fwTone} size={8} /> {fwLabel}</span>
               </div>
               <div className="trow-sub">
-                {snap.firewallState === "disabled"
-                  ? "当前未开启防裸连。先点下方按钮开启防火墙，再依次做下面 3 步演习（或直接回首页点「硬核锁定」自动开启）。"
-                  : isLocked
-                    ? "当前处于硬核锁定中，防裸连已生效。你可以直接跑第 1、2 步验证；注意跑第 3 步会同时解除本次锁定。"
-                    : "防裸连规则当前正在生效。演习结束后请点下方第 3 步关闭规则，恢复普通上网。"}
+                {snap.firewallDetail}
+                {snap.firewallState === "disabled" && " 请先确认防火墙已开启，再按步骤演习。"}
+                {snap.firewallState === "armed_verified" && isLocked && " 第 3 步会同时解除本次锁定。"}
               </div>
               {snap.firewallState === "disabled" && (
                 <div className="drill-actions">
@@ -1546,6 +1639,16 @@ export default function App() {
                 </div>
               )}
             </section>
+            {snap.rebindRequired && (
+              <div className="drill-actions">
+                <button className="btn btn-amber" disabled={!!busy || isScanning} onClick={() => setModal({ type: "rebind" })}>重新绑定当前 TUN</button>
+              </div>
+            )}
+            <details className="sec-box sec-box-muted emergency-block-section">
+              <summary>手动紧急断流</summary>
+              <p className="trow-sub">硬核锁定期间可主动执行，可能中断整台电脑的外网连接，Clash 恢复后仍需手动解除。</p>
+              <button className="btn btn-danger" data-destructive="true" disabled={!!busy || hardBlocked || !isLocked || effectiveLevel !== "hardcore"} onClick={() => setModal({ type: "hard_block" })}>紧急断流…</button>
+            </details>
             {drills.map(([cmd, title, help, action], i) => {
               const r = results[cmd];
               const tone = r?.status === "passed" ? "green" : r?.status === "failed" || r?.status === "leaked" ? "red" : "amber";
@@ -2041,7 +2144,27 @@ export default function App() {
 
       {modal && (
         <div className="modal-mask" onClick={() => setModal(null)}>
-          <div className="modal-box" onClick={(e) => e.stopPropagation()}>
+          <div className="modal-box" ref={modalRef} role="dialog" aria-modal="true" aria-label="操作确认" tabIndex={-1} onClick={(e) => e.stopPropagation()} onKeyDown={(e) => { if (e.key === "Escape") setModal(null); }}>
+            {modal.type === "rebind" && (
+              <>
+                <div className="modal-title modal-title-amber">重新绑定当前 Clash TUN？</div>
+                <div className="modal-body">{snap.firewallDetail}<p>这一步会请求管理员授权，更新保护规则。更新失败时保留已有防线，完成后请重新检测出口。</p></div>
+                <div className="modal-actions">
+                  <button className="btn" onClick={() => setModal(null)}>取消</button>
+                  <button className="btn btn-amber" disabled={!!busy} onClick={() => void runFirewall("rebind_firewall")}>确认重新绑定</button>
+                </div>
+              </>
+            )}
+            {modal.type === "hard_block" && (
+              <>
+                <div className="modal-title modal-title-red">确认执行整机紧急断流？</div>
+                <div className="modal-body">此操作可能中断 Clash 和其他软件的外网连接。网络恢复后也不会自动解除。需要恢复联网时，请点击「清除防火墙」或使用离线急救命令。</div>
+                <div className="modal-actions">
+                  <button className="btn" onClick={() => setModal(null)}>取消</button>
+                  <button className="btn btn-danger" data-destructive="true" disabled={!!busy} onClick={() => void runFirewall("emergency_hard_block")}>确认紧急断流</button>
+                </div>
+              </>
+            )}
             {modal.type === "force_lock" && (
               <>
                 <div className="modal-title modal-title-amber">
@@ -2096,6 +2219,7 @@ export default function App() {
                   </button>
                   <button
                     className={`btn ${modal.refreshError || snap.processScanError || snap.runningProcesses.length > 0 ? "btn-danger" : "btn-green"}`}
+                    data-destructive="true"
                     onClick={handleConfirmUnlock}
                   >
                     <Icon name="unlock" size={13} />
@@ -2110,7 +2234,7 @@ export default function App() {
                 <div className="modal-title modal-title-red">确认关闭防裸连防火墙并解锁？</div>
                 <div className="modal-body">
                   <p style={{ marginTop: 0, marginBottom: 8 }}>
-                    仅清除 VaneLock 写入的系统规则并解除锁定，<strong>不会改动 Clash 配置，也不会影响其他防火墙规则</strong>。只要 Clash 正常开着，流量仍照常走代理，不会立刻暴露真实 IP。
+                    仅清除 VaneLock 写入的系统规则并解除锁定，<strong>不会改动 Clash 配置</strong>。撤防后请自行确认 Clash 的 TUN 和分流规则，当前出口是否安全仍需复核。
                   </p>
                   <p style={{ marginTop: 0, marginBottom: 0 }}>
                     <strong>注意：</strong>关闭后相当于解开安全带——万一后续 Clash 断开、崩溃或重启，系统不会再帮你自动断网兜底。如果接下来要关 Clash 或换节点，请先退出 Claude 等敏感应用。
@@ -2130,7 +2254,7 @@ export default function App() {
                   <span>本地排查与恢复步骤（无需联网）</span>
                 </div>
                 <div className="modal-body">
-                  1. <strong>恢复原出口监控</strong>：打开 Clash Verge → 确认虚拟网卡（TUN）已开启且策略组切回原节点 → 回到 VaneLock 点击圆盘重检并点击「确认复核」。
+                  1. <strong>恢复原出口监控</strong>：打开 Clash Verge，确认虚拟网卡（TUN）已开启且策略组切回原节点，再回到 VaneLock 重检。若提示网卡变化，请先重新绑定。
                   <br />
                   2. <strong>恢复联网</strong>　如果应用内撤防失败，请使用离线命令。
                   {rescue}

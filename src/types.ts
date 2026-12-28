@@ -14,6 +14,8 @@ export type FirewallState =
   | "read_only_preview"
   | "preparing"
   | "armed_verified"
+  | "residual_armed"
+  | "residual_hard_blocked"
   | "hard_blocked"
   | "recovering"
   | "recovery_failed";
@@ -145,6 +147,8 @@ export interface DriftItem {
   expectedDisplay: string;
   actualDisplay: string;
   reason: string;
+  kind: "direct" | "node" | "probe_ip" | "unstable_ip";
+  action: { requested: number; closed: number; stillPresent: number; unknown: number };
 }
 
 export interface RunningProcess {
@@ -185,6 +189,12 @@ export interface AppSnapshot {
   os: string;
   phaseNotice: string;
   firewallState: FirewallState;
+  firewallLabel: string;
+  firewallDetail: string;
+  firewallSeverity: "neutral" | "warning" | "danger" | "success";
+  boundTunDevice: string | null;
+  rebindRequired: boolean;
+  confirmingTargets: string[];
   networkState: NetworkState;
   sessionState: SessionState;
   probeState: ProbeState;

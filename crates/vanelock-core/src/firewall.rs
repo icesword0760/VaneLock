@@ -26,9 +26,78 @@ impl FirewallArmConfig {
         }
     }
 }
+// Existing v0.2.x provider metadata is a tuple. Decode it explicitly so an upgrade
+// can inspect and preserve the old policy without silently adopting a new plan.
+#[cfg(any(windows, test))]
+#[derive(serde::Serialize, serde::Deserialize)]
+struct InstalledWfpPolicy {
+    schema_version: u32,
+    config: FirewallArmConfig,
+    hard_blocked: bool,
+}
+#[cfg(any(windows, test))]
+fn decode_windows_policy_metadata(bytes: &[u8]) -> Result<(FirewallArmConfig, bool)> {
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum Stored {
+        Versioned(InstalledWfpPolicy),
+        Legacy((FirewallArmConfig, bool)),
+    }
+    match serde_json::from_slice(bytes)? {
+        Stored::Versioned(policy) => {
+            ensure!(
+                policy.schema_version == 1,
+                "不支持的 WFP 规则版本，现有规则已保留"
+            );
+            Ok((policy.config, policy.hard_blocked))
+        }
+        Stored::Legacy(tuple) => Ok(tuple),
+    }
+}
+#[cfg(any(windows, test))]
+struct FirewallUpdateFailure {
+    committed: bool,
+    error: anyhow::Error,
+}
+/// Verify the replacement while the transaction can still abort. A later read failure
+/// leaves the committed policy installed and must never trigger a cleanup transaction.
+#[cfg(any(windows, test))]
+fn execute_firewall_update(
+    begin: impl FnOnce() -> Result<()>,
+    replace: impl FnOnce() -> Result<()>,
+    mut verify: impl FnMut() -> Result<()>,
+    commit: impl FnOnce() -> Result<()>,
+    abort: impl FnOnce(),
+) -> std::result::Result<(), FirewallUpdateFailure> {
+    begin().map_err(|error| FirewallUpdateFailure {
+        committed: false,
+        error,
+    })?;
+    if let Err(error) = replace().and_then(|_| verify()).and_then(|_| commit()) {
+        abort();
+        return Err(FirewallUpdateFailure {
+            committed: false,
+            error,
+        });
+    }
+    verify().map_err(|error| FirewallUpdateFailure {
+        committed: true,
+        error,
+    })
+}
 pub trait FirewallDriver: Send + Sync {
     fn driver_name(&self) -> &'static str;
     fn inspect_status(&self) -> FirewallState;
+    fn bound_tun_device(&self) -> Option<String> {
+        None
+    }
+    /// Last recorded name for explanatory UI only. This does not verify a binding.
+    fn recorded_tun_device(&self) -> Option<String> {
+        None
+    }
+    fn verification_unavailable(&self) -> bool {
+        false
+    }
     fn arm(&self, cfg: &FirewallArmConfig) -> Result<FirewallState>;
     fn hard_block(&self, prefs: &FirewallPrefs) -> Result<FirewallState>;
     fn disarm(&self) -> Result<FirewallState>;

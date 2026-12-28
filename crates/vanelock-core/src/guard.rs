@@ -1,4 +1,8 @@
+mod drift;
 mod firewall_ops;
+pub use drift::CloseCandidate;
+use std::time::{Duration, Instant};
+
 use crate::firewall::{FirewallArmConfig, FirewallDriver};
 use std::sync::Arc;
 use crate::models::{
@@ -28,6 +32,14 @@ pub struct PrefsStateBackup {
 
 pub struct GuardEngine {
     driver: Arc<dyn FirewallDriver>,
+    bound_tun_device: Option<String>,
+    recorded_tun_device: Option<String>,
+    verification_unavailable: bool,
+    settle_until: Option<Instant>,
+    confirming_targets: Vec<String>,
+    handled_ids: BTreeMap<String, drift::CloseAttempt>,
+    // A scan that started before a live incident cannot clear it.
+    live_incidents: BTreeMap<String, u64>,
     os: String,
     snapshot_revision: u64,
     firewall_state: FirewallState,
@@ -81,6 +93,13 @@ impl GuardEngine {
             os: os.to_string(),
             snapshot_revision: 1,
             firewall_state: driver.inspect_status(),
+            bound_tun_device: driver.bound_tun_device(),
+            recorded_tun_device: driver.recorded_tun_device(),
+            verification_unavailable: driver.verification_unavailable(),
+            settle_until: None,
+            confirming_targets: vec![],
+            handled_ids: BTreeMap::new(),
+            live_incidents: BTreeMap::new(),
             driver,
             network_state: NetworkState::Healthy,
             session_state: SessionState::Unlocked,
@@ -165,6 +184,29 @@ impl GuardEngine {
             },
         };
         self.bump_snapshot();
+    }
+
+    pub fn report_tun(&self) -> Option<&str> {
+        self.last_report.as_ref()?.tun_device.as_deref()
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.snapshot_revision
+    }
+
+    /// Tag lightweight connection reads as well as full scans. A delayed reply
+    /// from a previous session can never be applied to a new baseline.
+    pub fn observation_epoch(&self) -> Option<ProbeEpoch> {
+        let mut epoch = self.last_report.as_ref()?.epoch.clone();
+        epoch
+            .protection_session_id
+            .clone_from(&self.session.as_ref()?.session_id);
+        epoch.network_generation = self.network_generation;
+        Some(epoch)
+    }
+
+    pub fn session(&self) -> Option<&ProtectionSession> {
+        self.session.as_ref()
     }
 
     pub fn is_locked(&self) -> bool {
@@ -263,12 +305,59 @@ impl GuardEngine {
             self.probe_state = ProbeState::Cancelled;
         }
         self.active_probe = None;
+        self.confirming_targets.clear();
         if mark_stale && self.last_report.is_some() {
             self.report_stale = true;
         }
     }
 
+    pub fn connection_read_failed(&mut self, epoch: &ProbeEpoch) -> bool {
+        if self.observation_epoch().as_ref() != Some(epoch)
+            || !matches!(
+                self.session_state,
+                SessionState::LockedGreen | SessionState::LockedWithWarnings
+            )
+        {
+            return false;
+        }
+        self.session_state = SessionState::EvidenceInsufficient;
+        self.degraded_targets = vec!["本地控制器连接列表暂不可读".into()];
+        self.bump_snapshot();
+        true
+    }
+
+    pub fn mark_confirming(&mut self, epoch: &ProbeEpoch, id: String) -> bool {
+        if self.active_probe.as_ref() != Some(epoch)
+            || epoch.network_generation != self.network_generation
+            || !self
+                .session
+                .as_ref()
+                .is_some_and(|s| s.baselines.contains_key(&id))
+            || self.confirming_targets.contains(&id)
+        {
+            return false;
+        }
+        self.confirming_targets.push(id);
+        if self.drifted.is_empty() {
+            self.session_state = SessionState::EvidenceInsufficient;
+        }
+        self.bump_snapshot();
+        true
+    }
+
+    pub fn observing_topology(&self) -> bool {
+        self.settle_until
+            .is_some_and(|until| Instant::now() < until)
+    }
+
+    pub fn recheck_due(&self) -> bool {
+        self.settle_until
+            .is_some_and(|until| Instant::now() >= until)
+            && self.active_probe.is_none()
+    }
+
     pub fn begin_scan(&mut self) -> ProbeEpoch {
+        self.confirming_targets.clear();
         self.probe_state = ProbeState::Scanning;
         let probe_id = self.next_probe_id;
         self.next_probe_id += 1;
@@ -290,7 +379,10 @@ impl GuardEngine {
     pub fn bump_network_generation(&mut self) {
         self.network_generation += 1;
         self.network_state = NetworkState::Reconnecting;
-        self.cancel_active_scan(true);
+        self.settle_until = Some(Instant::now() + Duration::from_secs(5));
+        // Let in-flight work finish. Its old generation cannot authorize actions or green.
+        self.report_stale = true;
+        self.confirming_targets.clear();
         // Immediately revoke stale green/warning-ok when local network/topology changes while locked
         // so continuous jitter can NEVER leave a false green light (Codex P0-08 / NEW-P0-01!).
         if self.session.is_some()
@@ -332,6 +424,13 @@ impl GuardEngine {
         }
 
         self.active_probe = None;
+        self.confirming_targets.clear();
+        if report.epoch.network_generation != self.network_generation || self.observing_topology() {
+            self.probe_state = ProbeState::Cancelled;
+            self.bump_snapshot();
+            return false;
+        }
+        self.settle_until = None;
         self.probe_state = ProbeState::Completed;
         self.report_stale = false;
         self.expiry_notified_probe_id = None;
@@ -350,9 +449,10 @@ impl GuardEngine {
         } else {
             NetworkState::Offline
         };
+        self.live_incidents
+            .retain(|_, seen| *seen >= report.epoch.probe_id);
         self.last_report = Some(report);
         self.recompute_session_state();
-        self.enforce_trip();
         self.bump_snapshot();
         true
     }
@@ -481,7 +581,17 @@ impl GuardEngine {
         if self.is_locked() {
             return Err("当前已处于锁定状态".to_string());
         }
-        if self.report_stale {
+        if matches!(
+            self.firewall_state,
+            FirewallState::HardBlocked
+                | FirewallState::ResidualHardBlocked
+                | FirewallState::RecoveryFailed
+                | FirewallState::Preparing
+                | FirewallState::Recovering
+        ) {
+            return Err("请先核验或清除上次防火墙规则".into());
+        }
+        if self.report_stale || self.network_state == NetworkState::Reconnecting {
             return Err("守卫目标或网络已变更，请重新检测后再锁定".to_string());
         }
         let report = self
@@ -496,6 +606,9 @@ impl GuardEngine {
         {
             return Err("检测报告已过期，请先重新检测后再锁定".to_string());
         }
+        if self.lock_level == LockLevel::Hardcore && !Self::controller_identified(report) {
+            return Err("无法确认唯一的 Clash 内核，请检查控制器和服务模式".into());
+        }
         if !report.clash_up || report.blocking_issues > 0 || !report.tun_verified {
             return Err("存在阻塞级前提缺失（Clash 离线 / TUN 未接管 / IPv6 风险），禁止锁定".to_string());
         }
@@ -506,6 +619,22 @@ impl GuardEngine {
                 .observations
                 .get(&t.id)
                 .ok_or_else(|| format!("报告缺少 {} 的观测数据，请重新检测", t.short_name))?;
+            if obs
+                .proxy_chain
+                .first()
+                .is_none_or(|leaf| leaf.trim().is_empty())
+                || obs.live_connections.iter().any(|c| {
+                    c.proxy_chain.first() != obs.proxy_chain.first()
+                        || c.proxy_chain
+                            .iter()
+                            .any(|n| n.eq_ignore_ascii_case("DIRECT"))
+                })
+            {
+                return Err(format!(
+                    "{} 存在多条出口或缺少节点证据，请复核后再锁定",
+                    t.short_name
+                ));
+            }
             if obs.direct_detected
                 || obs
                     .proxy_chain
@@ -596,11 +725,9 @@ impl GuardEngine {
         });
         self.drifted.clear();
         self.degraded_targets.clear();
-        self.session_state = if allow_warnings && warnings > 0 {
-            SessionState::LockedWithWarnings
-        } else {
-            SessionState::LockedGreen
-        };
+        self.handled_ids.clear();
+        self.live_incidents.clear();
+        self.recompute_session_state();
         self.bump_snapshot();
         Ok(())
     }
@@ -625,22 +752,16 @@ impl GuardEngine {
         if !self.drifted.is_empty() || !self.degraded_targets.is_empty() {
             return Err(anyhow!("当前出口仍存在偏离或证据不足，无法解除告警"));
         }
-        let warnings = report.warn_issues > 0 || sess.force_warn_count > 0;
-        if sess.level == LockLevel::Hardcore {
-            self.arm_current()?;
-        }
         self.session.as_mut().unwrap().manual_recovery_required = false;
-        self.session_state = if warnings {
-            SessionState::LockedWithWarnings
-        } else {
-            SessionState::LockedGreen
-        };
+        self.recompute_session_state();
         self.bump_snapshot();
         Ok(())
     }
 
     fn reset_session(&mut self) {
         self.session = None;
+        self.handled_ids.clear();
+        self.live_incidents.clear();
         self.drifted.clear();
         self.degraded_targets.clear();
         self.session_state = SessionState::Unlocked;
@@ -674,138 +795,6 @@ impl GuardEngine {
         self.bump_snapshot();
     }
 
-    fn recompute_session_state(&mut self) {
-        let Some(sess) = self.session.as_mut() else {
-            self.drifted.clear();
-            self.degraded_targets.clear();
-            self.session_state = SessionState::Unlocked;
-            return;
-        };
-        let Some(report) = &self.last_report else {
-            return;
-        };
-
-        if !report.clash_up {
-            self.drifted.clear();
-            self.degraded_targets.clear();
-            self.session_state = SessionState::TrippedDown;
-            return;
-        }
-
-        if !report.tun_verified || report.blocking_issues > 0 {
-            self.drifted.clear();
-            self.degraded_targets.clear();
-            self.session_state = SessionState::TrippedPrerequisite;
-            return;
-        }
-
-        let mut new_drifts = Vec::new();
-        let mut new_degraded = Vec::new();
-
-        for tid in &sess.target_ids {
-            let tname = self
-                .targets
-                .iter()
-                .find(|t| t.id == *tid)
-                .map(|t| t.short_name.clone())
-                .unwrap_or_else(|| tid.clone());
-
-            let Some(base) = sess.baselines.get(tid) else {
-                new_degraded.push(format!("{tname} (缺少基线)"));
-                continue;
-            };
-            let Some(obs) = report.observations.get(tid) else {
-                new_degraded.push(format!("{tname} (缺少本次观测)"));
-                continue;
-            };
-
-            match base.evidence {
-                EvidenceGrade::A => {
-                    let chain_drifted = !base.proxy_chain.is_empty()
-                        && !obs.proxy_chain.is_empty()
-                        && obs.proxy_chain != base.proxy_chain;
-                    let ip_drifted = match (&base.raw_ip, &obs.raw_ip) {
-                        (Some(exp), Some(act)) => exp != act,
-                        _ => false,
-                    };
-
-                    if ip_drifted {
-                        let exp = base.raw_ip.as_deref().unwrap_or("");
-                        let act = obs.raw_ip.as_deref().unwrap_or("");
-                        let exp_m = mask_ip(exp);
-                        let act_m = mask_ip(act);
-                        let same_mask = exp_m == act_m;
-                        new_drifts.push(DriftItem {
-                            target_id: tid.clone(),
-                            target_name: tname,
-                            expected_display: if same_mask {
-                                format!("{exp_m} ({})", short_ip_fingerprint(exp))
-                            } else {
-                                exp_m
-                            },
-                            actual_display: if same_mask {
-                                format!("{act_m} ({})", short_ip_fingerprint(act))
-                            } else {
-                                act_m
-                            },
-                            reason: "实测公网出口 IP 偏离基线".to_string(),
-                        });
-                    } else if chain_drifted {
-                        new_drifts.push(DriftItem {
-                            target_id: tid.clone(),
-                            target_name: tname,
-                            expected_display: base.proxy_chain.join(" → "),
-                            actual_display: obs.proxy_chain.join(" → "),
-                            reason: "代理链偏离锁定基线".to_string(),
-                        });
-                    } else if obs.evidence != EvidenceGrade::A || obs.raw_ip.is_none() {
-                        if obs.evidence == EvidenceGrade::B {
-                            new_degraded.push(format!("{tname}（代理链未变，仅本次复测 IP 超时）"));
-                        } else {
-                            new_degraded.push(format!("{tname}（本次未测到 IP 回显：{}）", obs.evidence.label()));
-                        }
-                    }
-                }
-                EvidenceGrade::B => {
-                    if matches!(obs.evidence, EvidenceGrade::A | EvidenceGrade::B) {
-                        if !base.proxy_chain.is_empty() && obs.proxy_chain != base.proxy_chain {
-                            new_drifts.push(DriftItem {
-                                target_id: tid.clone(),
-                                target_name: tname,
-                                expected_display: base.proxy_chain.join(" → "),
-                                actual_display: obs.proxy_chain.join(" → "),
-                                reason: "实时代理链偏离锁定基线".to_string(),
-                            });
-                        }
-                    } else {
-                        new_degraded.push(format!("{tname} (活跃连接暂不可见: {})", obs.evidence.label()));
-                    }
-                }
-                EvidenceGrade::C | EvidenceGrade::U => {
-                    new_degraded.push(format!("{tname} (非已验证基线)"));
-                }
-            }
-        }
-
-        self.drifted = new_drifts;
-        self.degraded_targets = new_degraded;
-
-        if !self.drifted.is_empty() {
-            if sess.level == LockLevel::Hardcore {
-                sess.manual_recovery_required = true;
-            }
-            self.session_state = SessionState::TrippedDrift;
-        } else if !self.degraded_targets.is_empty() {
-            self.session_state = SessionState::EvidenceInsufficient;
-        } else if sess.manual_recovery_required {
-            self.session_state = SessionState::AwaitingManualRecover;
-        } else if report.warn_issues > 0 || sess.force_warn_count > 0 {
-            self.session_state = SessionState::LockedWithWarnings;
-        } else {
-            self.session_state = SessionState::LockedGreen;
-        }
-    }
-
     pub fn snapshot(&self) -> AppSnapshot {
         let (can_lock, lock_block_reason) = if self.is_locked() {
             (false, None)
@@ -815,10 +804,15 @@ impl GuardEngine {
                 Err(reason) => (false, Some(reason)),
             }
         };
+        let (firewall_label, firewall_detail, firewall_severity) = self.firewall_copy();
         AppSnapshot {
+            firewall_label, firewall_detail, firewall_severity,
+            bound_tun_device: self.bound_tun_device.clone(),
+            rebind_required: self.rebind_required(),
+            confirming_targets: self.confirming_targets.clone(),
             snapshot_revision: self.snapshot_revision,
             os: self.os.clone(),
-            phase_notice: "硬核锁定会请求管理员权限启用系统防火墙，标准锁定仅监控报警。".to_string(),
+            phase_notice: "硬核锁定会请求管理员权限启用系统防火墙，并可关闭已确认异常的目标连接。标准锁定仅监控报警。".to_string(),
             firewall_state: self.firewall_state,
             network_state: self.network_state,
             session_state: self.session_state,
@@ -851,6 +845,16 @@ mod tests {
 
     pub(super) fn make_obs(tid: &str, grade: EvidenceGrade, ip: Option<&str>, chain: &[&str]) -> TargetObservation {
         TargetObservation {
+            live_connections: if matches!(grade, EvidenceGrade::A | EvidenceGrade::B) {
+                vec![crate::models::TargetConnectionEvidence {
+                    id: format!("test-{tid}"),
+                    proxy_chain: chain.iter().map(|s| s.to_string()).collect(),
+                    actionable: true,
+                }]
+            } else {
+                vec![]
+            },
+            ip_confirmation: Default::default(),
             target_id: tid.to_string(),
             evidence: grade,
             evidence_label: grade.label().to_string(),
@@ -887,6 +891,7 @@ mod tests {
             observations.insert(o.target_id.clone(), o);
         }
         ScanReport {
+            controller: clash_up.then(super::phase2_tests::controller),
             epoch,
             clash_up,
             controller_error: None,
@@ -1056,6 +1061,8 @@ mod tests {
         eng.bump_network_generation();
         assert_eq!(eng.session_state(), SessionState::EvidenceInsufficient);
 
+        eng.settle_until = Some(Instant::now());
+
         // DIRECT chain MUST NEVER be lockable even as Grade B (P0-05)!
         let mut eng_direct = GuardEngine::new();
         only_claude(&mut eng_direct);
@@ -1079,7 +1086,22 @@ mod tests {
 
         let ep2 = eng.begin_scan();
         eng.apply_scan_report(
-            make_report(ep2, true, true, 0, 0, vec![make_obs("claude", EvidenceGrade::A, Some("198.51.100.21"), &["NodeA"])]),
+            make_report(
+                ep2,
+                true,
+                true,
+                0,
+                0,
+                vec![TargetObservation {
+                    ip_confirmation: crate::models::IpConfirmation::Confirmed,
+                    ..make_obs(
+                        "claude",
+                        EvidenceGrade::A,
+                        Some("198.51.100.21"),
+                        &["NodeA"],
+                    )
+                }],
+            ),
             Ok(vec![]),
         );
         assert_eq!(eng.session_state(), SessionState::TrippedDrift);
@@ -1094,8 +1116,7 @@ mod tests {
             make_report(ep4, true, true, 0, 0, vec![make_obs("claude", EvidenceGrade::A, Some("198.51.100.20"), &["NodeA"])]),
             Ok(vec![]),
         );
-        assert_eq!(eng.session_state(), SessionState::AwaitingManualRecover);
-        eng.confirm_manual_recover().unwrap();
+        assert!(!eng.snapshot().session.unwrap().manual_recovery_required);
         assert_eq!(eng.session_state(), SessionState::LockedWithWarnings);
     }
 }
