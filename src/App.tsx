@@ -644,9 +644,17 @@ export default function App() {
     const focused = focusDial && selectedTargetId ? activeTargets.find((t) => t.id === selectedTargetId) : null;
     if (activeTargets.length > 1 && !focused) {
       const ipMeasured = activeTargets.filter((t) => report.observations[t.id]?.evidence === "a").length;
-      const routeConfirmed = activeTargets.filter(
-        (t) => isRouteOnlyTarget(t) && report.observations[t.id]?.evidence === "b"
-      ).length;
+      const routeConfirmed = activeTargets.filter((t) => {
+        const obs = report.observations[t.id];
+        if (!isRouteOnlyTarget(t)) return false;
+        if (obs?.evidence === "b") return true;
+        return (
+          isLocked &&
+          (snap.sessionState === "locked_green" || snap.sessionState === "locked_with_warnings") &&
+          obs?.evidence === "c" &&
+          !!snap.session?.baselines[t.id]
+        );
+      }).length;
       const chains = new Set(activeTargets.flatMap(({ id }) => {
         const obs = report.observations[id];
         return obs && ["a", "b"].includes(obs.evidence) && !obs.directDetected
@@ -818,7 +826,17 @@ export default function App() {
           ? `体检通过！可点右上角「锁定」开启基线监控（${routeOnlyTargets.map((t) => t.shortName).join("、")} 按代理链守卫）。`
           : "体检通过！可点右上角「锁定」开启基线监控。";
     } else {
-      pillTxt = !clashUp ? "Clash 不可用" : totalIssues > 0 ? `检出 ${totalIssues} 项异常` : "暂无活跃流量";
+      const hasIdleTarget = activeTargets.some((t) => {
+        const ev = report.observations[t.id]?.evidence;
+        return !ev || ev === "c" || ev === "u";
+      });
+      pillTxt = !clashUp
+        ? "Clash 不可用"
+        : totalIssues > 0
+          ? `检出 ${totalIssues} 项异常`
+          : hasIdleTarget
+            ? "暂无活跃流量"
+            : "出口待复核";
       guideText = report.rootCause ?? (totalIssues > 0
         ? `检出 ${totalIssues} 项异常，点击下方「查看检测明细」定位具体问题。`
         : snap.lockBlockReason ?? "暂未抓到对应应用的活跃连接，发一次请求后再点圆盘重检即可。");
@@ -1209,8 +1227,16 @@ export default function App() {
                   const isDrift = driftIds.has(t.id);
                   const routeOnly = isRouteOnlyTarget(t);
                   const isStaleData = snap.reportExpired || snap.reportStale;
+                  const lockedIdle =
+                    isLocked &&
+                    (snap.sessionState === "locked_green" || snap.sessionState === "locked_with_warnings") &&
+                    !isDrift &&
+                    !hasFail &&
+                    !hasWarn &&
+                    obs?.evidence === "c" &&
+                    !!snap.session?.baselines[t.id];
                   const isHealthyReady =
-                    obs?.evidence === "a" || (routeOnly && obs?.evidence === "b");
+                    obs?.evidence === "a" || (routeOnly && obs?.evidence === "b") || lockedIdle;
                   const isIpDegraded = !routeOnly && obs?.evidence === "b";
                   const cls = isStaleData
                     ? "stale"
@@ -1219,7 +1245,9 @@ export default function App() {
                       : hasWarn || (!isHealthyReady && !isIpDegraded)
                         ? "warn"
                         : "ok";
-                  const val = exitChipLabel(obs);
+                  const val = lockedIdle
+                    ? (snap.session!.baselines[t.id].proxyChain[0] ?? exitChipLabel(obs))
+                    : exitChipLabel(obs);
                   return (
                     <button
                       key={t.id}
@@ -1236,11 +1264,13 @@ export default function App() {
                       title={
                         isStaleData
                           ? "旧体检数据（已过期或配置已变更），请点击圆盘重新检测"
-                          : focusDial && selectedTargetId === t.id
-                            ? "再次点击返回总览"
-                            : routeOnly
-                              ? "纯路由守卫 · 点击聚焦查看代理节点"
-                              : `${obs?.evidenceLabel ?? ""} · 点击聚焦该目标`
+                          : lockedIdle
+                            ? "当前空闲 · 规则与代理组未变，持续监听新连接"
+                            : focusDial && selectedTargetId === t.id
+                              ? "再次点击返回总览"
+                              : routeOnly
+                                ? "纯路由守卫 · 点击聚焦查看代理节点"
+                                : `${obs?.evidenceLabel ?? ""} · 点击聚焦该目标`
                       }
                     >
                       {isStaleData ? (

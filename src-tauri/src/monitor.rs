@@ -7,7 +7,7 @@ use vanelock_core::clash::{
     close_mihomo_connection_by_id, fetch_connections_only, matches_live_topology,
     revalidate_controller_instance, ClashDiscovery, LocalTopologyFingerprint, LocalTopologyWatcher,
 };
-use vanelock_core::models::{DriftItem, DriftKind, NetworkState, ProbeEpoch, ProtectionSession};
+use vanelock_core::models::{DriftItem, DriftKind, NetworkState, ProbeEpoch};
 use vanelock_core::sys_audit::{run_network_audit, AuditTriState, NetworkAuditSnapshot};
 
 const REVERIFY: Duration = Duration::from_secs(45);
@@ -94,15 +94,12 @@ impl LocalKey {
         }
     }
 
-    fn relevant(&self, session: Option<&ProtectionSession>) -> Self {
+    fn relevant(&self, watched_groups: Option<&[String]>) -> Self {
         let mut key = self.clone();
-        if let (Some(clash), Some(session)) = (&mut key.clash, session) {
-            clash.group_choices.retain(|(name, _)| {
-                session
-                    .baselines
-                    .values()
-                    .any(|base| base.proxy_chain.iter().skip(1).any(|group| group == name))
-            });
+        if let (Some(clash), Some(groups)) = (&mut key.clash, watched_groups) {
+            clash
+                .group_choices
+                .retain(|(name, _)| groups.iter().any(|group| group == name));
         }
         key
     }
@@ -165,11 +162,12 @@ pub(super) fn spawn_local_clash_watcher(
                 let Ok(sys) = sys else { continue };
                 let key = LocalKey::new(clash, sys);
                 let mut eng = engine.lock().await;
-                let session = eng.session();
+                let watched_groups = eng.watched_proxy_groups();
                 let changed = woke
-                    || last_key
-                        .as_ref()
-                        .is_some_and(|old| old.relevant(session) != key.relevant(session));
+                    || last_key.as_ref().is_some_and(|old| {
+                        old.relevant(watched_groups.as_deref())
+                            != key.relevant(watched_groups.as_deref())
+                    });
                 if changed {
                     eng.bump_network_generation();
                 }
@@ -307,7 +305,7 @@ async fn observe_and_respond(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vanelock_core::models::{EvidenceGrade, TargetBaseline};
+    use vanelock_core::models::{EvidenceGrade, ProtectionSession, TargetBaseline};
 
     fn session(id: &str) -> ProtectionSession {
         let base = TargetBaseline {
@@ -323,6 +321,8 @@ mod tests {
             level: LockLevel::Hardcore,
             target_ids: vec!["claude".into(), "codex".into()],
             baselines: BTreeMap::from([("claude".into(), base)]),
+            locked_rules_fingerprint: Some(1),
+            locked_mode: Some("rule".into()),
             locked_at: "2026-01-01T00:00:00Z".parse().unwrap(),
             manual_recovery_required: false,
             force_warn_count: 0,
@@ -366,14 +366,19 @@ mod tests {
     #[test]
     fn t17_unrelated_group_churn_cannot_starve_locked_scans() {
         let s = session("lock");
+        let watched: Vec<String> = s
+            .baselines
+            .values()
+            .flat_map(|base| base.proxy_chain.iter().skip(1).cloned())
+            .collect();
         let before = key();
         let mut after = before.clone();
         for tick in 0..1000 {
             after.clash.as_mut().unwrap().group_choices[1].1 = tick.to_string();
-            assert!(before.relevant(Some(&s)) == after.relevant(Some(&s)));
+            assert!(before.relevant(Some(&watched)) == after.relevant(Some(&watched)));
         }
         after.clash.as_mut().unwrap().group_choices[0].1 = "other".into();
-        assert!(before.relevant(Some(&s)) != after.relevant(Some(&s)));
+        assert!(before.relevant(Some(&watched)) != after.relevant(Some(&watched)));
         assert_eq!(cadence(true), Duration::from_secs(2));
         assert_eq!(cadence(false), Duration::from_secs(10));
     }

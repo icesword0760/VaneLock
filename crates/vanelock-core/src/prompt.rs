@@ -136,6 +136,7 @@ mod tests {
             TargetObservation {
                 live_connections: vec![],
                 ip_confirmation: Default::default(),
+                baseline_chain_intact: false,
                 target_id: "claude".to_string(),
                 evidence: EvidenceGrade::A,
                 evidence_label: EvidenceGrade::A.label().to_string(),
@@ -160,6 +161,7 @@ mod tests {
         );
         let report = ScanReport {
             controller: None,
+            rules_fingerprint: None,
             epoch: ep,
             clash_up: true,
             controller_error: None,

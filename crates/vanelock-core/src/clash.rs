@@ -729,16 +729,8 @@ impl LocalTopologyWatcher {
     }
 
     fn update_rules(&mut self, result: Result<MihomoRulesResp>) {
-        use std::hash::{Hash, Hasher};
         if let Ok(response) = result {
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            response.rules.len().hash(&mut hasher);
-            for rule in response.rules {
-                rule.rule_type.hash(&mut hasher);
-                rule.payload.hash(&mut hasher);
-                rule.proxy.hash(&mut hasher);
-            }
-            self.rules_fingerprint = hasher.finish();
+            self.rules_fingerprint = hash_rules(&response.rules);
         }
     }
 
@@ -788,6 +780,18 @@ impl LocalTopologyWatcher {
             self.rules_fingerprint,
         ))
     }
+}
+
+pub fn hash_rules(rules: &[MihomoRuleEntry]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    rules.len().hash(&mut hasher);
+    for rule in rules {
+        rule.rule_type.hash(&mut hasher);
+        rule.payload.hash(&mut hasher);
+        rule.proxy.hash(&mut hasher);
+    }
+    hasher.finish()
 }
 
 fn topology_fingerprint(

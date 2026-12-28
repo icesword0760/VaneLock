@@ -346,6 +346,8 @@ pub struct TargetConnectionEvidence {
     pub id: String,
     pub proxy_chain: Vec<String>,
     pub actionable: bool,
+    pub process: String,
+    pub host: String,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -364,6 +366,8 @@ pub struct TargetObservation {
     pub live_connections: Vec<TargetConnectionEvidence>,
     #[serde(skip)]
     pub ip_confirmation: IpConfirmation,
+    #[serde(skip)]
+    pub baseline_chain_intact: bool,
     pub target_id: String,
     pub evidence: EvidenceGrade,
     pub evidence_label: String,
@@ -475,6 +479,8 @@ pub struct BrowserAuditInfo {
 pub struct ScanReport {
     #[serde(skip)]
     pub controller: Option<crate::clash::ClashDiscovery>,
+    #[serde(skip)]
+    pub rules_fingerprint: Option<u64>,
     pub epoch: ProbeEpoch,
     pub clash_up: bool,
     pub controller_error: Option<String>,
@@ -518,6 +524,10 @@ pub struct ProtectionSession {
     pub level: LockLevel,
     pub target_ids: Vec<String>,
     pub baselines: BTreeMap<String, TargetBaseline>,
+    #[serde(skip)]
+    pub locked_rules_fingerprint: Option<u64>,
+    #[serde(skip)]
+    pub locked_mode: Option<String>,
     pub force_warn_count: usize,
     pub locked_at: DateTime<Utc>,
     pub manual_recovery_required: bool,

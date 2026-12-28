@@ -48,13 +48,22 @@ fn live_drift(
             hit.proxy_chain[0].clone()
         },
         reason: if !hit.actionable {
-            "目标域名出现异常连接，无法唯一确认所属应用，仅提醒"
+            let proc_label = if hit.process.trim().is_empty() {
+                "未知进程"
+            } else {
+                hit.process.trim()
+            };
+            let host_label = if hit.host.trim().is_empty() {
+                target.domain.as_str()
+            } else {
+                hit.host.trim()
+            };
+            format!("目标域名出现异常连接（{proc_label} · {host_label}），无法唯一确认所属应用，仅提醒")
         } else if direct {
-            "实际业务连接命中 DIRECT"
+            "实际业务连接命中 DIRECT".into()
         } else {
-            "实际业务连接的出口节点偏离基线"
-        }
-        .into(),
+            "实际业务连接的出口节点偏离基线".into()
+        },
         action: Default::default(),
     })
 }
@@ -63,12 +72,25 @@ fn compare_target(
     target: &WatchTarget,
     base: &TargetBaseline,
     obs: &TargetObservation,
+    topology_unchanged: bool,
 ) -> Result<Option<DriftItem>, &'static str> {
     if let Some(drift) = live_drift(target, base, &obs.live_connections) {
         return Ok(Some(drift));
     }
     if obs.direct_detected || is_direct(&obs.proxy_chain) {
         return Err("探针或规则显示直连风险，未确认业务连接");
+    }
+    // A route-only / node-only target (Grade B baseline, e.g. Antigravity) that goes temporarily
+    // idle between requests has no live TCP socket in Mihomo `/connections` (Grade C). When
+    // Clash's rules, mode, and baseline proxy group selection are all confirmed unchanged and
+    // zero abnormal connections exist, keep monitoring green instead of firing false amber noise.
+    if base.evidence == EvidenceGrade::B
+        && obs.evidence == EvidenceGrade::C
+        && obs.live_connections.is_empty()
+        && obs.baseline_chain_intact
+        && topology_unchanged
+    {
+        return Ok(None);
     }
     if !matches!(obs.evidence, EvidenceGrade::A | EvidenceGrade::B)
         || obs.proxy_chain.first() != base.proxy_chain.first()
@@ -166,6 +188,9 @@ impl GuardEngine {
         let machine_blocked = report.blocking_issues > target_failures;
         let mut drifts = Vec::new();
         let mut degraded = Vec::new();
+        let topology_unchanged = sess.locked_rules_fingerprint.is_some()
+            && report.rules_fingerprint == sess.locked_rules_fingerprint
+            && report.clash_mode == sess.locked_mode;
         for target in self
             .targets
             .iter()
@@ -181,7 +206,7 @@ impl GuardEngine {
                 sess.baselines.get(&target.id),
                 report.observations.get(&target.id),
             ) {
-                (Some(base), Some(obs)) => compare_target(target, base, obs),
+                (Some(base), Some(obs)) => compare_target(target, base, obs, topology_unchanged),
                 _ => Err("缺少基线或本次观测"),
             };
             match result {

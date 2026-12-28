@@ -207,6 +207,7 @@ fn build_clash_unavailable_report(
                 direct_detected: false,
                 live_connections: vec![],
                 ip_confirmation: IpConfirmation::NotNeeded,
+                baseline_chain_intact: false,
                 matched_rule: None,
                 isp_summary: c1_badge.to_string(),
                 country_code: None,
@@ -241,6 +242,7 @@ fn build_clash_unavailable_report(
         epoch,
         clash_up: false,
         controller: None,
+        rules_fingerprint: None,
         controller_error: controller_error.clone(),
         clash_version: None,
         clash_mode: None,
@@ -386,6 +388,10 @@ async fn build_live_report(
         epoch,
         clash_up: true,
         controller: Some(snap.discovery.clone()),
+        rules_fingerprint: snap
+            .rules_error
+            .is_none()
+            .then(|| crate::clash::hash_rules(&snap.rules)),
         controller_error: None,
         clash_version: Some(snap.version.version.clone()),
         clash_mode: Some(snap.configs.mode.clone()),
@@ -1228,6 +1234,7 @@ async fn evaluate_target_with_confirmation(
         (None, true) => format!("u:{}", target.id),
     };
 
+    let baseline_chain_intact = baseline.is_some_and(|base| baseline_chain_still_intact(base, snap));
     let obs = TargetObservation {
         target_id: target.id.clone(),
         evidence,
@@ -1242,6 +1249,7 @@ async fn evaluate_target_with_confirmation(
         direct_detected: direct_detected || c12_status == CheckStatus::Fail,
         live_connections: connection_evidence,
         ip_confirmation,
+        baseline_chain_intact,
         matched_rule: matched_rule.clone(),
         isp_summary: isp_summary.clone(),
         country_code: country_code.clone(),
@@ -1530,8 +1538,152 @@ fn connection_matches_domain(target: &WatchTarget, conn: &MihomoConnection) -> b
         })
 }
 
-/// Diagnostic attribution includes ambiguous traffic, while action authorization is deliberately
-/// narrower. Custom domains and shared clients can never authorize automatic connection closure.
+fn is_broad_shared_domain(domain: &str) -> bool {
+    let d = domain.trim_end_matches('.').to_ascii_lowercase();
+    matches!(
+        d.as_str(),
+        "googleapis.com"
+            | "google.com"
+            | "gstatic.com"
+            | "googleusercontent.com"
+            | "amazonaws.com"
+            | "cloudfront.net"
+            | "cloudflare.com"
+            | "azure.com"
+            | "microsoft.com"
+    )
+}
+
+fn is_known_browser(process: &str, path: &str) -> bool {
+    let proc_l = process.to_ascii_lowercase();
+    let path_l = path.replace('\\', "/").to_ascii_lowercase();
+    [
+        "chrome", "firefox", "safari", "msedge", "brave", "chromium", "arc", "vivaldi", "opera",
+    ]
+    .iter()
+    .any(|browser| {
+        proc_l.contains(browser)
+            || path_l.contains(&format!("/{browser}.app/"))
+            || path_l.contains(&format!("/{browser}/"))
+    })
+}
+
+fn is_shared_host_runtime(process: &str, executable: &str) -> bool {
+    [
+        "node",
+        "matou",
+        "terminal",
+        "iterm",
+        "sh",
+        "bash",
+        "zsh",
+        "powershell",
+        "pwsh",
+        "cmd",
+        "code",
+    ]
+    .iter()
+    .any(|host| process.eq_ignore_ascii_case(host) || executable.eq_ignore_ascii_case(host))
+}
+
+/// Cross-platform app bundle / install directory match (macOS `.app` variants + Windows/Linux install folders).
+fn path_matches_bundle(process_path: &str, bundle: &str) -> bool {
+    let norm = process_path.replace('\\', "/").to_ascii_lowercase();
+    let b = bundle.trim().to_ascii_lowercase();
+    if b.is_empty() || norm.is_empty() {
+        return false;
+    }
+    let segments: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
+    if segments.len() < 2 {
+        return false;
+    }
+    let dir_segments = &segments[..segments.len() - 1];
+    let app_exact = format!("{b}.app");
+    let app_prefix = format!("{b} ");
+    let app_cli = format!("{b}cli.app");
+    let win_anthropic = format!("anthropic{b}");
+    for (idx, seg) in dir_segments.iter().enumerate() {
+        if *seg == app_exact
+            || *seg == app_cli
+            || (seg.ends_with(".app") && seg.starts_with(&app_prefix))
+        {
+            return true;
+        }
+        if *seg == b || *seg == win_anthropic {
+            let prev = idx.checked_sub(1).and_then(|i| dir_segments.get(i)).copied();
+            if !matches!(prev, Some("users") | Some("home")) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_target_process(target: &WatchTarget, conn: &MihomoConnection) -> bool {
+    let proc_norm = normalized_process(&conn.metadata.process);
+    if is_known_browser(proc_norm, &conn.metadata.process_path) {
+        return false;
+    }
+    if target
+        .app_bundle_names
+        .iter()
+        .any(|b| path_matches_bundle(&conn.metadata.process_path, b))
+    {
+        return true;
+    }
+    let proc_l = proc_norm.to_ascii_lowercase();
+    target.process_patterns.iter().any(|p| {
+        let pl = p.to_ascii_lowercase();
+        proc_l == pl || proc_l.starts_with(&format!("{pl} "))
+    })
+}
+
+fn connection_matches_dedicated_domain(target: &WatchTarget, conn: &MihomoConnection) -> bool {
+    std::iter::once(&target.domain)
+        .chain(
+            target
+                .related_domains
+                .iter()
+                .filter(|d| !is_broad_shared_domain(d)),
+        )
+        .any(|domain| {
+            domain_matches(&conn.metadata.host, domain)
+                || domain_matches(&conn.metadata.sniff_host, domain)
+        })
+}
+
+fn is_antigravity_actionable_host(target: &WatchTarget, host: &str) -> bool {
+    domain_matches(host, &target.domain)
+        || domain_matches(host, "jetski-webchannel.googleapis.com")
+        || domain_matches(host, "aicode.googleapis.com")
+}
+
+fn baseline_chain_still_intact(base: &TargetBaseline, snap: &ClashRuntimeSnapshot) -> bool {
+    if snap.rules_error.is_some()
+        || snap.connections_error.is_some()
+        || snap.configs.mode.eq_ignore_ascii_case("direct")
+        || is_direct_chain(&base.proxy_chain)
+    {
+        return false;
+    }
+    let Some(expected_leaf) = base.proxy_chain.first().filter(|s| !s.trim().is_empty()) else {
+        return false;
+    };
+    if base.proxy_chain.len() >= 2 {
+        base.proxy_chain[1..].iter().all(|group| {
+            let resolved = resolve_proxy_chain(group, &snap.proxies, 8);
+            !resolved.is_empty()
+                && !is_direct_chain(&resolved)
+                && resolved.first() == Some(expected_leaf)
+        })
+    } else {
+        snap.proxies.contains_key(expected_leaf)
+    }
+}
+
+/// Diagnostic attribution includes ambiguous traffic on dedicated target domains, while broad
+/// shared suffixes (such as `googleapis.com` for Antigravity) require target process identity so
+/// unrelated browser background traffic (e.g. Chrome SafeBrowsing) never pollutes the target.
 pub fn target_connection_evidence(
     target: &WatchTarget,
     conns: &[MihomoConnection],
@@ -1550,21 +1702,42 @@ pub fn target_connection_evidence(
         .as_ref()
         .map(|p| p.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
+    let has_process_identity =
+        !target.app_bundle_names.is_empty() || !target.process_patterns.is_empty();
     conns
         .iter()
         .filter(|conn| {
-            !conn.chains.is_empty()
+            if conn.chains.is_empty()
+                || (!self_name.is_empty()
+                    && normalized_process(&conn.metadata.process).eq_ignore_ascii_case(self_name))
+                || normalized_process(&conn.metadata.process).eq_ignore_ascii_case("vanelock")
+                || (!self_path.is_empty()
+                    && conn.metadata.process_path.to_ascii_lowercase() == self_path)
+            {
+                return false;
+            }
+            if connection_matches_dedicated_domain(target, conn) {
+                return true;
+            }
+            // Broad shared related domains (e.g. googleapis.com) ONLY belong to this target when
+            // originated by the target's own process/bundle.
+            has_process_identity
                 && connection_matches_domain(target, conn)
-                && (self_name.is_empty()
-                    || !normalized_process(&conn.metadata.process).eq_ignore_ascii_case(self_name))
-                && !normalized_process(&conn.metadata.process).eq_ignore_ascii_case("vanelock")
-                && (self_path.is_empty()
-                    || conn.metadata.process_path.to_ascii_lowercase() != self_path)
+                && is_target_process(target, conn)
         })
-        .map(|conn| TargetConnectionEvidence {
-            id: conn.id.clone(),
-            proxy_chain: conn.chains.clone(),
-            actionable: actionable.contains(&(conn as *const MihomoConnection as usize)),
+        .map(|conn| {
+            let host = if !conn.metadata.host.trim().is_empty() {
+                conn.metadata.host.clone()
+            } else {
+                conn.metadata.sniff_host.clone()
+            };
+            TargetConnectionEvidence {
+                id: conn.id.clone(),
+                proxy_chain: conn.chains.clone(),
+                actionable: actionable.contains(&(conn as *const MihomoConnection as usize)),
+                process: conn.metadata.process.clone(),
+                host,
+            }
         })
         .collect()
 }
@@ -1581,50 +1754,54 @@ pub fn find_actionable_connections<'a>(
         .filter(|conn| {
             let process = normalized_process(&conn.metadata.process).to_ascii_lowercase();
             let path = conn.metadata.process_path.to_ascii_lowercase();
-            let known_browser = ["chrome", "firefox", "safari", "msedge", "brave", "chromium"]
-                .iter()
-                .any(|browser| {
-                    process.contains(browser) || path.contains(&format!("/{browser}.app/"))
-                });
-            if known_browser || conn.id.is_empty() || process.is_empty()
-                || !target.process_patterns.iter().any(|p| p.eq_ignore_ascii_case(&process)) {
-                return false;
-            }
             let executable = normalized_process(&path);
-            if [
-                "node",
-                "matou",
-                "terminal",
-                "iterm",
-                "sh",
-                "bash",
-                "zsh",
-                "powershell",
-                "cmd",
-                "code",
-            ]
-            .iter()
-            .any(|host| process == *host || executable == *host)
+            if conn.id.is_empty()
+                || process.is_empty()
+                || is_known_browser(&process, &path)
+                || is_shared_host_runtime(&process, executable)
             {
                 return false;
             }
-            let own_bundle = path.contains(&format!("/{}.app/", target.id));
-            if !path.is_empty()
-                && (!executable.eq_ignore_ascii_case(&process) || (!own_bundle && path.contains(".app/")))
-            {
-                return false;
+            // Codex and ChatGPT share API hosts, but ChatGPT is an independent user activity.
+            let own_bundle = if target.id == "codex" {
+                path_matches_bundle(&path, "codex")
+            } else {
+                target
+                    .app_bundle_names
+                    .iter()
+                    .any(|b| path_matches_bundle(&path, b))
+            };
+            if own_bundle {
+                // Signed/installed helpers inside the target's own bundle/install folder
+                // (e.g. Antigravity.app/.../language_server, Claude.app/.../Claude Helper,
+                // CodexCLI.app/.../codex, Codex (Aperitif).app) must still match binary filename.
+                if !path.is_empty() && !executable.eq_ignore_ascii_case(&process) {
+                    return false;
+                }
+            } else {
+                if !target
+                    .process_patterns
+                    .iter()
+                    .any(|p| p.eq_ignore_ascii_case(&process))
+                {
+                    return false;
+                }
+                if target.id == "codex" && process != "codex" {
+                    return false;
+                }
+                if !path.is_empty()
+                    && (!executable.eq_ignore_ascii_case(&process) || path.contains(".app/"))
+                {
+                    return false;
+                }
             }
             // The broad googleapis.com suffix serves many independent Google activities.
             if target.id == "antigravity"
                 && ![&conn.metadata.host, &conn.metadata.sniff_host]
                     .into_iter()
                     .filter(|host| !host.is_empty())
-                    .all(|host| domain_matches(host, &target.domain))
+                    .all(|host| is_antigravity_actionable_host(target, host))
             {
-                return false;
-            }
-            // Codex and ChatGPT share API hosts, but ChatGPT is an independent user activity.
-            if target.id == "codex" && process != "codex" && !path.contains("/codex.app/") {
                 return false;
             }
             // Conflicting Host and sniffed SNI cannot safely authorize a destructive action.
@@ -1756,17 +1933,6 @@ pub fn find_matching_app_connections<'a>(
     };
     let has_process_identity =
         !target.app_bundle_names.is_empty() || !target.process_patterns.is_empty();
-    let is_bundle_proc = |c: &MihomoConnection| -> bool {
-        target.app_bundle_names.iter().any(|b| {
-            c.metadata
-                .process_path
-                .to_ascii_lowercase()
-                .contains(&format!("/{}.app/", b.to_ascii_lowercase()))
-        }) || target
-            .process_patterns
-            .iter()
-            .any(|p| normalized_process(&c.metadata.process).eq_ignore_ascii_case(p))
-    };
 
     if has_process_identity {
         // Preset targets with explicit app/CLI process signatures MUST match their real process,
@@ -1778,7 +1944,7 @@ pub fn find_matching_app_connections<'a>(
             .filter(|c| {
                 !c.chains.is_empty()
                     && !is_self_proc(c)
-                    && is_bundle_proc(c)
+                    && is_target_process(target, c)
                     && (is_primary_domain(c) || is_related_domain(c))
             })
             .collect()
@@ -2768,6 +2934,7 @@ mod tests {
                 direct_detected: cls1.direct_detected,
                 live_connections: vec![],
                 ip_confirmation: IpConfirmation::NotNeeded,
+                baseline_chain_intact: false,
                 matched_rule: cls1.matched_rule.clone(),
                 isp_summary: "test".to_string(),
                 country_code: Some("US".to_string()),
@@ -2783,6 +2950,7 @@ mod tests {
             epoch: ep.clone(),
             clash_up: true,
             controller: None,
+            rules_fingerprint: None,
             controller_error: None,
             clash_version: Some("v1.19.35".to_string()),
             clash_mode: Some("rule".to_string()),
@@ -3372,6 +3540,109 @@ mod tests {
         .await;
         assert_eq!(count, 1);
         assert!(result.routing.any_direct_observed);
+    }
+
+    #[test]
+    fn v031_chrome_background_googleapis_never_pollutes_antigravity_evidence_or_drift() {
+        let target = &default_targets()[2];
+        let mut ag_primary = live_connection(
+            "ag-primary",
+            "daily-cloudcode-pa.googleapis.com",
+            "language_server",
+            "exit-a",
+        );
+        ag_primary.metadata.process_path =
+            "/Applications/Antigravity.app/Contents/Resources/bin/language_server".into();
+        let mut ag_webchannel = live_connection(
+            "ag-webchannel",
+            "jetski-webchannel.googleapis.com",
+            "language_server",
+            "exit-a",
+        );
+        ag_webchannel.metadata.process_path = ag_primary.metadata.process_path.clone();
+        let mut chrome_sb = live_connection(
+            "chrome-sb",
+            "safebrowsing.googleapis.com",
+            "Google Chrome Helper (Aperitif)",
+            "exit-other",
+        );
+        chrome_sb.metadata.process_path =
+            "/Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Helper (Aperitif).app/Contents/MacOS/Google Chrome Helper (Aperitif)".into();
+        let mut chrome_autofill = live_connection(
+            "chrome-af",
+            "content-autofill.googleapis.com",
+            "Google Chrome Helper",
+            "exit-other",
+        );
+        chrome_autofill.metadata.process_path =
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome Helper".into();
+
+        let conns = [ag_primary.clone(), ag_webchannel.clone(), chrome_sb, chrome_autofill];
+        let evidence = target_connection_evidence(target, &conns);
+        let ids: Vec<&str> = evidence.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, vec!["ag-primary", "ag-webchannel"]);
+        assert!(evidence.iter().all(|e| e.actionable));
+
+        // Dedicated primary Antigravity domain from an unknown process MUST still be captured (alert-only).
+        let direct_leak = live_connection(
+            "curl-leak",
+            "daily-cloudcode-pa.googleapis.com",
+            "curl",
+            "DIRECT",
+        );
+        let with_leak = target_connection_evidence(target, &[ag_primary, direct_leak]);
+        assert_eq!(with_leak.len(), 2);
+        assert!(with_leak.iter().any(|e| e.id == "curl-leak" && !e.actionable));
+    }
+
+    #[test]
+    fn v031_windows_antigravity_and_macos_codex_claude_helpers_are_matched_and_actionable() {
+        let claude = &default_targets()[0];
+        let codex = &default_targets()[1];
+        let antigravity = &default_targets()[2];
+
+        let mut win_ag = live_connection(
+            "win-ag",
+            "daily-cloudcode-pa.googleapis.com",
+            "language_server_windows_x64.exe",
+            "exit-b",
+        );
+        win_ag.metadata.process_path =
+            r"C:\Users\alice\AppData\Local\Programs\Antigravity\resources\app\bin\language_server_windows_x64.exe".into();
+        assert_eq!(find_matching_app_connections(antigravity, &[win_ag.clone()]).len(), 1);
+        assert_eq!(find_actionable_connections(antigravity, &[win_ag]).len(), 1);
+
+        let mut codex_app = live_connection(
+            "codex-app",
+            "chatgpt.com",
+            "Codex (Aperitif)",
+            "exit-b",
+        );
+        codex_app.metadata.process_path =
+            "/Applications/Codex (Aperitif).app/Contents/MacOS/Codex (Aperitif)".into();
+        let mut codex_cli_app = live_connection("codex-cli", "chatgpt.com", "codex", "exit-b");
+        codex_cli_app.metadata.process_path =
+            "/Users/alice/codex-cli/CodexCLI.app/Contents/MacOS/codex".into();
+        assert_eq!(
+            find_actionable_connections(codex, &[codex_app, codex_cli_app]).len(),
+            2
+        );
+
+        let mut claude_helper = live_connection(
+            "claude-helper",
+            "api.anthropic.com",
+            "Claude Helper",
+            "exit-b",
+        );
+        claude_helper.metadata.process_path =
+            "/Applications/Claude.app/Contents/Frameworks/Claude Helper.app/Contents/MacOS/Claude Helper".into();
+        assert_eq!(find_actionable_connections(claude, &[claude_helper]).len(), 1);
+
+        // User home folder named after a target must NEVER match as an install directory.
+        let mut user_named_claude = live_connection("curl-user", "api.anthropic.com", "curl", "DIRECT");
+        user_named_claude.metadata.process_path = r"C:\Users\claude\Downloads\curl.exe".into();
+        assert!(find_matching_app_connections(claude, &[user_named_claude.clone()]).is_empty());
+        assert!(find_actionable_connections(claude, &[user_named_claude]).is_empty());
     }
 
     fn test_system() -> SystemAuditSnapshot {

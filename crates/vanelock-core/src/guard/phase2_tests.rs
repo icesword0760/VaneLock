@@ -622,3 +622,82 @@ fn standard_monitoring_cannot_claim_green_over_a_stale_standalone_binding() {
     assert_eq!(d.disarm_calls.load(Ordering::Relaxed), 0);
     assert_eq!(d.inspect_status(), FirewallState::ArmedVerified);
 }
+
+#[test]
+fn v031_conflict_lock_block_reason_names_offending_process_host_and_node() {
+    let (mut eng, _) = ready();
+    let mut claude = make_obs(
+        "claude",
+        EvidenceGrade::A,
+        Some("198.51.100.1"),
+        &["exit-a", "AI-Group"],
+    );
+    claude.live_connections.push(crate::models::TargetConnectionEvidence {
+        id: "chrome-tab".into(),
+        proxy_chain: vec!["exit-other".into(), "Other-Group".into()],
+        actionable: false,
+        process: "Google Chrome Helper".into(),
+        host: "claude.ai".into(),
+    });
+    let report = make_report(eng.begin_scan(), true, true, 0, 0, vec![claude]);
+    eng.apply_scan_report(report, Ok(vec![]));
+    let snap = eng.snapshot();
+    assert!(!snap.can_lock);
+    let reason = snap.lock_block_reason.expect("block reason");
+    assert!(reason.contains("Google Chrome Helper"), "reason={reason}");
+    assert!(reason.contains("claude.ai"), "reason={reason}");
+    assert!(reason.contains("exit-other"), "reason={reason}");
+    assert!(reason.contains("exit-a"), "reason={reason}");
+}
+
+#[test]
+fn v031_locked_route_only_idle_target_stays_green_when_topology_intact_and_degrades_on_change() {
+    let driver = Arc::new(MockDriver::default());
+    let mut eng = GuardEngine::with_driver(driver);
+    eng.toggle_target("claude").unwrap();
+    eng.toggle_target("codex").unwrap();
+    eng.set_lock_level(LockLevel::Standard).unwrap();
+
+    let ag_active = make_obs("antigravity", EvidenceGrade::B, None, &["exit-a", "AI-Group"]);
+    let mut first = make_report(eng.begin_scan(), true, true, 0, 0, vec![ag_active]);
+    first.rules_fingerprint = Some(42);
+    eng.apply_scan_report(first, Ok(vec![]));
+    eng.lock(false, None).unwrap();
+    assert_eq!(eng.session_state(), SessionState::LockedGreen);
+
+    // 1. Temporarily idle (Grade C, 0 live conns) with intact group & unchanged rules/mode -> stays green!
+    let mut idle_ok = make_obs("antigravity", EvidenceGrade::C, None, &["exit-other", "Other-Group"]);
+    idle_ok.baseline_chain_intact = true;
+    let mut second = make_report(eng.begin_scan(), true, true, 0, 0, vec![idle_ok.clone()]);
+    second.rules_fingerprint = Some(42);
+    eng.apply_scan_report(second, Ok(vec![]));
+    assert_eq!(eng.session_state(), SessionState::LockedGreen);
+
+    // 2. Baseline group switched node (baseline_chain_intact = false) -> MUST degrade immediately!
+    let mut idle_group_changed = idle_ok.clone();
+    idle_group_changed.baseline_chain_intact = false;
+    let mut third = make_report(eng.begin_scan(), true, true, 0, 0, vec![idle_group_changed]);
+    third.rules_fingerprint = Some(42);
+    eng.apply_scan_report(third, Ok(vec![]));
+    assert_eq!(eng.session_state(), SessionState::EvidenceInsufficient);
+
+    // 3. Rules changed (rules_fingerprint != 42) even if baseline_chain_intact = true -> MUST degrade!
+    let mut fourth = make_report(eng.begin_scan(), true, true, 0, 0, vec![idle_ok]);
+    fourth.rules_fingerprint = Some(99);
+    eng.apply_scan_report(fourth, Ok(vec![]));
+    assert_eq!(eng.session_state(), SessionState::EvidenceInsufficient);
+}
+
+#[test]
+fn v031_unlocked_watched_proxy_groups_tracks_enabled_targets_only() {
+    let (mut eng, _) = ready();
+    let claude = make_obs(
+        "claude",
+        EvidenceGrade::A,
+        Some("198.51.100.1"),
+        &["exit-a", "AI-Group"],
+    );
+    let report = make_report(eng.begin_scan(), true, true, 0, 0, vec![claude]);
+    eng.apply_scan_report(report, Ok(vec![]));
+    assert_eq!(eng.watched_proxy_groups(), Some(vec!["AI-Group".to_string()]));
+}

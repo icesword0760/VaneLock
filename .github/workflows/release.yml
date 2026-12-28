@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.3.0)"
+        description: "Release tag (e.g. v0.3.1)"
         required: true
-        default: "v0.3.0"
+        default: "v0.3.1"
 
 permissions:
   contents: write
@@ -172,10 +172,10 @@ jobs:
               "releaseDate": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
               "releasePageUrl": f"https://github.com/{repo}/releases/tag/{tag}",
               "notes": [
-                  "取消自动全网硬断流，Clash 重载/闪断不再弹窗锁死全网，新增 5 秒网络恢复观察期",
-                  "新增 TUN 绑定身份核验与手动重新绑定，防火墙规则更新失败自动保留原有防线",
-                  "硬核模式目标漂移/直连改为单连接精准止损（含 api.anthropic.com 与 api.openai.com），不动其他应用",
-                  "统一首页/托盘/演练页残留防火墙状态显示，新增严格脱敏本地事件日志（events.log）",
+                  "修复 Chrome 后台 googleapis.com 连接误判为 Antigravity 多出口、导致无法锁定或误报漂移的问题",
+                  "修复 macOS/Windows 下 Antigravity（language_server）、CodexCLI 与 Claude Helper 的进程识别与硬核单连接精准止损",
+                  "出口分叉或冲突提示明确展示具体进程、域名与节点，并修复圆盘兜底文案误报「暂无活跃流量」",
+                  "优化纯路由目标锁定后短暂空闲时的稳定性，以及未锁定时忽略无关策略组自动测速切换",
               ],
               "targets": targets,
           }
@@ -191,10 +191,10 @@ jobs:
           开源本地代理健康监控与底层防裸连工具（**Proxy Health & Kill-Switch**），支持 **macOS（Apple Silicon & Intel）** 与 **Windows（x64）**。
 
           ### 本次更新
-          - **彻底告别误断全网**：移除 Clash 重载、TUN 闪断及漂移时的自动全网硬断流，新增 5 秒 `Reconnecting` 恢复观察期，同一网卡恢复后自动继续监控、不弹管理员密码框（手动紧急断流保留在演练页高级区）。
-          - **TUN 身份绑定与失败保底**：核验防火墙绑定的真实 TUN 网卡身份，换网卡时禁止假绿并支持一键重新绑定；规则更新中途失败自动保留已有防线，绝不清空保护。
-          - **目标级精准断连与处置卡**：硬核模式下确认目标命中 `DIRECT` 或节点漂移后，仅通过 Mihomo 单连接接口精准切断该目标的异常连接（覆盖 `api.anthropic.com` / `api.openai.com`，不动微信/浏览器和其他目标），支持逐目标系统通知与防误按回车确认；同节点 IP 变化需间隔 1.5 秒两次独立复测确认。
-          - **状态口径统一与脱敏事件日志**：统一首页、托盘和演练页的防火墙状态（残留紧急硬断流明确红灯警告，绝不伪造已核验）；新增严格字段白名单脱敏的本地诊断日志 `events.log`（总上限 200 KB）。
+          - **修复共享 Google 域名误伤**：`googleapis.com` 宽泛后缀仅归属 Antigravity 自身进程/应用包，Chrome 后台安全浏览与自动填充流量不再导致无法锁定或误报漂移（Antigravity 专属主域名仍全量监控）。
+          - **补齐双端进程识别与精准断流**：支持 macOS/Windows 下的 `Antigravity`（`language_server` / `language_server_windows_x64.exe`）、`CodexCLI.app`、`Codex` 变体包与 `Claude Helper` 子进程，硬核模式下漂移止损真正生效。
+          - **冲突来源一目了然**：锁定前或监控中发现分叉连接时，直接提示具体进程、域名与偏离节点；修复全部体检通过但被分叉拦截时圆盘误显「暂无活跃流量」的文案问题（改为「出口待复核」）。
+          - **减少无谓变黄打扰**：纯路由守卫目标在锁定后短暂空闲、且 Clash 规则/模式/基线策略组均未变化时保持绿灯继续监听；未锁定时同样忽略无关策略组（如 `url-test`）自动测速切节点，不再反复作废刚跑完的体检。
 
           ### 安装包说明
           - **macOS Apple Silicon (M1–M4)**：`*_aarch64.dmg`

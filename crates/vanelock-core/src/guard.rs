@@ -209,6 +209,31 @@ impl GuardEngine {
         self.session.as_ref()
     }
 
+    pub fn watched_proxy_groups(&self) -> Option<Vec<String>> {
+        let mut groups = Vec::new();
+        if let Some(sess) = &self.session {
+            for base in sess.baselines.values() {
+                groups.extend(base.proxy_chain.iter().skip(1).cloned());
+            }
+            groups.sort();
+            groups.dedup();
+            return Some(groups);
+        }
+        let report = self.last_report.as_ref()?;
+        let enabled: Vec<&WatchTarget> = self.targets.iter().filter(|t| t.enabled).collect();
+        if enabled.is_empty() {
+            return Some(vec![]);
+        }
+        for t in enabled {
+            if let Some(obs) = report.observations.get(&t.id) {
+                groups.extend(obs.proxy_chain.iter().skip(1).cloned());
+            }
+        }
+        groups.sort();
+        groups.dedup();
+        (!groups.is_empty()).then_some(groups)
+    }
+
     pub fn is_locked(&self) -> bool {
         self.session.is_some()
     }
@@ -623,16 +648,42 @@ impl GuardEngine {
                 .proxy_chain
                 .first()
                 .is_none_or(|leaf| leaf.trim().is_empty())
-                || obs.live_connections.iter().any(|c| {
-                    c.proxy_chain.first() != obs.proxy_chain.first()
-                        || c.proxy_chain
-                            .iter()
-                            .any(|n| n.eq_ignore_ascii_case("DIRECT"))
-                })
             {
+                return Err(format!("{} 缺少节点证据，请复核后再锁定", t.short_name));
+            }
+            if let Some(conflict) = obs.live_connections.iter().find(|c| {
+                c.proxy_chain.first() != obs.proxy_chain.first()
+                    || c.proxy_chain
+                        .iter()
+                        .any(|n| n.eq_ignore_ascii_case("DIRECT"))
+            }) {
+                let proc_label = if conflict.process.trim().is_empty() {
+                    "未知进程"
+                } else {
+                    conflict.process.trim()
+                };
+                let host_label = if conflict.host.trim().is_empty() {
+                    t.domain.as_str()
+                } else {
+                    conflict.host.trim()
+                };
+                let actual_leaf = if conflict
+                    .proxy_chain
+                    .iter()
+                    .any(|n| n.eq_ignore_ascii_case("DIRECT"))
+                {
+                    "DIRECT"
+                } else {
+                    conflict
+                        .proxy_chain
+                        .first()
+                        .map(String::as_str)
+                        .unwrap_or("未知节点")
+                };
+                let expected_leaf = obs.proxy_chain.first().map(String::as_str).unwrap_or("-");
                 return Err(format!(
-                    "{} 存在多条出口或缺少节点证据，请复核后再锁定",
-                    t.short_name
+                    "{} 存在分叉出口（{} 访问 {} 走了 {}，与主节点 {} 不一致），请复核后再锁定",
+                    t.short_name, proc_label, host_label, actual_leaf, expected_leaf
                 ));
             }
             if obs.direct_detected
@@ -710,6 +761,8 @@ impl GuardEngine {
             .collect();
 
         let warnings = report.warn_issues;
+        let locked_rules_fingerprint = report.rules_fingerprint;
+        let locked_mode = report.clash_mode.clone();
         if self.lock_level == LockLevel::Hardcore {
             self.arm_current()?;
         }
@@ -719,6 +772,8 @@ impl GuardEngine {
             level: self.lock_level,
             target_ids,
             baselines,
+            locked_rules_fingerprint,
+            locked_mode,
             force_warn_count: if allow_warnings { warnings } else { 0 },
             locked_at: Utc::now(),
             manual_recovery_required: false,
@@ -850,11 +905,14 @@ mod tests {
                     id: format!("test-{tid}"),
                     proxy_chain: chain.iter().map(|s| s.to_string()).collect(),
                     actionable: true,
+                    process: tid.to_string(),
+                    host: format!("{tid}.example"),
                 }]
             } else {
                 vec![]
             },
             ip_confirmation: Default::default(),
+            baseline_chain_intact: false,
             target_id: tid.to_string(),
             evidence: grade,
             evidence_label: grade.label().to_string(),
@@ -892,6 +950,7 @@ mod tests {
         }
         ScanReport {
             controller: clash_up.then(super::phase2_tests::controller),
+            rules_fingerprint: clash_up.then_some(1),
             epoch,
             clash_up,
             controller_error: None,
