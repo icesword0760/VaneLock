@@ -47,15 +47,39 @@ jobs:
         run: cargo test --workspace
 
       - name: Build macOS Apple Silicon (.dmg)
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY_PATH: ${{ secrets.APPLE_API_KEY_PATH }}
         run: pnpm tauri build --bundles app,dmg --target aarch64-apple-darwin
 
-      - name: Verify Apple Silicon DMG sidecar
+      - name: Verify Apple Silicon DMG sidecar & signature
+        env:
+          REQUIRE_APPLE_SIGNED: ${{ secrets.APPLE_CERTIFICATE != '' && '1' || '0' }}
         run: node scripts/verify-macos-sidecar.mjs aarch64-apple-darwin
 
       - name: Build macOS Intel (.dmg)
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY_PATH: ${{ secrets.APPLE_API_KEY_PATH }}
         run: pnpm tauri build --bundles app,dmg --target x86_64-apple-darwin
 
-      - name: Verify Intel DMG sidecar
+      - name: Verify Intel DMG sidecar & signature
+        env:
+          REQUIRE_APPLE_SIGNED: ${{ secrets.APPLE_CERTIFICATE != '' && '1' || '0' }}
         run: node scripts/verify-macos-sidecar.mjs x86_64-apple-darwin
 
       - name: Upload macOS DMG artifacts
@@ -193,29 +217,33 @@ jobs:
           PY
 
       - name: Write release notes
+        env:
+          MACOS_SIGNED: ${{ secrets.APPLE_CERTIFICATE != '' && '1' || '0' }}
         run: |
-          cat << 'EOF' > release-notes.md
+          if [ "$MACOS_SIGNED" = "1" ]; then
+            MACOS_TIP="- **macOS**：已完成 Apple Developer ID 正式签名与苹果官方公证，下载后直接拖入「应用程序」即可运行（无需 \`xattr -cr\`，支持开箱即用「服务模式」）。"
+          else
+            MACOS_TIP="- **macOS**（未公证构建）：首次打开如遇系统拦截，在终端执行一次 \`xattr -cr /Applications/VaneLock.app\`。"
+          fi
+          cat << EOF > release-notes.md
           ## VaneLock ${{ steps.tag.outputs.name }}
 
           开源本地代理健康监控与底层防裸连工具（**Proxy Health & Kill-Switch**），支持 **macOS（Apple Silicon & Intel）** 与 **Windows（x64）**。
 
           ### 本次更新
-          - **硬核模式漂移告警锁存（不再静默洗白回绿灯）**：硬核锁定期间一旦检测到真实出口偏离（例如命令行工具短暂走偏几秒后退出），即使下一轮定时体检时该异常连接已消失，界面也不再静默自动复绿，而是停留为黄灯「曾检出出口偏离 · 待确认」。
-          - **保留偏离现场明细**：待确认卡片完整展示刚才偏离的目标、基线节点、曾偏离节点以及触发该偏离的具体进程与域名，让你离开电脑回来也能一眼看清；核对处理后点击「确认复核并恢复监控」即可恢复绿灯，不会重装仍有效的防火墙。
-          - **体验边界清晰**：标准锁定仍保持切回原节点自动复绿；硬核模式下 Clash 短暂重载或 TUN 闪断（未发生出口偏离）依然自动恢复，不增加无谓打扰。
+          - **macOS 官方签名与苹果公证支持**：支持通过 Apple Developer ID Application 证书与 Apple Notarization 自动签名并公证主程序与内置 \`vanelock-service\` 服务程序，解决新版 macOS 拦截未公证 \`LaunchDaemon\` 后台服务的问题，且告别 \`xattr -cr\`。
+          - **硬核模式漂移告警锁存**：硬核锁定期间一旦检测到真实出口偏离（含短命命令行工具偷跑后退出），停留为黄灯「曾检出出口偏离 · 待确认」并保留当时偏离明细，确认后无需重装防火墙即可恢复监控。
+          - **服务安装失败诊断更清晰**：若未公证构建被 macOS \`AppleSystemPolicy\` 拦截，直接提示原因并引导切换按需授权模式。
 
           ### 安装包说明
-          - **macOS Apple Silicon (M1–M4)**：`*_aarch64.dmg`
-          - **macOS Intel**：`*_x64.dmg`
-          - **Windows 10 / 11 (x64)**：`*_x64-setup.exe`（推荐 NSIS 安装包）或 `*_x64_en-US.msi`
-          - **校验与更新清单**：`SHA256SUMS.txt`、`latest.json`
+          - **macOS Apple Silicon (M1–M4)**：\`*_aarch64.dmg\`
+          - **macOS Intel**：\`*_x64.dmg\`
+          - **Windows 10 / 11 (x64)**：\`*_x64-setup.exe\`（推荐 NSIS 安装包）或 \`*_x64_en-US.msi\`
+          - **校验与更新清单**：\`SHA256SUMS.txt\`、\`latest.json\`
 
-          ### 首次打开提示（未公证签名版）
-          - **macOS**：首次打开如遇系统拦截，在终端执行一次：
-            ```bash
-            xattr -cr /Applications/VaneLock.app
-            ```
-          - **Windows**：如遇 SmartScreen 提示，点击「更多信息」→「仍要运行」；开启硬核防裸连时需要管理员 UAC 授权。
+          ### 首次打开提示
+          ${MACOS_TIP}
+          - **Windows**：如遇 SmartScreen 提示，点击「更多信息」→「仍要运行」；默认按需授权需以管理员启动，或通过一次 UAC 安装服务模式。
           EOF
 
       - name: Create or update GitHub Release

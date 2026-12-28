@@ -41,6 +41,22 @@ try {
   if (builtApps.length !== 1 || hash(helper) !== hash(join(appDir, builtApps[0], 'Contents', 'MacOS', 'vanelock-service'))) {
     throw new Error('DMG service differs from the completed app bundle');
   }
+  if (process.env.REQUIRE_APPLE_SIGNED === '1') {
+    const mountedApp = join(mount, apps[0]);
+    run('codesign', ['--verify', '--deep', '--strict', '--verbose=2', mountedApp]);
+    const info = spawnSync('codesign', ['-dvvv', helper], { encoding: 'utf8' });
+    const sigText = `${info.stdout ?? ''}\n${info.stderr ?? ''}`;
+    if (
+      info.status !== 0 ||
+      !sigText.includes('Authority=Developer ID Application:') ||
+      !/flags=.*runtime/.test(sigText) ||
+      !sigText.includes('Timestamp=')
+    ) {
+      throw new Error(`Bundled vanelock-service missing Developer ID + hardened runtime + timestamp signature:\n${sigText}`);
+    }
+    run('xcrun', ['stapler', 'validate', mountedApp]);
+    console.log(`Verified Apple Developer ID signature & notarization staple for ${dmgs[0]}`);
+  }
   console.log(`Verified ${dmgs[0]}: sibling service present, executable, correct architecture and bundle hash`);
 } finally {
   if (attached) run('hdiutil', ['detach', mount]);

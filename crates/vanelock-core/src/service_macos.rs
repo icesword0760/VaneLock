@@ -383,6 +383,17 @@ pub fn manage(install: bool) -> Result<()> {
             }
             std::thread::sleep(Duration::from_millis(100));
         }
+        let launch_info = Command::new("/bin/launchctl")
+            .args(["print", &format!("system/{LABEL}")])
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default();
+        if launch_info.contains("OS_REASON_EXEC") {
+            bail!(
+                "macOS 安全策略拦截了未公证签名的后台服务（OS_REASON_EXEC）。请使用带 Apple Developer ID 签名与公证的正式版，或点击「卸载服务模式」改用按需授权模式"
+            );
+        }
         bail!("服务安装后未能启动，请修复服务");
     }
     ensure!(!installed(), "服务卸载后仍存在残留文件");
