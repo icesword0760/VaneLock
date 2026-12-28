@@ -209,26 +209,76 @@ struct Deadline {
     read: Instant,
     write: Instant,
 }
+impl Deadline {
+    fn new(stream: UnixStream, read: Instant, write: Instant) -> io::Result<Self> {
+        // Use nonblocking I/O + poll() instead of setsockopt(SO_RCVTIMEO/SO_SNDTIMEO):
+        // on macOS XNU, calling setsockopt(SO_RCVTIMEO) on an AF_UNIX socket whose
+        // peer has already closed returns EINVAL even while unread reply bytes sit
+        // in the kernel receive buffer.
+        stream.set_nonblocking(true)?;
+        Ok(Self {
+            stream,
+            read,
+            write,
+        })
+    }
+    fn wait(&self, until: Instant, events: libc::c_short, message: &'static str) -> io::Result<()> {
+        loop {
+            let left = until
+                .checked_duration_since(Instant::now())
+                .filter(|v| !v.is_zero())
+                .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, message))?;
+            let timeout = left.as_millis().max(1).min(i32::MAX as u128) as i32;
+            let mut poll = libc::pollfd {
+                fd: self.stream.as_raw_fd(),
+                events,
+                revents: 0,
+            };
+            let ready = unsafe { libc::poll(&mut poll, 1, timeout) };
+            if ready < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            if ready == 0 {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, message));
+            }
+            return Ok(());
+        }
+    }
+}
 impl Read for Deadline {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let left = self
-            .read
-            .checked_duration_since(Instant::now())
-            .filter(|v| !v.is_zero())
-            .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "request deadline"))?;
-        self.stream.set_read_timeout(Some(left))?;
-        self.stream.read(buf)
+        loop {
+            if Instant::now() >= self.read {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "request deadline"));
+            }
+            match self.stream.read(buf) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    self.wait(self.read, libc::POLLIN, "request deadline")?;
+                }
+                result => return result,
+            }
+        }
     }
 }
 impl Write for Deadline {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let left = self
-            .write
-            .checked_duration_since(Instant::now())
-            .filter(|v| !v.is_zero())
-            .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "reply deadline"))?;
-        self.stream.set_write_timeout(Some(left))?;
-        self.stream.write(buf)
+        loop {
+            if Instant::now() >= self.write {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "reply deadline"));
+            }
+            match self.stream.write(buf) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    self.wait(self.write, libc::POLLOUT, "reply deadline")?;
+                }
+                result => return result,
+            }
+        }
     }
     fn flush(&mut self) -> io::Result<()> {
         self.stream.flush()
@@ -331,11 +381,11 @@ pub fn exchange(
     ensure!(server_uid == 0, "拒绝连接非 root 服务");
     let now = Instant::now();
     crate::service_protocol::client_exchange(
-        Deadline {
+        Deadline::new(
             stream,
-            read: now + Duration::from_secs(15),
-            write: now + Duration::from_secs(3),
-        },
+            now + Duration::from_secs(15),
+            now + Duration::from_secs(3),
+        )?,
         &token(uid)?,
         request,
     )
@@ -723,10 +773,12 @@ pub fn run() -> Result<()> {
             }
             let _slot = Slot(count);
             let now = Instant::now();
-            let io = Deadline {
+            let Ok(io) = Deadline::new(
                 stream,
-                read: now + Duration::from_secs(3),
-                write: now + Duration::from_secs(18),
+                now + Duration::from_secs(3),
+                now + Duration::from_secs(18),
+            ) else {
+                return;
             };
             let _ = crate::service_protocol::serve_one(io, &credential, driver.as_ref());
         });
@@ -776,11 +828,12 @@ mod tests {
     fn absolute_deadline_stops_a_slow_peer() {
         let (left, mut right) = UnixStream::pair().unwrap();
         let now = Instant::now();
-        let mut bounded = Deadline {
-            stream: left,
-            read: now + Duration::from_millis(70),
-            write: now + Duration::from_millis(70),
-        };
+        let mut bounded = Deadline::new(
+            left,
+            now + Duration::from_millis(70),
+            now + Duration::from_millis(70),
+        )
+        .unwrap();
         let writer = std::thread::spawn(move || {
             for _ in 0..20 {
                 if right.write_all(&[0]).is_err() {
@@ -857,5 +910,75 @@ mod tests {
         assert!(daemon_plist.contains(HELPER));
         assert!(daemon_plist.contains("<key>AssociatedBundleIdentifiers</key>"));
         assert!(daemon_plist.contains("<string>io.vanelock.desktop</string>"));
+    }
+    #[test]
+    fn deadline_reads_buffered_frames_after_peer_closes_immediately() {
+        let path = std::env::temp_dir().join(format!(
+            "vl-close-{}.sock",
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        ));
+        let listener = UnixListener::bind(&path).unwrap();
+        let token = crate::service_protocol::new_token().unwrap();
+        let driver = crate::firewall::mock::MockDriver::default();
+
+        // Reproduce the exact macOS race: server completes serve_one and drops
+        // its UnixStream BEFORE the client reads the length + payload frames.
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let now = Instant::now();
+            let io = Deadline::new(
+                stream,
+                now + Duration::from_secs(3),
+                now + Duration::from_secs(18),
+            )
+            .unwrap();
+            crate::service_protocol::serve_one(io, &token, &driver).unwrap();
+            // Stream is dropped and closed here immediately after write_frame.
+        });
+
+        let stream = connect(&path).unwrap();
+        let now = Instant::now();
+        let io = Deadline::new(
+            stream,
+            now + Duration::from_secs(15),
+            now + Duration::from_secs(3),
+        )
+        .unwrap();
+        // Give the server thread a moment to finish writing & close on normal races,
+        // and verify client_exchange still succeeds cleanly across both read_exact calls.
+        let reply = crate::service_protocol::client_exchange(
+            io,
+            &token,
+            &crate::service_protocol::Request::Status,
+        )
+        .unwrap();
+        server.join().unwrap();
+        assert!(reply.compatible());
+        assert_eq!(
+            reply.result.unwrap().firewall_state,
+            crate::models::FirewallState::Disabled
+        );
+
+        // Also test the worst-case deterministic order: peer writes 2 chunks & closes
+        // completely BEFORE client ever calls Deadline::read.
+        let (left, mut right) = UnixStream::pair().unwrap();
+        right.write_all(&[0, 0, 0, 11]).unwrap();
+        right.write_all(b"hello world").unwrap();
+        right.flush().unwrap();
+        drop(right);
+        let now = Instant::now();
+        let mut reader = Deadline::new(
+            left,
+            now + Duration::from_secs(5),
+            now + Duration::from_secs(5),
+        )
+        .unwrap();
+        let mut len = [0u8; 4];
+        reader.read_exact(&mut len).unwrap();
+        let mut payload = vec![0u8; u32::from_be_bytes(len) as usize];
+        reader.read_exact(&mut payload).unwrap();
+        assert_eq!(&payload, b"hello world");
+
+        fs::remove_file(path).unwrap();
     }
 }

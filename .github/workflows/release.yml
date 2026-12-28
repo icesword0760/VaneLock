@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.4.3)"
+        description: "Release tag (e.g. v0.4.4)"
         required: true
-        default: "v0.4.3"
+        default: "v0.4.4"
 
 permissions:
   contents: write
@@ -214,8 +214,8 @@ jobs:
               "releaseDate": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
               "releasePageUrl": f"https://github.com/{repo}/releases/tag/{tag}",
               "notes": [
-                  "修复 macOS 服务模式被系统拦截（OS_REASON_EXEC）的问题：服务改为标准 .bundle 目录封装（io.vanelock.service.bundle）安装并关联主应用 Bundle ID，自动清理旧版裸文件",
-                  "macOS 双架构正式包已完成 Apple Developer ID 签名与苹果官方公证，下载双击即开（无需 xattr）",
+                  "修复 macOS 服务模式 IPC 握手报 EINVAL 导致服务明明在运行却显示「服务未运行」的问题（改用非阻塞 poll 截止时间替代 setsockopt SO_RCVTIMEO/SO_SNDTIMEO）",
+                  "macOS 后台服务使用标准 .bundle 目录封装（io.vanelock.service.bundle），并已完成 Apple Developer ID 签名与苹果官方公证，开箱即用无需 xattr",
                   "硬核模式真实出口偏离锁存为待人工确认状态，保留偏离明细",
               ],
               "targets": targets,
@@ -239,8 +239,8 @@ jobs:
           开源本地代理健康监控与底层防裸连工具（**Proxy Health & Kill-Switch**），支持 **macOS（Apple Silicon & Intel）** 与 **Windows（x64）**。
 
           ### 本次更新
-          - **修复 macOS 服务模式 \`OS_REASON_EXEC\` 拦截**：macOS 将以 \`.service\` 结尾的路径视为系统 Services Bundle，导致裸 Mach-O 文件 \`/Library/PrivilegedHelperTools/io.vanelock.service\` 被 \`AppleSystemPolicy\` 直接拒杀；现已改为标准 \`.bundle\` 封装（\`/Library/PrivilegedHelperTools/io.vanelock.service.bundle/Contents/MacOS/vanelock-service\` + \`Contents/Info.plist\` + \`AssociatedBundleIdentifiers\`），安装/修复时自动清理旧版裸文件。
-          - **macOS 官方签名与苹果公证**：主程序与内置 \`vanelock-service\` 均带 Apple Developer ID 签名与苹果官方公证，下载即用无需 \`xattr -cr\`。
+          - **修复 macOS 服务模式 IPC 握手失败**：macOS 内核在对端关闭 \`AF_UNIX\` 连接后调用 \`setsockopt(SO_RCVTIMEO)\` 会返回 \`EINVAL\`，导致服务端已完成回复但客户端读取失败并误报「服务未运行」；现已改用非阻塞 \`poll()\` 严格截止时间读写，彻底修复服务模式握手。
+          - **macOS 后台服务标准 \`.bundle\` 封装与苹果官方公证**：后台服务安装为 \`io.vanelock.service.bundle\` 并关联主应用 Bundle ID，主程序、内置服务与 \`.dmg\` 均带 Apple Developer ID 签名与苹果官方公证，下载即用无需 \`xattr -cr\`。
           - **硬核模式漂移告警锁存**：硬核锁定期间一旦检测到真实出口偏离，停留为黄灯待确认并保留当时偏离明细。
 
           ### 安装包说明
