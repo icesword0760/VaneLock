@@ -836,26 +836,24 @@ fn audit_network_macos() -> NetworkAuditSnapshot {
         }
     }
 
-    // Inspect the active routing table, including public more-specific prefixes.
+    // Inspect the active global routing table, including public more-specific prefixes,
+    // while ignoring macOS RTF_IFSCOPE ('I') virtual utun link-local entries and reject/blackhole routes.
     let (ipv6_public_route, ipv6_detail) = match Command::new("netstat")
         .args(["-rn", "-f", "inet6"])
         .output()
     {
         Ok(out) if out.status.success() => {
             let text = String::from_utf8_lossy(&out.stdout);
-            if !text.contains("Destination") {
-                (AuditTriState::Unknown, "IPv6 路由表格式未知".into())
-            } else if text
-                .lines()
-                .filter_map(|l| l.split_whitespace().next())
-                .any(ipv6_prefix_has_public_destination)
-            {
-                (
+            match macos_netstat_public_ipv6_routes(&text) {
+                None => (AuditTriState::Unknown, "IPv6 路由表格式未知".into()),
+                Some(routes) if !routes.is_empty() => (
                     AuditTriState::Fail,
-                    "存在 IPv6 公网路由（含特定前缀），已暂停外测".into(),
-                )
-            } else {
-                (AuditTriState::Pass, "活动路由表中无 IPv6 公网路由".into())
+                    format!(
+                        "存在 IPv6 公网路由（{}），已暂停外测",
+                        routes.into_iter().take(3).collect::<Vec<_>>().join("、")
+                    ),
+                ),
+                Some(_) => (AuditTriState::Pass, "活动路由表中无 IPv6 公网路由".into()),
             }
         }
         _ => (AuditTriState::Unknown, "无法读取 IPv6 活动路由表".into()),
@@ -1065,6 +1063,42 @@ fn read_macos_default(domain: &str, key: &str) -> PolicyRead {
         ),
         Err(_) => PolicyRead::Unknown,
     }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_netstat_public_ipv6_routes(text: &str) -> Option<Vec<String>> {
+    if !text.contains("Destination") {
+        return None;
+    }
+    let mut found = Vec::new();
+    let mut in_table = false;
+    for line in text.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.is_empty() {
+            continue;
+        }
+        if cols[0] == "Destination" {
+            in_table = true;
+            continue;
+        }
+        if !in_table || cols.len() < 4 {
+            continue;
+        }
+        let (dest, _gateway, flags, netif) = (cols[0], cols[1], cols[2], cols[3]);
+        // Only count active unscoped routes: skip interface-scoped (I / RTF_IFSCOPE,
+        // such as macOS default fe80::%utun0 UGcIg routes) and reject/blackhole routes.
+        if !flags.contains('U')
+            || flags.contains('I')
+            || flags.contains('R')
+            || flags.contains('B')
+        {
+            continue;
+        }
+        if ipv6_prefix_has_public_destination(dest) {
+            found.push(format!("{dest} ({netif})"));
+        }
+    }
+    Some(found)
 }
 
 fn ipv6_prefix_has_public_destination(prefix: &str) -> bool {
@@ -1574,6 +1608,43 @@ mod v050_tests {
         assert!(!ipv6_prefix_has_public_destination("fe80::%utun7/64"));
         assert!(!ipv6_prefix_has_public_destination("fc00::/7"));
         assert!(!ipv6_prefix_has_public_destination("::1"));
+    }
+    #[test]
+    fn macos_netstat_ignores_ifscope_and_reject_routes_but_catches_global_public_routes() {
+        let clean_mac = "\
+Routing tables
+
+Internet6:
+Destination                             Gateway                                 Flags               Netif Expire
+default                                 fe80::%utun0                            UGcIg               utun0
+default                                 fe80::%utun1                            UGcIg               utun1
+::1                                     ::1                                     UHL                   lo0
+2606:4700::/32                          ::1                                     UGR                   lo0
+fe80::%utun0/64                         fe80::1%utun0                           UcI                 utun0
+ff00::/8                                ::1                                     UmCI                  lo0
+";
+        assert_eq!(macos_netstat_public_ipv6_routes(clean_mac), Some(vec![]));
+
+        let global_default = "\
+Internet6:
+Destination Gateway Flags Netif
+default fe80::1%en0 UGcg en0
+";
+        assert_eq!(
+            macos_netstat_public_ipv6_routes(global_default),
+            Some(vec!["default (en0)".to_string()])
+        );
+
+        let specific_prefix = "\
+Internet6:
+Destination Gateway Flags Netif
+default fe80::%utun0 UGcIg utun0
+2606:4700::/32 fe80::1%en0 UGSc en0
+";
+        assert_eq!(
+            macos_netstat_public_ipv6_routes(specific_prefix),
+            Some(vec!["2606:4700::/32 (en0)".to_string()])
+        );
     }
     #[test]
     fn firefox_different_profiles_cannot_borrow_hardening() {

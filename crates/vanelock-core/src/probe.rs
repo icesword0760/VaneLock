@@ -655,25 +655,113 @@ fn has_udp_rejection(rules: &[MihomoRuleEntry]) -> bool {
     })
 }
 
+fn rule_broadly_shadows_udp_leak(r: &MihomoRuleEntry) -> bool {
+    let rt = r.rule_type.trim().to_ascii_lowercase();
+    let payload = r.payload.trim().to_ascii_lowercase();
+    match rt.as_str() {
+        "match" | "geoip" | "geosite" | "ruleset" | "rule-set" | "processname"
+        | "process-name" | "processpath" | "process-path" | "processpathregex"
+        | "process-path-regex" | "and" | "or" | "not" => true,
+        "network" => payload == "udp" || payload == "tcp",
+        "dstport" | "dst-port" => matches!(payload.as_str(), "443" | "853" | "3478" | "5349" | "19302"),
+        "ipcidr" | "ip-cidr" | "ipcidr6" | "ip-cidr6" => {
+            payload.ends_with("/0") || payload.starts_with("0.0.0.0/0") || payload.starts_with("::/0")
+        }
+        _ => false,
+    }
+}
+
+/// Parses a Mihomo AND rule payload like `((Network,udp) && (DstPort,443))` or
+/// `((NETWORK,UDP),(DST-PORT,443))` into exact `(type, value)` pairs. Returns `None`
+/// if the expression cannot be parsed cleanly into flat `(type, value)` clauses.
+fn parse_flat_and_clauses(payload: &str) -> Option<Vec<(String, String)>> {
+    let trimmed = payload.trim();
+    let inner = trimmed
+        .strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))
+        .unwrap_or(trimmed);
+    let mut clauses = Vec::new();
+    let mut depth = 0usize;
+    let mut start = None;
+    for (idx, ch) in inner.char_indices() {
+        match ch {
+            '(' => {
+                if depth == 0 {
+                    start = Some(idx + 1);
+                }
+                depth += 1;
+            }
+            ')' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    let s = start.take()?;
+                    let body = inner[s..idx].trim();
+                    let (k, v) = body.split_once(',')?;
+                    clauses.push((k.trim().to_ascii_lowercase(), v.trim().to_ascii_lowercase()));
+                }
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 || clauses.is_empty() {
+        return None;
+    }
+    Some(clauses)
+}
+
 fn audit_clash_udp_leak_rules(rules: &[MihomoRuleEntry]) -> ClashUdpLeakAudit {
     let mut audit = ClashUdpLeakAudit::default();
     audit.related_rejection = has_udp_rejection(rules);
     for r in rules {
         if !(r.proxy.eq_ignore_ascii_case("REJECT") || r.proxy.eq_ignore_ascii_case("REJECT-DROP"))
         {
-            break;
+            if rule_broadly_shadows_udp_leak(r) {
+                break;
+            }
+            continue;
         }
         if r.rule_type.eq_ignore_ascii_case("Network")
             && r.payload.trim().eq_ignore_ascii_case("udp")
         {
             audit.quic_blocked = true;
             audit.stun_blocked = true;
-        } else if r.rule_type.eq_ignore_ascii_case("DstPort") && r.payload.trim() == "853" {
+        } else if (r.rule_type.eq_ignore_ascii_case("DstPort")
+            || r.rule_type.eq_ignore_ascii_case("Dst-Port"))
+            && r.payload.trim() == "853"
+        {
             audit.dot_blocked = true;
         } else if r.rule_type.eq_ignore_ascii_case("Match") {
             audit.quic_blocked = true;
             audit.stun_blocked = true;
             audit.dot_blocked = true;
+        } else if r.rule_type.eq_ignore_ascii_case("AND") {
+            if let Some(clauses) = parse_flat_and_clauses(&r.payload) {
+                // Only credit unscoped (Network + DstPort) reject rules; reject any
+                // rule narrowed by Domain / Process / IPCIDR so partial rules never pass.
+                let only_net_or_port = clauses
+                    .iter()
+                    .all(|(k, _)| matches!(k.as_str(), "network" | "dstport" | "dst-port"));
+                if only_net_or_port {
+                    let is_udp = clauses
+                        .iter()
+                        .any(|(k, v)| k == "network" && v == "udp");
+                    let has_port = |p: &str| {
+                        clauses.iter().any(|(k, v)| {
+                            (k == "dstport" || k == "dst-port")
+                                && v.split('/').any(|part| part.trim() == p)
+                        })
+                    };
+                    if is_udp && has_port("443") {
+                        audit.quic_blocked = true;
+                    }
+                    if is_udp && (has_port("19302") || has_port("3478") || has_port("5349")) {
+                        audit.stun_blocked = true;
+                    }
+                    if has_port("853") && !is_udp {
+                        audit.dot_blocked = true;
+                    }
+                }
+            }
         }
     }
     audit
@@ -4556,6 +4644,39 @@ mod tests {
             rule("DstPort", "853", "REJECT"),
         ];
         assert!(!audit_clash_udp_leak_rules(&rules).all_blocked());
+
+        // Broad ProcessPathRegex before REJECT shadows that app's QUIC/STUN/DoT.
+        let shadowed_by_process = vec![
+            rule("ProcessPathRegex", "^/Applications/Claude\\.app/", "Proxy"),
+            rule("AND", "((Network,udp) && (DstPort,443))", "REJECT-DROP"),
+            rule("DstPort", "853", "REJECT-DROP"),
+            rule("AND", "((Network,udp) && (DstPort,19302))", "REJECT-DROP"),
+        ];
+        assert!(!audit_clash_udp_leak_rules(&shadowed_by_process).all_blocked());
+
+        // Domain-scoped AND reject rules must not count as global blocking.
+        let narrowed = vec![
+            rule(
+                "AND",
+                "((Domain,example.com) && (Network,udp) && (DstPort,443))",
+                "REJECT-DROP",
+            ),
+            rule("DstPort", "853", "REJECT-DROP"),
+            rule("AND", "((Network,udp) && (DstPort,19302))", "REJECT-DROP"),
+        ];
+        assert!(!audit_clash_udp_leak_rules(&narrowed).all_blocked());
+
+        // Standard Clash Verge layout: LAN/private DIRECT rules followed by unscoped
+        // QUIC/DoT/STUN REJECT-DROP rules before proxy rules must pass cleanly.
+        let standard_clash = vec![
+            rule("DomainSuffix", "local", "DIRECT"),
+            rule("IPCIDR", "192.168.0.0/16", "DIRECT"),
+            rule("AND", "((Network,udp) && (DstPort,443))", "REJECT-DROP"),
+            rule("DstPort", "853", "REJECT-DROP"),
+            rule("AND", "((Network,udp) && (DstPort,19302))", "REJECT-DROP"),
+            rule("DomainSuffix", "claude.ai", "Proxy"),
+        ];
+        assert!(audit_clash_udp_leak_rules(&standard_clash).all_blocked());
     }
 
     #[test]
