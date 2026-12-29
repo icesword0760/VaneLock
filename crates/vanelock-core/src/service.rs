@@ -28,6 +28,38 @@ mod desktop {
         direct: Arc<dyn FirewallDriver>,
     }
 
+    fn is_definite_offline_error(error: &anyhow::Error) -> bool {
+        error.chain().any(|cause| {
+            cause.downcast_ref::<std::io::Error>().is_some_and(|io| {
+                matches!(
+                    io.kind(),
+                    std::io::ErrorKind::NotFound
+                        | std::io::ErrorKind::ConnectionRefused
+                        | std::io::ErrorKind::PermissionDenied
+                )
+            })
+        })
+    }
+
+    /// Retry a read-only Status poll once after a brief backoff when the first
+    /// attempt hits a transient IPC hiccup (e.g. momentary timeout or closed pipe).
+    /// Definite offline errors (socket missing / refused) and any received reply
+    /// (including version mismatch) return immediately without retrying.
+    fn observe_status_with(
+        mut exchange: impl FnMut(&Request) -> Result<Reply>,
+        mut pause: impl FnMut(std::time::Duration),
+    ) -> (ServiceModeSnapshot, Option<Status>) {
+        let first = exchange(&Request::Status);
+        match first {
+            Ok(reply) => status_from(Ok(reply)),
+            Err(error) if is_definite_offline_error(&error) => status_from(Err(error)),
+            Err(_) => {
+                pause(std::time::Duration::from_millis(250));
+                status_from(exchange(&Request::Status))
+            }
+        }
+    }
+
     fn status_from(reply: Result<Reply>) -> (ServiceModeSnapshot, Option<Status>) {
         let Ok(reply) = reply else {
             return (
@@ -106,7 +138,7 @@ mod desktop {
             if !platform::installed() {
                 return self.direct.observe();
             }
-            let (service, status) = status_from(platform::exchange(&Request::Status));
+            let (service, status) = observe_status_with(platform::exchange, std::thread::sleep);
             match status {
                 Some(s) => FirewallObservation {
                     stale_records: s.stale_records,
@@ -262,6 +294,100 @@ mod desktop {
             let offline = status_from(Err(anyhow::anyhow!("offline")));
             assert_eq!(offline.0.state, ServiceState::Offline);
             assert!(offline.1.is_none());
+        }
+
+        fn running_reply() -> Reply {
+            Reply {
+                service_version: VERSION.into(),
+                protocol_version: PROTOCOL_VERSION,
+                result: Ok(Status {
+                    stale_records: false,
+                    firewall_state: FirewallState::ArmedVerified,
+                    bound_tun_device: Some("utun4".into()),
+                    recorded_tun_device: Some("utun4".into()),
+                    binding_identity: Some(42),
+                    kernel_summary: "verified".into(),
+                }),
+            }
+        }
+
+        #[test]
+        fn read_only_status_retries_once_on_transient_ipc_hiccup_and_fails_closed_when_persistent() {
+            let mut calls = 0;
+            let mut sleeps = 0;
+            let (mode, status) = observe_status_with(
+                |req| {
+                    assert!(matches!(req, Request::Status));
+                    calls += 1;
+                    if calls == 1 {
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "request deadline",
+                        )
+                        .into())
+                    } else {
+                        Ok(running_reply())
+                    }
+                },
+                |_| sleeps += 1,
+            );
+            assert_eq!(calls, 2);
+            assert_eq!(sleeps, 1);
+            assert_eq!(mode.state, ServiceState::Running);
+            assert!(status.is_some());
+
+            // Persistent failures still fail closed as Offline after a single retry.
+            let mut persistent_calls = 0;
+            let (mode, status) = observe_status_with(
+                |_| {
+                    persistent_calls += 1;
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "service peer closed",
+                    )
+                    .into())
+                },
+                |_| {},
+            );
+            assert_eq!(persistent_calls, 2);
+            assert_eq!(mode.state, ServiceState::Offline);
+            assert!(status.is_none());
+
+            // Definite offline errors (socket absent/refused) do not waste a retry.
+            for kind in [
+                std::io::ErrorKind::NotFound,
+                std::io::ErrorKind::ConnectionRefused,
+            ] {
+                let mut definite_calls = 0;
+                let (mode, status) = observe_status_with(
+                    |_| {
+                        definite_calls += 1;
+                        Err(anyhow::Error::new(std::io::Error::new(kind, "offline"))
+                            .context("无法连接 VaneLock 服务"))
+                    },
+                    |_| panic!("definite offline error must not sleep/retry"),
+                );
+                assert_eq!(definite_calls, 1);
+                assert_eq!(mode.state, ServiceState::Offline);
+                assert!(status.is_none());
+            }
+
+            // A version mismatch reply is authoritative and never retried.
+            let mut mismatch_calls = 0;
+            let (mode, status) = observe_status_with(
+                |_| {
+                    mismatch_calls += 1;
+                    Ok(Reply {
+                        service_version: "0.0.1".into(),
+                        protocol_version: PROTOCOL_VERSION,
+                        result: Err("mismatch".into()),
+                    })
+                },
+                |_| panic!("version mismatch must not sleep/retry"),
+            );
+            assert_eq!(mismatch_calls, 1);
+            assert_eq!(mode.state, ServiceState::VersionMismatch);
+            assert!(status.is_none());
         }
     }
 }

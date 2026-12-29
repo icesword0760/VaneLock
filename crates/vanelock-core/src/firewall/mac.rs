@@ -206,6 +206,73 @@ impl MacPfFirewallDriver {
         })
     }
 }
+fn format_kernel_summary(rules: &str) -> Result<String> {
+    ensure!(!rules.trim().is_empty(), "PF 未加载规则");
+    let config = read("vanelock.anchor.conf")?;
+    let lan = if config
+        .lines()
+        .any(|line| line.starts_with("pass out quick to <lan>"))
+    {
+        "允许，阻止私网 DNS 53/853"
+    } else {
+        "关闭"
+    };
+    let dns = company_dns_summary(&config);
+    let tun = parse_bound_tun(&config).unwrap_or_else(|| "关闭".to_owned());
+    Ok(format!(
+        "com.vanelock · TUN {tun} · LAN {lan} · DNS 例外 {dns}\n{rules}"
+    ))
+}
+
+fn inspect_status_with_rules() -> (FirewallState, Option<String>) {
+    let dir = Path::new(DIR);
+    if !dir.join("mode.state").exists() {
+        if has_local_records() {
+            return (FirewallState::RecoveryFailed, None);
+        }
+        let state = match (pf(&["-a", "com.vanelock", "-sr"]), pf(&["-sr"])) {
+            (Ok(rules), Ok(_main)) if rules.trim().is_empty() => FirewallState::Disabled,
+            (Err(anchor), Err(main))
+                if is_permission_denied(&anchor) && is_permission_denied(&main) =>
+            {
+                FirewallState::Disabled
+            }
+            _ => FirewallState::RecoveryFailed,
+        };
+        return (state, None);
+    }
+    let Ok(expected_mode) = mode() else {
+        return (FirewallState::RecoveryFailed, None);
+    };
+    let boot = current_boot_id();
+    let saved_boot = read("boot.id").ok();
+    if boot.as_deref().is_none_or(str::is_empty) || saved_boot.as_deref().is_none_or(str::is_empty)
+    {
+        return (FirewallState::RecoveryFailed, None);
+    }
+    if !binding_boot_matches(saved_boot.as_deref(), boot.as_deref()) {
+        if !Path::new(PLIST).exists()
+            && pf(&["-a", "com.vanelock", "-sr"]).is_ok_and(|rules| rules.trim().is_empty())
+        {
+            return (FirewallState::Disabled, None);
+        }
+        return (residual_status(read("mode.state").ok().as_deref()), None);
+    }
+    if !records_intact() {
+        return (FirewallState::RecoveryFailed, None);
+    }
+    if expected_mode == FirewallState::ArmedVerified && !binding_identity_matches() {
+        return (FirewallState::ResidualArmed, None);
+    }
+    match kernel_with_binding(true) {
+        Ok(rules) => (expected_mode, Some(rules)),
+        Err(error) if is_permission_denied(&error) => {
+            (residual_status(read("mode.state").ok().as_deref()), None)
+        }
+        Err(_) => (FirewallState::RecoveryFailed, None),
+    }
+}
+
 impl FirewallDriver for MacPfFirewallDriver {
     fn driver_name(&self) -> &'static str {
         "macOS pf (com.vanelock)"
@@ -213,53 +280,39 @@ impl FirewallDriver for MacPfFirewallDriver {
     fn has_protection_records(&self) -> bool {
         has_local_records()
     }
-    fn inspect_status(&self) -> FirewallState {
-        let dir = Path::new(DIR);
-        if !dir.join("mode.state").exists() {
-            if has_local_records() {
-                return FirewallState::RecoveryFailed;
-            }
-            return match (pf(&["-a", "com.vanelock", "-sr"]), pf(&["-sr"])) {
-                (Ok(rules), Ok(_main)) if rules.trim().is_empty() => FirewallState::Disabled,
-                (Err(anchor), Err(main))
-                    if is_permission_denied(&anchor) && is_permission_denied(&main) =>
-                {
-                    FirewallState::Disabled
+    fn observe_with_summary(&self) -> (FirewallObservation, Option<String>) {
+        let (mut state, verified_rules) = inspect_status_with_rules();
+        let unavailable = self.verification_unavailable();
+        let summary = if !unavailable
+            && matches!(
+                state,
+                FirewallState::ArmedVerified | FirewallState::HardBlocked
+            ) {
+            match verified_rules.as_deref().map(format_kernel_summary) {
+                Some(Ok(summary)) => Some(summary),
+                _ => {
+                    state = FirewallState::RecoveryFailed;
+                    None
                 }
-                _ => FirewallState::RecoveryFailed,
-            };
-        }
-        if mode().is_err() {
-            return FirewallState::RecoveryFailed;
-        }
-        let boot = current_boot_id();
-        let saved_boot = read("boot.id").ok();
-        if boot.as_deref().is_none_or(str::is_empty)
-            || saved_boot.as_deref().is_none_or(str::is_empty)
-        {
-            return FirewallState::RecoveryFailed;
-        }
-        if !binding_boot_matches(saved_boot.as_deref(), boot.as_deref()) {
-            if !Path::new(PLIST).exists()
-                && pf(&["-a", "com.vanelock", "-sr"]).is_ok_and(|rules| rules.trim().is_empty())
-            {
-                return FirewallState::Disabled;
             }
-            return residual_status(read("mode.state").ok().as_deref());
-        }
-        if mode().is_err() || !records_intact() {
-            return FirewallState::RecoveryFailed;
-        }
-        if mode().ok() == Some(FirewallState::ArmedVerified) && !binding_identity_matches() {
-            return FirewallState::ResidualArmed;
-        }
-        match kernel_with_binding(true) {
-            Ok(_) => mode().unwrap_or(FirewallState::RecoveryFailed),
-            Err(error) if is_permission_denied(&error) => {
-                residual_status(read("mode.state").ok().as_deref())
-            }
-            Err(_) => FirewallState::RecoveryFailed,
-        }
+        } else {
+            None
+        };
+        let observation = FirewallObservation {
+            stale_records: state == FirewallState::Disabled
+                && !unavailable
+                && self.has_protection_records(),
+            state,
+            bound: self.bound_tun_device(),
+            recorded: self.recorded_tun_device(),
+            binding_identity: self.binding_identity(),
+            verification_unavailable: unavailable,
+            service: self.service_mode(),
+        };
+        (observation, summary)
+    }
+    fn inspect_status(&self) -> FirewallState {
+        inspect_status_with_rules().0
     }
     fn verification_unavailable(&self) -> bool {
         mode().ok() == Some(FirewallState::ArmedVerified)
@@ -326,20 +379,7 @@ impl FirewallDriver for MacPfFirewallDriver {
                 "PF 绑定网卡身份无法确认，请重新绑定或解锁重建"
             );
         }
-        let config = read("vanelock.anchor.conf")?;
-        let lan = if config
-            .lines()
-            .any(|line| line.starts_with("pass out quick to <lan>"))
-        {
-            "允许，阻止私网 DNS 53/853"
-        } else {
-            "关闭"
-        };
-        let dns = company_dns_summary(&config);
-        let tun = parse_bound_tun(&config).unwrap_or_else(|| "关闭".to_owned());
-        Ok(format!(
-            "com.vanelock · TUN {tun} · LAN {lan} · DNS 例外 {dns}\n{rules}"
-        ))
+        format_kernel_summary(&rules)
     }
     fn verify_offline_kernel_rules(&self) -> Result<String> {
         let rules = match kernel_with_binding(false) {

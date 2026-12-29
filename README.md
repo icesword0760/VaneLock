@@ -33,7 +33,7 @@
 
 VaneLock is a lightweight open-source desktop **Proxy Health Monitor & Kill-Switch** for macOS and Windows built for AI coding tools, cross-border workflows, and fixed-exit pipelines running Clash / Mihomo. It never replaces your proxy client and never edits a single line of your Clash config — it verifies your exit and leak posture before you lock, watches for route drift while locked, and uses OS firewall rules to restrict non-TUN outbound traffic while armed. Short Clash reloads keep those rules in place without automatically escalating to a whole-machine emergency block.
 
-> **Source version `v0.5.2`**. See [Releases](https://github.com/icesword0760/VaneLock/releases/latest) for the published macOS (Apple Silicon and Intel) and Windows (x64) installers and their actual verification status.
+> **Source version `v0.5.3`**. See [Releases](https://github.com/icesword0760/VaneLock/releases/latest) for the published macOS (Apple Silicon and Intel) and Windows (x64) installers and their actual verification status.
 >
 > **Feedback**: Open an issue on [GitHub Issues](https://github.com/icesword0760/VaneLock/issues) (real-machine Windows WFP & Service Mode feedback is especially welcome).
 

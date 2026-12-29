@@ -598,7 +598,7 @@ fn exchange_for_uid(
         Deadline::new(
             stream,
             now + Duration::from_secs(15),
-            now + Duration::from_secs(3),
+            now + Duration::from_secs(5),
         )?,
         &token(uid)?,
         request,
@@ -1115,13 +1115,15 @@ pub fn run() -> Result<()> {
     let count = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming() {
         let stream = stream?;
-        let accepted = Instant::now();
         if count.load(Ordering::Acquire) >= 8 {
             continue;
         }
         let Ok(desktop) = authorize(&stream, uid, &client) else {
             continue;
         };
+        // Start per-request I/O deadlines after authorization completes so
+        // system code-signing checks on either side cannot consume the read window.
+        let ready = Instant::now();
         count.fetch_add(1, Ordering::AcqRel);
         let count = count.clone();
         let driver = driver.clone();
@@ -1135,8 +1137,8 @@ pub fn run() -> Result<()> {
             let _slot = Slot(count);
             let Ok(io) = Deadline::new(
                 stream,
-                accepted + Duration::from_secs(3),
-                accepted + Duration::from_secs(15),
+                ready + Duration::from_secs(6),
+                ready + Duration::from_secs(15),
             ) else {
                 return;
             };
@@ -1145,7 +1147,7 @@ pub fn run() -> Result<()> {
                 &credential,
                 driver.as_ref(),
                 desktop,
-                accepted + crate::service_protocol::OPERATION_TIMEOUT,
+                ready + crate::service_protocol::OPERATION_TIMEOUT,
             );
         });
     }

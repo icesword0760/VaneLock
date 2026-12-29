@@ -3674,7 +3674,7 @@ dependencies = [
 
 [[package]]
 name = "vanelock"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "anyhow",
  "libc",
@@ -3692,7 +3692,7 @@ dependencies = [
 
 [[package]]
 name = "vanelock-core"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3711,7 +3711,7 @@ dependencies = [
 
 [[package]]
 name = "vanelock-service"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "anyhow",
  "vanelock-core",

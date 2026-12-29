@@ -330,7 +330,11 @@ fn execute(request: &Request, driver: &dyn FirewallDriver) -> Result<Status> {
             Some(Disabled)
         }
     };
-    let observation = driver.observe();
+    let (observation, live_summary) = if matches!(request, Request::VerifyOffline) {
+        (driver.observe(), None)
+    } else {
+        driver.observe_with_summary()
+    };
     let mut state = observation.state;
     if observation.verification_unavailable {
         state = RecoveryFailed;
@@ -347,8 +351,8 @@ fn execute(request: &Request, driver: &dyn FirewallDriver) -> Result<Status> {
             ArmedVerified
         };
     } else if matches!(state, ArmedVerified | HardBlocked) {
-        match driver.verify_kernel_rules() {
-            Ok(s) if !s.trim().is_empty() => summary = s,
+        match live_summary {
+            Some(s) if !s.trim().is_empty() => summary = s,
             _ => state = RecoveryFailed,
         }
     }

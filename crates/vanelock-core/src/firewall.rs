@@ -122,6 +122,29 @@ pub trait FirewallDriver: Send + Sync {
             service: self.service_mode(),
         }
     }
+    /// Observe firewall state and, when active and verified, collect the live
+    /// kernel rule summary in a single verification pass where supported.
+    fn observe_with_summary(&self) -> (FirewallObservation, Option<String>) {
+        let mut observation = self.observe();
+        if observation.verification_unavailable {
+            return (observation, None);
+        }
+        if matches!(
+            observation.state,
+            FirewallState::ArmedVerified | FirewallState::HardBlocked
+        ) {
+            match self.verify_kernel_rules() {
+                Ok(summary) if !summary.trim().is_empty() => {
+                    return (observation, Some(summary));
+                }
+                _ => {
+                    observation.state = FirewallState::RecoveryFailed;
+                    return (observation, None);
+                }
+            }
+        }
+        (observation, None)
+    }
     fn service_mode(&self) -> crate::service_protocol::ServiceModeSnapshot {
         Default::default()
     }
