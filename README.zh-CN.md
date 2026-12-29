@@ -33,7 +33,7 @@
 
 VaneLock 是一款面向出海开发者、AI 编程重度用户、跨境工作流与固定出口任务的轻量开源桌面伴侣（支持 macOS 与 Windows）。它不替代你的 Clash / Mihomo，也不改动你任何一份订阅配置，**上锁前检查出口、路由和防漏条件，锁定后监测出口变化，并在武装期间通过系统防火墙限制绕过 TUN 的出站流量**。Clash 短暂重载时保留现有规则，恢复后重新核验，避免自动紧急硬断流导致长期断网。
 
-> **当前源码版本为 `v0.5.7`**。已发布的 macOS（Apple Silicon、Intel）和 Windows（x64）安装包及其签名状态以 [Releases](https://github.com/icesword0760/VaneLock/releases/latest) 为准。
+> **当前源码版本为 `v0.5.8`**。已发布的 macOS（Apple Silicon、Intel）和 Windows（x64）安装包及其签名状态以 [Releases](https://github.com/icesword0760/VaneLock/releases/latest) 为准。
 >
 > **问题与建议**：欢迎在 [GitHub Issues](https://github.com/icesword0760/VaneLock/issues) 反馈环境适配与真机体验（特别欢迎 Windows 端 WFP 与服务模式实机测试反馈）。
 

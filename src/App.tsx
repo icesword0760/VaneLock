@@ -394,6 +394,13 @@ export default function App() {
     if (snap) setDnsDraft(snap.firewallPrefs.companyDns);
   }, [snap?.firewallPrefs.companyDns]);
 
+  useEffect(() => {
+    if (snap?.sessionState === "locked_green") {
+      setDiagnosis(null);
+      setDiagOpen(false);
+    }
+  }, [snap?.sessionState]);
+
   if (!snap) {
     return (
       <div className="app-frame" style={{ justifyContent: "center", alignItems: "center" }}>
@@ -416,13 +423,6 @@ export default function App() {
       setBusy("");
     }
   };
-
-  useEffect(() => {
-    if (snap?.sessionState === "locked_green") {
-      setDiagnosis(null);
-      setDiagOpen(false);
-    }
-  }, [snap?.sessionState]);
 
   const handleDiagnoseConnectivity = async () => {
     if (diagnosing) return;
@@ -1119,7 +1119,7 @@ export default function App() {
   const sharedVerified = coreSharedChecks.length === 6 && coreSharedChecks.every((c) => c.status === "pass");
   const reportOutdated = snap.reportStale || snap.reportExpired;
 
-  const primaryTargetNode = useMemo(() => {
+  const primaryTargetNode = (() => {
     if (!report) return null;
     for (const t of activeTargets) {
       const obs = report.observations[t.id];
@@ -1129,7 +1129,7 @@ export default function App() {
       if (baseLeaf) return baseLeaf;
     }
     return null;
-  }, [report, activeTargets, snap.session]);
+  })();
 
   const allTargetsUnreachable =
     !!report &&
@@ -1150,7 +1150,7 @@ export default function App() {
       (!!report && !report.clashUp) ||
       (isLocked && allTargetsUnreachable && snap.sessionState !== "locked_green" && snap.sessionState !== "locked_with_warnings"));
 
-  const quickBlame = useMemo(() => {
+  const quickBlame = (() => {
     if (diagnosis) {
       const segFw = diagnosis.segments.find((s) => s.id === "firewall");
       const segClash = diagnosis.segments.find((s) => s.id === "clash");
@@ -1248,7 +1248,7 @@ export default function App() {
         { shortTitle: "目标节点", badge: "无响应/缺样本", tone: "err", detail: `${nodeName} 探测未返回` },
       ],
     };
-  }, [diagnosis, hardBlocked, snap.rebindRequired, snap.firewallState, snap.firewallDetail, clashUp, report, primaryTargetNode]);
+  })();
 
   const showTopbarUpdate =
     !!updateSnap &&
