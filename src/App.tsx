@@ -1086,7 +1086,13 @@ export default function App() {
     updateSnap && updateSnap.totalBytes > 0
       ? Math.min(100, Math.round((updateSnap.downloadedBytes / updateSnap.totalBytes) * 100))
       : 0;
+  const updateBlockedByFirewallOnly = !isLocked && snap.firewallState !== "disabled";
   const updateBlockedByLock = isLocked || snap.firewallState !== "disabled";
+  const updateBlockReason = isLocked
+    ? "当前正处于锁定中，请先点右上角「解锁」后再安装重启。"
+    : snap.firewallState !== "disabled"
+      ? "当前虽未锁定，但底层防裸连防火墙仍在生效；请先关闭防火墙后再安装重启。"
+      : null;
 
   return (
     <div
@@ -1200,9 +1206,9 @@ export default function App() {
                     </ul>
                   )}
 
-                  {updateSnap.phase === "downloaded" && updateBlockedByLock && (
+                  {updateSnap.phase === "downloaded" && updateBlockReason && (
                     <div className="update-popover-warn">
-                      当前正处于锁定防裸连中，请先点右上角「解锁」后再安装重启。
+                      {updateBlockReason}
                     </div>
                   )}
 
@@ -1219,6 +1225,18 @@ export default function App() {
                     {updateSnap.phase === "downloading" && (
                       <button className="btn btn-sm" disabled>
                         下载校验中…
+                      </button>
+                    )}
+                    {updateSnap.phase === "downloaded" && updateBlockedByFirewallOnly && (
+                      <button
+                        className="btn btn-sm btn-danger"
+                        disabled={!!busy}
+                        onClick={() => {
+                          setUpdatePopoverOpen(false);
+                          setModal({ type: "clear", drill: false });
+                        }}
+                      >
+                        关闭防火墙
                       </button>
                     )}
                     {updateSnap.phase === "downloaded" && (
@@ -2257,9 +2275,9 @@ export default function App() {
                 </ul>
               )}
 
-              {updateSnap?.phase === "downloaded" && (isLocked || snap.firewallState !== "disabled") && (
+              {updateSnap?.phase === "downloaded" && updateBlockReason && (
                 <div className="trow-sub" style={{ color: "var(--amber-text)" }}>
-                  当前正处于锁定或防裸连生效状态，请先解锁关闭防裸连后再点击安装。
+                  {updateBlockReason}
                 </div>
               )}
 
@@ -2289,10 +2307,20 @@ export default function App() {
                   </button>
                 )}
 
+                {updateSnap?.phase === "downloaded" && updateBlockedByFirewallOnly && (
+                  <button
+                    className="btn btn-danger"
+                    disabled={!!busy}
+                    onClick={() => setModal({ type: "clear", drill: false })}
+                  >
+                    关闭防火墙
+                  </button>
+                )}
+
                 {updateSnap?.phase === "downloaded" && updateSnap.release && (
                   <button
                     className="btn btn-green"
-                    disabled={isLocked || snap.firewallState !== "disabled"}
+                    disabled={updateBlockedByLock}
                     onClick={() => void handleInstallUpdate()}
                   >
                     <Icon name="download" size={13} />
@@ -2498,7 +2526,9 @@ export default function App() {
 
             {modal.type === "clear" && (
               <>
-                <div className="modal-title modal-title-red">确认关闭防裸连防火墙并解锁？</div>
+                <div className="modal-title modal-title-red">
+                  {isLocked ? "确认关闭防裸连防火墙并解锁？" : "确认关闭防裸连防火墙？"}
+                </div>
                 <div className="modal-body">
                   {rescueNotice && <p>{rescueNotice}</p>}
                   <p style={{ marginTop: 0, marginBottom: 8 }}>
