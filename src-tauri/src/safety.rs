@@ -155,6 +155,58 @@ impl Drop for InstanceLock {
 }
 
 #[cfg(windows)]
+pub(super) fn signal_existing_instance(name: &str) {
+    use windows_sys::Win32::{
+        Foundation::CloseHandle,
+        System::Threading::{OpenEventW, SetEvent, EVENT_MODIFY_STATE},
+    };
+    let wide: Vec<_> = format!("Local\\{name}.show")
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+    // SAFETY: nul-terminated name; handle is closed immediately if non-null.
+    unsafe {
+        let handle = OpenEventW(EVENT_MODIFY_STATE, 0, wide.as_ptr());
+        if !handle.is_null() {
+            let _ = SetEvent(handle);
+            let _ = CloseHandle(handle);
+        }
+    }
+}
+
+#[cfg(windows)]
+pub(super) fn spawn_wakeup_listener(name: &str, on_wake: impl Fn() + Send + 'static) {
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, WAIT_OBJECT_0},
+        System::Threading::{CreateEventW, WaitForSingleObject, INFINITE},
+    };
+    let wide: Vec<_> = format!("Local\\{name}.show")
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+    // SAFETY: nul-terminated session-local auto-reset event owned by the listener thread.
+    let handle = unsafe { CreateEventW(std::ptr::null(), 0, 0, wide.as_ptr()) };
+    if handle.is_null() {
+        return;
+    }
+    let raw = handle as usize;
+    std::thread::spawn(move || {
+        let handle = raw as windows_sys::Win32::Foundation::HANDLE;
+        loop {
+            let wait = unsafe { WaitForSingleObject(handle, INFINITE) };
+            if wait == WAIT_OBJECT_0 {
+                on_wake();
+            } else {
+                break;
+            }
+        }
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+    });
+}
+
+#[cfg(windows)]
 pub(super) fn open_windows_url(raw: &str) -> Result<(), String> {
     use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
     let wide: Vec<_> = raw.encode_utf16().chain(Some(0)).collect();
