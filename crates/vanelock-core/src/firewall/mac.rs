@@ -812,10 +812,18 @@ mod record_tests {
 
 fn safe_anchor_position(main: &str) -> bool {
     main.lines()
-        .find(|line| !line.trim().is_empty())
+        .map(str::trim)
+        .find(|line| {
+            !line.is_empty()
+                && !line.starts_with("scrub-anchor ")
+                && !line.starts_with("scrub ")
+                && !line.starts_with("dummynet-anchor ")
+                && !line.starts_with("nat-anchor ")
+                && !line.starts_with("rdr-anchor ")
+        })
         .is_some_and(|line| {
             matches!(
-                line.trim(),
+                line,
                 "anchor \"com.vanelock\"" | "anchor \"com.vanelock\" all"
             )
         })
@@ -858,6 +866,12 @@ mod transaction_tests {
         ));
         assert!(safe_anchor_position(
             "anchor \"com.vanelock\" all\nanchor \"system/*\" all"
+        ));
+        assert!(safe_anchor_position(
+            "scrub-anchor \"com.apple/*\" all fragment reassemble\nanchor \"com.vanelock\" all\nanchor \"com.apple/*\" all"
+        ));
+        assert!(!safe_anchor_position(
+            "scrub-anchor \"com.apple/*\" all fragment reassemble\nanchor \"com.apple/*\" all\nanchor \"com.vanelock\" all"
         ));
         assert!(!safe_anchor_position("anchor \"comXvanelock\" all"));
         assert!(!safe_anchor_position("anchor \"com.vanelock\" out"));

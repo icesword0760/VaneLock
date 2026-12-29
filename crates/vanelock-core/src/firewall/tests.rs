@@ -421,17 +421,17 @@ esac
     )
     .unwrap();
     fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
-    // Extract ONLY the verification function. The install/clear/boot program is never run.
+    // Extract ONLY the verification helpers. The install/clear/boot program is never run.
     let source = include_str!("pf.sh").replace("@EXPECTED_LAN@", &LAN.join("\n"));
     let verify = source
-        .split_once("verify() {\n")
+        .split_once("has_safe_anchor() {\n")
         .unwrap()
         .1
         .split_once("\n}\ncase ")
         .unwrap()
         .0;
     let script = format!(
-        "set -eu\nverify() {{\n{}\n}}\nverify \"$1\"\n",
+        "set -eu\nhas_safe_anchor() {{\n{}\n}}\nverify \"$1\"\n",
         verify.replace("run_pf", &format!("'{}'", fake.display()))
     );
     assert!(
@@ -468,6 +468,24 @@ esac
             "Status: Enabled\n",
             "anchor \"com.vanelock\" all\n",
             true,
+        ),
+        (
+            compiled.to_owned(),
+            "Status: Enabled\n",
+            "scrub-anchor \"com.apple/*\" all fragment reassemble\nanchor \"com.vanelock\" all\nanchor \"com.apple/*\" all\n",
+            true,
+        ),
+        (
+            compiled.to_owned(),
+            "Status: Enabled\n",
+            "scrub-anchor \"com.apple/*\" all fragment reassemble\nanchor \"com.apple/*\" all\nanchor \"com.vanelock\" all\n",
+            false,
+        ),
+        (
+            compiled.to_owned(),
+            "Status: Enabled\n",
+            "pass out quick all\nanchor \"com.vanelock\" all\n",
+            false,
         ),
         (
             compiled

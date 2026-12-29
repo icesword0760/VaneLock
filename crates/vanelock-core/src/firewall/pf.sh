@@ -50,11 +50,19 @@ clear_rules() {
     [ -z "$rules" ] || return 1
     rm -f mode.state kernel.rules vanelock.anchor.conf pf.wrapper.conf manage.sh tun.index binding.boot.id transaction.pending
 }
+has_safe_anchor() {
+    printf '%s\n' "$1" | awk '
+        /^[[:space:]]*$/ { next }
+        /^[[:space:]]*(scrub-anchor|scrub|dummynet-anchor|nat-anchor|rdr-anchor)[[:space:]]/ { next }
+        { ok = ($0 ~ /^[[:space:]]*anchor "com[.]vanelock"( all)?[[:space:]]*$/); exit (ok ? 0 : 1) }
+        END { if (!ok) exit 1 }
+    '
+}
 verify() {
     info=$(run_pf -s info)
     echo "$info" | grep -Eq '^Status: Enabled'
     main=$(run_pf -sr)
-    echo "$main" | sed '/^[[:space:]]*$/d' | head -n 1 | grep -Eq '^anchor "com[.]vanelock"( all)?$'
+    has_safe_anchor "$main"
     rules=$(run_pf -a com.vanelock -sr)
     # Compare physical table members with the compiled policy, not a disk copy.
     # PF can print IPv6 compressed or expanded, and pads each member with spaces.
@@ -229,7 +237,7 @@ check_identity() {
     [ -n "$expected" ] && [ "$expected" = "$actual" ]
 }
 check_identity "$1"
-if echo "$main_rules" | grep -Eq '^anchor "com[.]vanelock"( all)?$'; then
+if has_safe_anchor "$main_rules"; then
     run_pf -a com.vanelock -f vanelock.anchor.conf
 else
     run_pf -f pf.wrapper.conf
