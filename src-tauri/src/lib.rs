@@ -435,6 +435,14 @@ async fn open_external_url(url: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn diagnose_connectivity(
+    state: State<'_, AppState>,
+) -> Result<vanelock_core::diagnose::ConnectivityDiagnosis, String> {
+    let snap = state.engine.lock().await.snapshot();
+    Ok(vanelock_core::diagnose::run_connectivity_diagnosis(&snap).await)
+}
+
+#[tauri::command]
 async fn get_update_status(state: State<'_, AppState>) -> Result<UpdateSnapshot, String> {
     Ok(state.update.lock().await.clone())
 }
@@ -1335,6 +1343,7 @@ pub fn run() {
             confirm_manual_recover,
             inspect_pure_ip,
             build_ai_fix_prompt,
+            diagnose_connectivity,
             open_external_url,
             get_update_status,
             check_for_updates,

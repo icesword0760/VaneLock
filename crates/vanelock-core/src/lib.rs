@@ -1,5 +1,6 @@
 pub mod events;
 pub mod clash;
+pub mod diagnose;
 pub mod firewall;
 pub mod guard;
 pub mod ip_risk;

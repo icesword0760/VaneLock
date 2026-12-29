@@ -389,6 +389,91 @@ fn clash_verge_config_path() -> Option<PathBuf> {
     }
 }
 
+#[derive(Debug, Clone, Deserialize)]
+struct MihomoDelayResp {
+    delay: u64,
+}
+
+fn percent_encode_path_segment(segment: &str) -> Result<String> {
+    if segment.is_empty()
+        || segment.len() > 256
+        || segment.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return Err(anyhow!("无效的代理节点名称"));
+    }
+    let mut out = String::with_capacity(segment.len() * 3);
+    for byte in segment.as_bytes() {
+        let unreserved = byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~');
+        if unreserved {
+            out.push(*byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    Ok(out)
+}
+
+/// Read-only proxy delay check via Mihomo's internal `/proxies/{name}/delay` API.
+/// Never switches user proxy selections and never initiates direct non-Clash probes.
+pub async fn mihomo_test_proxy_delay(
+    endpoint: &ClashEndpoint,
+    proxy_name: &str,
+    timeout_ms: u32,
+) -> Result<u64> {
+    let bounded_ms = timeout_ms.clamp(1000, 6000);
+    let encoded = percent_encode_path_segment(proxy_name)?;
+    let path = format!(
+        "/proxies/{encoded}/delay?timeout={bounded_ms}&url=http%3A%2F%2Fwww.gstatic.com%2Fgenerate_204"
+    );
+    let total_timeout = Duration::from_millis(u64::from(bounded_ms) + 1500);
+    let bytes = match endpoint {
+        #[cfg(unix)]
+        ClashEndpoint::UnixSocket(sock) => {
+            let fut = async {
+                let mut stream = UnixStream::connect(sock)
+                    .await
+                    .with_context(|| format!("connect unix socket {}", sock.display()))?;
+                controller_http_exchange(&mut stream, "GET", &path, &[200]).await
+            };
+            tokio::time::timeout(total_timeout, fut)
+                .await
+                .map_err(|_| anyhow!("节点测速超时（{bounded_ms}ms）"))??
+        }
+        ClashEndpoint::LoopbackHttp { addr, secret } => {
+            if !addr.ip().is_loopback() {
+                return Err(anyhow!("refusing non-loopback Mihomo controller address"));
+            }
+            let client = reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(total_timeout)
+                .build()?;
+            let mut req = client.get(format!("http://{addr}{path}"));
+            if let Some(sec) = secret {
+                req = req.header("Authorization", format!("Bearer {sec}"));
+            }
+            let mut resp = req
+                .send()
+                .await
+                .map_err(|e| anyhow!("节点测速请求失败：{e}"))?;
+            if !resp.status().is_success() {
+                return Err(anyhow!("节点无响应或测速失败（HTTP {}）", resp.status()));
+            }
+            let mut body = Vec::new();
+            while let Some(chunk) = resp.chunk().await? {
+                if body.len().saturating_add(chunk.len()) > MAX_CONTROLLER_BODY_BYTES {
+                    return Err(anyhow!("Mihomo response exceeded 8 MiB safety limit"));
+                }
+                body.extend_from_slice(&chunk);
+            }
+            body
+        }
+    };
+    let parsed: MihomoDelayResp = serde_json::from_slice(&bytes)
+        .with_context(|| format!("节点 {proxy_name} 测速返回格式异常"))?;
+    Ok(parsed.delay)
+}
+
 pub async fn mihomo_get_json<T: for<'de> Deserialize<'de>>(
     endpoint: &ClashEndpoint,
     path: &str,

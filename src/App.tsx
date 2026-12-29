@@ -5,6 +5,7 @@ import { version as packageVersion } from "../package.json";
 import { Icon, Lamp, type IconName, type LampTone } from "./icons";
 import type {
   AppSnapshot,
+  ConnectivityDiagnosis,
   FirewallInfo, DrillResult,
   CheckItem,
   IpRiskReport,
@@ -160,6 +161,9 @@ export default function App() {
   const [updateSnap, setUpdateSnap] = useState<UpdateSnapshot | null>(null);
   const [busy, setBusy] = useState("");
   const [results, setResults] = useState<Record<string, DrillResult>>({});
+  const [diagnosis, setDiagnosis] = useState<ConnectivityDiagnosis | null>(null);
+  const [diagnosing, setDiagnosing] = useState(false);
+  const [diagOpen, setDiagOpen] = useState(false);
   useEffect(() => {
     void invoke<FirewallInfo>("get_firewall_info").then(setFirewallInfo).catch(() => showToast("无法读取离线急救命令"));
     void invoke<UpdateSnapshot>("get_update_status").then(setUpdateSnap).catch(() => {});
@@ -410,6 +414,27 @@ export default function App() {
       setModal({ type: "unlock", refreshError: String(e) });
     } finally {
       setBusy("");
+    }
+  };
+
+  useEffect(() => {
+    if (snap?.sessionState === "locked_green") {
+      setDiagnosis(null);
+      setDiagOpen(false);
+    }
+  }, [snap?.sessionState]);
+
+  const handleDiagnoseConnectivity = async () => {
+    if (diagnosing) return;
+    setDiagnosing(true);
+    setDiagOpen(true);
+    try {
+      const res = await invoke<ConnectivityDiagnosis>("diagnose_connectivity");
+      setDiagnosis(res);
+    } catch (e) {
+      showToast(`断网排查失败：${String(e)}`);
+    } finally {
+      setDiagnosing(false);
     }
   };
 
@@ -1094,6 +1119,137 @@ export default function App() {
   const sharedVerified = coreSharedChecks.length === 6 && coreSharedChecks.every((c) => c.status === "pass");
   const reportOutdated = snap.reportStale || snap.reportExpired;
 
+  const primaryTargetNode = useMemo(() => {
+    if (!report) return null;
+    for (const t of activeTargets) {
+      const obs = report.observations[t.id];
+      const leaf = obs?.proxyChain[obs.proxyChain.length - 1];
+      if (leaf) return leaf;
+      const baseLeaf = snap.session?.baselines[t.id]?.proxyChain.slice(-1)[0];
+      if (baseLeaf) return baseLeaf;
+    }
+    return null;
+  }, [report, activeTargets, snap.session]);
+
+  const allTargetsUnreachable =
+    !!report &&
+    report.clashUp &&
+    activeTargets.length > 0 &&
+    activeTargets.every((t) => {
+      const obs = report.observations[t.id];
+      return obs?.reachable === false || obs?.evidence === "c" || obs?.evidence === "u";
+    });
+
+  const showBlameCard =
+    !isScanning &&
+    (hardBlocked ||
+      snap.rebindRequired ||
+      snap.firewallState === "recovery_failed" ||
+      snap.sessionState === "tripped_down" ||
+      (snap.sessionState === "evidence_insufficient" && snap.networkState !== "reconnecting") ||
+      (!!report && !report.clashUp) ||
+      (isLocked && allTargetsUnreachable && snap.sessionState !== "locked_green" && snap.sessionState !== "locked_with_warnings"));
+
+  const quickBlame = useMemo(() => {
+    if (diagnosis) {
+      const segFw = diagnosis.segments.find((s) => s.id === "firewall");
+      const segClash = diagnosis.segments.find((s) => s.id === "clash");
+      const segTarget = diagnosis.segments.find((s) => s.id === "target");
+      return {
+        isFault: diagnosis.firewallBlocking,
+        badgeText: diagnosis.firewallBlocking ? "防火墙正在拦截流量" : "防火墙未拦截 Clash",
+        headline: diagnosis.headline,
+        subline: diagnosis.subline,
+        hint: diagnosis.actionHint,
+        strips: [
+          { shortTitle: segFw?.shortTitle ?? "防火墙", badge: segFw?.badge ?? "已核验", tone: segFw?.tone ?? "ok", detail: segFw?.detail ?? "" },
+          { shortTitle: segClash?.shortTitle ?? "Clash 网卡", badge: segClash?.badge ?? "正常", tone: segClash?.tone ?? "ok", detail: segClash?.detail ?? "" },
+          { shortTitle: segTarget?.shortTitle ?? "目标节点", badge: segTarget?.badge ?? "异常", tone: segTarget?.tone ?? "err", detail: segTarget?.detail ?? "" },
+        ],
+      };
+    }
+    if (hardBlocked) {
+      return {
+        isFault: true,
+        badgeText: "防火墙正在拦截流量",
+        headline: "当前断网由 VaneLock 紧急断流引起",
+        subline: "紧急断流模式会拦截本机全部非局域网出站流量（包括 Clash）。",
+        hint: "确认敏感客户端已退出或需要恢复联网时，点下方「关闭防火墙」即可恢复。",
+        strips: [
+          { shortTitle: "防火墙", badge: "紧急断流中", tone: "err", detail: "主动拦截全部外网出站" },
+          { shortTitle: "Clash 网卡", badge: clashUp ? "本机在线" : "未运行", tone: clashUp ? "ok" : "warn", detail: "解除断流前无法外连" },
+          { shortTitle: "目标节点", badge: "已被拦截", tone: "warn", detail: "等待解除紧急断流" },
+        ],
+      };
+    }
+    if (snap.rebindRequired) {
+      return {
+        isFault: true,
+        badgeText: "防火墙正在拦截流量",
+        headline: "当前断网由 VaneLock 防火墙引起：Clash 换了新虚拟网卡",
+        subline: `防火墙仍只放行旧网卡，而 Clash 当前已切换至 ${report?.tunDevice ?? "新网卡"}，导致新流量被拦住。`,
+        hint: "无需卸载软件，点下方「重新绑定当前 TUN」即可 2 秒恢复联网。",
+        strips: [
+          { shortTitle: "防火墙", badge: "绑定旧网卡", tone: "err", detail: "规则未放行新 TUN 网卡" },
+          { shortTitle: "Clash 网卡", badge: report?.tunDevice ? `已切 ${report.tunDevice}` : "已变更", tone: "warn", detail: "Clash 重建了虚拟网卡" },
+          { shortTitle: "目标节点", badge: "受阻未达", tone: "warn", detail: "重绑 TUN 后恢复" },
+        ],
+      };
+    }
+    if (snap.firewallState === "recovery_failed") {
+      return {
+        isFault: true,
+        badgeText: "防火墙状态异常",
+        headline: "VaneLock 防火墙状态异常，可能正在影响联网",
+        subline: snap.firewallDetail,
+        hint: "建议点击下方「关闭残留防火墙」彻底清理规则并恢复原网。",
+        strips: [
+          { shortTitle: "防火墙", badge: "状态异常", tone: "err", detail: snap.firewallDetail },
+          { shortTitle: "Clash 网卡", badge: clashUp ? "在线" : "离线", tone: clashUp ? "ok" : "err", detail: "请先清理防火墙状态" },
+          { shortTitle: "目标节点", badge: "待复测", tone: "warn", detail: "清理后重新检测" },
+        ],
+      };
+    }
+    if (!clashUp || (report && !report.tunVerified)) {
+      const armed = snap.firewallState === "armed_verified" || snap.firewallState === "residual_armed";
+      return {
+        isFault: false,
+        badgeText: armed ? "防裸连按预期兜底" : "防火墙未开启",
+        headline: !clashUp
+          ? armed
+            ? "Clash 已离线（VaneLock 正按预期拦住裸连以防泄露真实 IP）"
+            : "Clash 未运行，代理通道不可用"
+          : "Clash 虚拟网卡（TUN）未接管",
+        subline: armed
+          ? "开启硬核防裸连后，Clash 退出或关闭 TUN 时系统会自动阻断直连，防止敏感客户端裸连。"
+          : "本地未检测到可用的 Clash 核心或 TUN 虚拟网卡。",
+        hint: "请打开 Clash Verge 并开启 TUN 模式，恢复后点击圆盘重测。",
+        strips: [
+          { shortTitle: "防火墙", badge: armed ? "防裸连生效" : "未开启", tone: "ok", detail: snap.firewallDetail },
+          { shortTitle: "Clash 网卡", badge: !clashUp ? "已离线" : "TUN 未开", tone: "err", detail: "Clash 核心或 TUN 不可用" },
+          { shortTitle: "目标节点", badge: "等待 Clash", tone: "warn", detail: "Clash 恢复后自动复测" },
+        ],
+      };
+    }
+    const nodeName = primaryTargetNode ?? "当前代理节点";
+    const fwOk = snap.firewallState === "armed_verified" || snap.firewallState === "disabled";
+    return {
+      isFault: false,
+      badgeText: snap.firewallState === "disabled" ? "防火墙未开启" : "防火墙未拦截 Clash",
+      headline: `不是 VaneLock 断的网：代理节点 ${nodeName} 当前无响应或暂无可用回显`,
+      subline:
+        snap.firewallState === "disabled"
+          ? "防裸连防火墙未开启，当前无法访问通常是因为代理节点超时或宽带波动。"
+          : "底层防火墙已核验正常放行 Clash 虚拟网卡（仅拦绕过 Clash 的裸连），但经由代理节点探测未拿到响应。",
+      hint: "无需急着卸载或撤防 VaneLock；点下方「4 段断网排查」可 2 秒确认是不是单节点挂了。",
+      strips: [
+        { shortTitle: "防火墙", badge: snap.firewallState === "disabled" ? "未开启" : fwOk ? "未拦截 Clash" : "待核验", tone: fwOk ? "ok" : "warn", detail: snap.firewallDetail },
+        { shortTitle: "Clash 网卡", badge: report?.tunDevice ? `${report.tunDevice} 正常` : "正常", tone: "ok", detail: "Clash 在线且 TUN 已接管" },
+        { shortTitle: "目标节点", badge: "无响应/缺样本", tone: "err", detail: `${nodeName} 探测未返回` },
+      ],
+    };
+  }, [diagnosis, hardBlocked, snap.rebindRequired, snap.firewallState, snap.firewallDetail, clashUp, report, primaryTargetNode]);
+
   const showTopbarUpdate =
     !!updateSnap &&
     (updateSnap.phase === "available" ||
@@ -1493,12 +1649,102 @@ export default function App() {
               </div>
             )}
 
-            {!(snap.sessionState === "awaiting_manual_recover"
-              && snap.session?.manualRecoveryRequired
-              && (snap.lastDriftIncidents?.length ?? 0) > 0
-              && guideCls === "gc-amber") && (
-              <div className={`guide-card ${guideCls}`}>{guideText}</div>
+            {showBlameCard && (
+              <div className={`blame-card ${quickBlame.isFault ? "is-fault" : "is-cleared"}`}>
+                <div className="blame-header">
+                  <span className={`blame-badge ${quickBlame.isFault ? "is-err" : "is-ok"}`}>
+                    <Icon name={quickBlame.isFault ? "alertOctagon" : "shield"} size={12} />
+                    <span>{quickBlame.badgeText}</span>
+                  </span>
+                  {diagnosis && (
+                    <span className="blame-plan-tag">
+                      已实测 · {new Date(diagnosis.checkedAt).toLocaleTimeString("zh-CN", { hour12: false })}
+                    </span>
+                  )}
+                </div>
+
+                <div className="blame-title">{quickBlame.headline}</div>
+                <div className="blame-sub">{quickBlame.subline}</div>
+
+                <div className="blame-strip">
+                  {quickBlame.strips.map((seg, i) => (
+                    <div className="blame-seg-wrap" key={seg.shortTitle}>
+                      <div className={`blame-seg tone-${seg.tone}`} title={seg.detail}>
+                        <span className="blame-seg-dot">
+                          {seg.tone === "ok" ? "✓" : seg.tone === "err" ? "✕" : "!"}
+                        </span>
+                        <div className="blame-seg-body">
+                          <div className="blame-seg-name">{seg.shortTitle}</div>
+                          <div className="blame-seg-val">{seg.badge}</div>
+                        </div>
+                      </div>
+                      {i < quickBlame.strips.length - 1 && <span className="blame-arrow">→</span>}
+                    </div>
+                  ))}
+                </div>
+
+                <div className="blame-hint">{quickBlame.hint}</div>
+
+                <div className="blame-actions">
+                  <button
+                    className="btn btn-sm"
+                    disabled={diagnosing}
+                    onClick={() => void handleDiagnoseConnectivity()}
+                  >
+                    {diagnosing ? (
+                      <>
+                        <span className="btn-spinner" aria-hidden="true" />
+                        <span>排查 4 段链路中…</span>
+                      </>
+                    ) : (
+                      <>
+                        <Icon name="search" size={12} />
+                        <span>{diagnosis ? "重新 4 段排查" : "为什么断网？4 段一键排查"}</span>
+                      </>
+                    )}
+                  </button>
+                  {diagnosis && !diagOpen && (
+                    <button className="btn btn-sm" onClick={() => setDiagOpen(true)}>
+                      展开 4 段明细
+                    </button>
+                  )}
+                </div>
+
+                {diagOpen && (
+                  <div className="blame-diag-panel">
+                    <div className="blame-diag-head">
+                      <span>4 段链路实测（仅走本地与 Clash 内部测速，0 直连泄露）</span>
+                      <button className="blame-diag-toggle" onClick={() => setDiagOpen(false)}>
+                        收起
+                      </button>
+                    </div>
+                    {diagnosing ? (
+                      <div className="blame-diag-loading">正在核验防火墙、TUN 路由与 Clash 节点测速…</div>
+                    ) : diagnosis ? (
+                      <div className="blame-diag-list">
+                        {diagnosis.segments.map((s) => (
+                          <div className={`blame-diag-row tone-${s.tone}`} key={s.id}>
+                            <div className="blame-diag-row-top">
+                              <span className="blame-diag-row-title">{s.title}</span>
+                              <span className={`blame-diag-pill tone-${s.tone}`}>{s.badge}</span>
+                            </div>
+                            <div className="blame-diag-row-detail">{s.detail}</div>
+                          </div>
+                        ))}
+                      </div>
+                    ) : null}
+                  </div>
+                )}
+              </div>
             )}
+
+            {!showBlameCard &&
+              !(snap.sessionState === "awaiting_manual_recover"
+                && snap.session?.manualRecoveryRequired
+                && (snap.lastDriftIncidents?.length ?? 0) > 0
+                && guideCls === "gc-amber") && (
+                <div className={`guide-card ${guideCls}`}>{guideText}</div>
+              )}
 
             {snap.drifted.length > 0 && (
               <section className="drift-action-card" aria-label="出口漂移处置" aria-live="polite">
@@ -1910,6 +2156,49 @@ export default function App() {
                   >
                     关闭防火墙并恢复原网
                   </button>
+                </div>
+              )}
+            </section>
+
+            <section className="sec-box drill-card" style={{ marginTop: 10 }}>
+              <div className="drill-row">
+                <div>
+                  <strong>断网一键排查（4 段链路定责）</strong>
+                  <div className="trow-sub" style={{ marginTop: 2 }}>
+                    怀疑是防火墙断网还是代理节点挂了？2 秒分清防火墙、Clash 网卡、对照节点与目标节点状态（全程走 Clash 内部测速，不裸连）。
+                  </div>
+                </div>
+                <button
+                  className="btn"
+                  disabled={diagnosing}
+                  onClick={() => void handleDiagnoseConnectivity()}
+                >
+                  {diagnosing ? (
+                    <>
+                      <span className="btn-spinner" aria-hidden="true" />
+                      <span>排查中…</span>
+                    </>
+                  ) : (
+                    <span>开始排查</span>
+                  )}
+                </button>
+              </div>
+              {diagnosis && (
+                <div className="blame-diag-panel" style={{ marginTop: 8 }}>
+                  <div className="blame-title" style={{ fontSize: 12.5 }}>{diagnosis.headline}</div>
+                  <div className="blame-sub">{diagnosis.subline}</div>
+                  <div className="blame-diag-list" style={{ marginTop: 4 }}>
+                    {diagnosis.segments.map((s) => (
+                      <div className={`blame-diag-row tone-${s.tone}`} key={s.id}>
+                        <div className="blame-diag-row-top">
+                          <span className="blame-diag-row-title">{s.title}</span>
+                          <span className={`blame-diag-pill tone-${s.tone}`}>{s.badge}</span>
+                        </div>
+                        <div className="blame-diag-row-detail">{s.detail}</div>
+                      </div>
+                    ))}
+                  </div>
+                  <div className="blame-hint">{diagnosis.actionHint}</div>
                 </div>
               )}
             </section>

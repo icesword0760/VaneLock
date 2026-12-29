@@ -248,6 +248,27 @@ export interface DrillResult {
   details: string[];
 }
 
+export interface DiagnosisSegment {
+  id: string;
+  title: string;
+  shortTitle: string;
+  badge: string;
+  tone: "ok" | "warn" | "err";
+  detail: string;
+}
+
+export interface ConnectivityDiagnosis {
+  firewallBlocking: boolean;
+  headline: string;
+  subline: string;
+  actionHint: string;
+  comparisonMode: "separate_group" | "same_group_peer" | "single_node" | "skipped";
+  targetNode: string | null;
+  referenceNode: string | null;
+  segments: DiagnosisSegment[];
+  checkedAt: string;
+}
+
 export type UpdatePhase =
   | "idle"
   | "checking"
