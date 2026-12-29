@@ -176,6 +176,27 @@ button:focus-visible, input:focus-visible, select:focus-visible {
 }
 .lock-main-btn, .lock-dd-btn { white-space: nowrap; flex-shrink: 0; }
 .lock-main-btn:disabled { cursor: not-allowed; }
+.btn-spinner {
+  width: 12px;
+  height: 12px;
+  border-radius: 999px;
+  border: 1.75px solid currentColor;
+  border-right-color: transparent;
+  display: inline-block;
+  flex-shrink: 0;
+  animation: btnSpin 0.72s linear infinite;
+}
+@keyframes btnSpin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .btn-spinner {
+    animation: none;
+    border-right-color: currentColor;
+    opacity: 0.7;
+  }
+}
 .lock-combo.has-dd .lock-main-btn { border-radius: 7px 0 0 7px; padding-right: 9px; }
 .lock-main-btn:hover:not(:disabled) { background: rgba(0, 0, 0, 0.08); }
 .lock-dd-btn {

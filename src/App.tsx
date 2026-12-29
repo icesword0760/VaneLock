@@ -308,8 +308,9 @@ export default function App() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
-        if (modal) setModal(null);
-        else if (updatePopoverOpen) setUpdatePopoverOpen(false);
+        if (modal) {
+          if (!busy) setModal(null);
+        } else if (updatePopoverOpen) setUpdatePopoverOpen(false);
         else if (ddOpen) setDdOpen(false);
         else if (activeTab === "home" && showResultsDetail) {
           setShowResultsDetail(false);
@@ -319,7 +320,7 @@ export default function App() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [modal, updatePopoverOpen, ddOpen, activeTab, showResultsDetail]);
+  }, [modal, busy, updatePopoverOpen, ddOpen, activeTab, showResultsDetail]);
 
   useEffect(() => {
     if (activeTab !== "settings" || !focusServiceCard) return;
@@ -399,12 +400,16 @@ export default function App() {
   }
 
   const openUnlockModal = async () => {
+    if (busy) return;
+    setBusy("prepare_unlock");
     try {
       const refreshed = await invoke<AppSnapshot>("refresh_running_processes");
       acceptSnapshot(refreshed);
       setModal({ type: "unlock" });
     } catch (e) {
       setModal({ type: "unlock", refreshError: String(e) });
+    } finally {
+      setBusy("");
     }
   };
 
@@ -425,6 +430,7 @@ export default function App() {
 
   const handleLockClick = async () => {
     setDdOpen(false);
+    if (busy) return;
     if (isScanning) {
       showToast("正在检测中，请等待检测完成后再操作");
       return;
@@ -434,6 +440,7 @@ export default function App() {
       return;
     }
     const expectedProbeId = report?.epoch.probeId ?? null;
+    setBusy("lock_session");
     try {
       const updated = await invoke<AppSnapshot>("lock_session", {
         allowWarnings: false,
@@ -451,11 +458,14 @@ export default function App() {
       } else {
         showToast(msg);
       }
+    } finally {
+      setBusy("");
     }
   };
 
   const handleConfirmForceLock = async () => {
-    if (modal?.type !== "force_lock") return;
+    if (modal?.type !== "force_lock" || busy) return;
+    setBusy("force_lock");
     try {
       const updated = await invoke<AppSnapshot>("lock_session", {
         allowWarnings: true,
@@ -467,10 +477,14 @@ export default function App() {
     } catch (e) {
       setModal(null);
       showToast(String(e));
+    } finally {
+      setBusy("");
     }
   };
 
   const handleConfirmUnlock = async () => {
+    if (busy) return;
+    setBusy("unlock_session");
     try {
       const updated = await invoke<AppSnapshot>("unlock_session");
       acceptSnapshot(updated);
@@ -478,11 +492,14 @@ export default function App() {
       showToast("已解锁监控会话，设置页已恢复可编辑");
     } catch (e) {
       showToast(String(e));
+    } finally {
+      setBusy("");
     }
   };
 
   const handleConfirmManualRecover = async () => {
-    if (modal?.type !== "manual_recover") return;
+    if (modal?.type !== "manual_recover" || busy) return;
+    setBusy("manual_recover");
     try {
       const updated = await invoke<AppSnapshot>("confirm_manual_recover", {
         expectedProbeId: modal.probeId,
@@ -493,6 +510,8 @@ export default function App() {
       showToast("已收起历史提醒，继续绿灯监控");
     } catch (e) {
       showToast(String(e));
+    } finally {
+      setBusy("");
     }
   };
 
@@ -1281,17 +1300,32 @@ export default function App() {
           <div className={`lock-combo ${lockComboCls}`} onClick={(e) => e.stopPropagation()}>
           <button
             className="lock-main-btn"
-            disabled={isScanning || (!isLocked && !canLock)}
+            disabled={!!busy || isScanning || (!isLocked && !canLock)}
             onClick={handleLockClick}
             title={!isLocked && !canLock ? (snap.lockBlockReason ?? "请先完成有效检测后再锁定") : snap.phaseNotice}
           >
-            <Icon name={lockBtnIcon} size={13} />
-            <span>{lockBtnTxt}</span>
+            {busy === "lock_session" || busy === "force_lock" || busy === "unlock_session" || busy === "prepare_unlock" ? (
+              <>
+                <span className="btn-spinner" aria-hidden="true" />
+                <span>
+                  {busy === "lock_session" || busy === "force_lock"
+                    ? "锁定中…"
+                    : busy === "unlock_session"
+                      ? "解锁中…"
+                      : "准备解锁…"}
+                </span>
+              </>
+            ) : (
+              <>
+                <Icon name={lockBtnIcon} size={13} />
+                <span>{lockBtnTxt}</span>
+              </>
+            )}
           </button>
           {!isLocked && (
             <button
               className="lock-dd-btn"
-              disabled={isScanning}
+              disabled={!!busy || isScanning}
               onClick={() => setDdOpen((v) => !v)}
             >
               {lvlShort} ▾
@@ -2453,8 +2487,10 @@ export default function App() {
                 <div className="modal-body">确认你已查看并处理刚才的异常记录。本次操作<strong>不会解锁、不会断网、也不会重装防火墙</strong>，只是把黄灯提醒收起来继续保持当前锁定。<p className="trow-sub">绑定报告 #{modal.probeId} · 事件版本 #{modal.incidentRevision}；如有新偏离会再次提醒。</p>{snap.manualRecoveryBlockedReason && <p>{snap.manualRecoveryBlockedReason}</p>}</div>
                 {(report?.epoch.probeId !== modal.probeId || snap.incidentRevision !== modal.incidentRevision) && <p className="trow-sub">报告或事件已更新，请关闭此窗口后重新确认。</p>}
                 <div className="modal-actions">
-                  <button className="btn" onClick={() => setModal(null)}>取消</button>
-                  <button className="btn btn-amber" disabled={!!busy || isScanning || !!snap.manualRecoveryBlockedReason || report?.epoch.probeId !== modal.probeId || snap.incidentRevision !== modal.incidentRevision || snap.sessionState !== "awaiting_manual_recover"} onClick={handleConfirmManualRecover}>已知晓，恢复绿灯</button>
+                  <button className="btn" disabled={!!busy} onClick={() => setModal(null)}>取消</button>
+                  <button className="btn btn-amber" disabled={!!busy || isScanning || !!snap.manualRecoveryBlockedReason || report?.epoch.probeId !== modal.probeId || snap.incidentRevision !== modal.incidentRevision || snap.sessionState !== "awaiting_manual_recover"} onClick={handleConfirmManualRecover}>
+                    {busy === "manual_recover" ? <><span className="btn-spinner" aria-hidden="true" /><span>恢复中…</span></> : "已知晓，恢复绿灯"}
+                  </button>
                 </div>
               </>
             )}
@@ -2470,12 +2506,21 @@ export default function App() {
                   带告警锁定后，圆盘与托盘会保持<strong>黄色提醒</strong>直到告警消除。本次确认绑定当前体检报告 #{modal.probeId}，若后台产出新报告将自动要求重新确认。
                 </div>
                 <div className="modal-actions">
-                  <button className="btn" onClick={() => setModal(null)}>
+                  <button className="btn" disabled={!!busy} onClick={() => setModal(null)}>
                     取消
                   </button>
-                  <button className="btn btn-amber" onClick={handleConfirmForceLock}>
-                    <Icon name="alertTriangle" size={13} />
-                    <span>带告警锁定</span>
+                  <button className="btn btn-amber" disabled={!!busy} onClick={handleConfirmForceLock}>
+                    {busy === "force_lock" ? (
+                      <>
+                        <span className="btn-spinner" aria-hidden="true" />
+                        <span>锁定中…</span>
+                      </>
+                    ) : (
+                      <>
+                        <Icon name="alertTriangle" size={13} />
+                        <span>带告警锁定</span>
+                      </>
+                    )}
                   </button>
                 </div>
               </>
@@ -2509,16 +2554,26 @@ export default function App() {
                   )}
                 </div>
                 <div className="modal-actions">
-                  <button className="btn" onClick={() => setModal(null)}>
+                  <button className="btn" disabled={!!busy} onClick={() => setModal(null)}>
                     取消
                   </button>
                   <button
                     className={`btn ${modal.refreshError || snap.processScanError || snap.runningProcesses.length > 0 ? "btn-danger" : "btn-green"}`}
                     data-destructive="true"
+                    disabled={!!busy}
                     onClick={handleConfirmUnlock}
                   >
-                    <Icon name="unlock" size={13} />
-                    <span>{effectiveLevel === "hardcore" && rescueNotice ? "授权撤防并解锁" : "确认解锁"}</span>
+                    {busy === "unlock_session" ? (
+                      <>
+                        <span className="btn-spinner" aria-hidden="true" />
+                        <span>解锁中…</span>
+                      </>
+                    ) : (
+                      <>
+                        <Icon name="unlock" size={13} />
+                        <span>{effectiveLevel === "hardcore" && rescueNotice ? "授权撤防并解锁" : "确认解锁"}</span>
+                      </>
+                    )}
                   </button>
                 </div>
               </>
