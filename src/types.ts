@@ -205,6 +205,8 @@ export interface AppSnapshot {
   manualRecoveryBlockedReason: string | null;
   os: string;
   phaseNotice: string;
+  firewallArmingSupported: boolean;
+  staleRecords?: boolean;
   firewallState: FirewallState;
   serviceMode: ServiceModeStatus;
   sessionVerified: boolean;
@@ -259,6 +261,7 @@ export interface DiagnosisSegment {
 
 export interface ConnectivityDiagnosis {
   firewallBlocking: boolean;
+  firewallVerdict?: "blocking" | "clear" | "unknown";
   headline: string;
   subline: string;
   actionHint: string;

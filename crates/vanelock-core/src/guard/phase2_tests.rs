@@ -467,10 +467,11 @@ fn t08_t11_mixed_connections_recheck_id_and_count_only_verified_disappearance() 
 }
 
 #[test]
-fn standard_and_ambiguous_connections_alert_only_even_with_direct() {
+fn ambiguous_connections_alert_only_while_standard_closes_actionable_drift() {
     let c = controller();
     for (level, proc) in [
-        (LockLevel::Standard, "claude"),
+        (LockLevel::Standard, "Chrome"),
+        (LockLevel::Standard, ""),
         (LockLevel::Hardcore, "Chrome"),
         (LockLevel::Hardcore, ""),
     ] {
@@ -480,6 +481,14 @@ fn standard_and_ambiguous_connections_alert_only_even_with_direct() {
             .is_empty());
         assert_eq!(eng.session_state(), SessionState::TrippedDrift);
     }
+
+    // Standard mode now closes confirmed actionable drifted connections via Clash API
+    // without requiring OS firewall arming.
+    let mut std_eng = locked_controller(LockLevel::Standard);
+    let conns = [connection("id-std", "claude", "DIRECT")];
+    let pending = std_eng.observe_connections(&c, &conns);
+    assert_eq!(pending.len(), 1);
+    assert!(std_eng.authorize_close(&pending[0], &c, &conns));
 }
 
 #[test]
@@ -933,11 +942,16 @@ fn v041_hardcore_short_lived_drift_latches_until_confirmed_while_standard_auto_r
     assert!(recovered.last_drift_incidents.is_empty());
     assert!(!recovered.session.unwrap().manual_recovery_required);
 
-    // 2. Standard mode: MUST auto-recover to LockedGreen without manual confirmation.
+    // 2. Standard mode: latches drift incidents for review and confirms recovery
+    // without requiring OS firewall arming.
     let mut std_eng = locked_controller(LockLevel::Standard);
     scan(&mut std_eng, "B");
     assert_eq!(std_eng.session_state(), SessionState::TrippedDrift);
     scan(&mut std_eng, "A");
+    assert_eq!(std_eng.session_state(), SessionState::AwaitingManualRecover);
+    assert_eq!(std_eng.snapshot().last_drift_incidents.len(), 1);
+    assert!(std_eng.snapshot().manual_recovery_blocked_reason.is_none());
+    std_eng.confirm_manual_recover().unwrap();
     assert_eq!(std_eng.session_state(), SessionState::LockedGreen);
     assert!(std_eng.snapshot().last_drift_incidents.is_empty());
 }
@@ -1264,4 +1278,92 @@ fn stale_disk_records_are_visible_without_claiming_kernel_protection() {
     assert_eq!(snap.firewall_state, FirewallState::Disabled);
     assert!(snap.firewall_label.contains("旧记录"));
     assert_ne!(snap.firewall_severity, "success");
+}
+
+#[test]
+fn paused_arming_driver_defaults_to_standard_migrates_prefs_and_keeps_cleanup() {
+    struct PausedDriver(Arc<MockDriver>);
+    impl FirewallDriver for PausedDriver {
+        fn supports_arming(&self) -> bool {
+            false
+        }
+        fn driver_name(&self) -> &'static str {
+            self.0.driver_name()
+        }
+        fn inspect_status(&self) -> FirewallState {
+            self.0.inspect_status()
+        }
+        fn arm(&self, _cfg: &FirewallArmConfig) -> Result<FirewallState> {
+            anyhow::bail!("macOS PF paused")
+        }
+        fn hard_block(&self, _prefs: &FirewallPrefs) -> Result<FirewallState> {
+            anyhow::bail!("macOS PF paused")
+        }
+        fn disarm(&self) -> Result<FirewallState> {
+            self.0.disarm()
+        }
+        fn verify_kernel_rules(&self) -> Result<String> {
+            self.0.verify_kernel_rules()
+        }
+        fn offline_rescue_commands(&self) -> Vec<String> {
+            self.0.offline_rescue_commands()
+        }
+    }
+
+    let inner = Arc::new(MockDriver::default());
+    let mut eng = GuardEngine::with_driver(Arc::new(PausedDriver(inner.clone())));
+    assert_eq!(eng.lock_level(), LockLevel::Standard);
+    assert!(!eng.snapshot().firewall_arming_supported);
+
+    // Persisted legacy Hardcore pref must auto-migrate to Standard.
+    eng.apply_persisted_prefs(
+        LockLevel::Hardcore,
+        &["claude".into()],
+        &BTreeMap::new(),
+        &[],
+        &[],
+        FirewallPrefs::default(),
+    );
+    assert_eq!(eng.lock_level(), LockLevel::Standard);
+
+    // All PF arming / service install entrypoints must reject cleanly.
+    assert!(eng.set_lock_level(LockLevel::Hardcore).is_err());
+    assert!(eng.arm_firewall_preview().is_err());
+    assert!(eng.emergency_hard_block().is_err());
+    assert!(eng.manage_service(true).is_err());
+
+    // Standard lock works cleanly without touching PF, and disarm/cleanup stays available.
+    eng.set_target_policy("claude", TargetPolicy::RouteOnly).unwrap();
+    scan(&mut eng, "A");
+    eng.lock(false, None).unwrap();
+    assert_eq!(eng.session_state(), SessionState::LockedGreen);
+    eng.unlock().unwrap();
+    assert_eq!(eng.session_state(), SessionState::Unlocked);
+
+    // Stale legacy PF records on disk MUST block locking until explicitly cleared!
+    let mut stale_obs = eng.driver.observe();
+    stale_obs.stale_records = true;
+    eng.accept_firewall_observation(stale_obs);
+    assert!(eng.snapshot().stale_records);
+    assert!(!eng.snapshot().can_lock);
+    assert!(eng.lock(false, None).is_err());
+}
+
+#[test]
+fn in_flight_close_attempt_is_not_dropped_by_concurrent_poll() {
+    let mut eng = locked_controller(LockLevel::Standard);
+    let c = controller();
+    let conns = [connection("race-id", "claude", "DIRECT")];
+    let cand = eng.observe_connections(&c, &conns).remove(0);
+    assert!(eng.authorize_close(&cand, &c, &conns));
+
+    // Simulate a 600ms poll observing that the connection already disappeared
+    // right after DELETE succeeded, BEFORE record_close() runs.
+    assert!(eng.observe_connections(&c, &[]).is_empty());
+
+    // record_close() MUST still record requested=1, closed=1!
+    eng.record_close(&cand, Some(false));
+    let snap = eng.snapshot();
+    assert_eq!(snap.last_drift_incidents[0].action.requested, 1);
+    assert_eq!(snap.last_drift_incidents[0].action.closed, 1);
 }

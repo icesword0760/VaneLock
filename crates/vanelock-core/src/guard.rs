@@ -107,6 +107,11 @@ impl GuardEngine {
             "linux"
         };
         let initial = driver.observe();
+        let default_level = if driver.supports_arming() {
+            LockLevel::Hardcore
+        } else {
+            LockLevel::Standard
+        };
         Self {
             os: os.to_string(),
             snapshot_revision: 1,
@@ -129,7 +134,7 @@ impl GuardEngine {
             session_state: SessionState::Unlocked,
             probe_state: ProbeState::Idle,
             report_stale: false,
-            lock_level: LockLevel::Hardcore,
+            lock_level: default_level,
             targets: default_targets(),
             guarded_browsers: vec![],
             firewall_prefs: FirewallPrefs::default(),
@@ -159,7 +164,11 @@ impl GuardEngine {
         guarded_browsers: &[String],
         firewall_prefs: FirewallPrefs,
     ) {
-        self.lock_level = lock_level;
+        self.lock_level = if lock_level == LockLevel::Hardcore && !self.driver.supports_arming() {
+            LockLevel::Standard
+        } else {
+            lock_level
+        };
         self.guarded_browsers = guarded_browsers
             .iter()
             .map(|s| s.trim().to_ascii_lowercase())
@@ -533,6 +542,11 @@ impl GuardEngine {
         if self.is_locked() {
             return Err(anyhow!("锁定期间保护等级已冻结，请先解锁后再修改"));
         }
+        if level == LockLevel::Hardcore && !self.driver.supports_arming() {
+            return Err(anyhow!(
+                "macOS 系统级 PF 硬核防裸连已暂停（规避 macOS 内核 PF 死锁），请使用标准锁定（支持实时监控与自动掐断异常连接）"
+            ));
+        }
         if self.lock_level == level {
             return Ok(false);
         }
@@ -668,6 +682,12 @@ impl GuardEngine {
         if self.is_locked() {
             return Err("当前已处于锁定状态".to_string());
         }
+        if self.lock_level == LockLevel::Hardcore && !self.driver.supports_arming() {
+            return Err(
+                "macOS 系统级 PF 硬核防裸连已暂停（规避 macOS 内核 PF 死锁），请切换为标准锁定"
+                    .into(),
+            );
+        }
         if self.lock_level == LockLevel::Hardcore
             && matches!(
                 self.service_mode.state,
@@ -675,6 +695,14 @@ impl GuardEngine {
             )
         {
             return Err("系统服务不可用，请先在设置中更新、修复或卸载服务模式".into());
+        }
+        if !self.driver.supports_arming()
+            && (self.firewall_state != FirewallState::Disabled || self.stale_records)
+        {
+            return Err(
+                "检测到旧版系统防裸连规则、残留记录或开机保护项，请先清除旧保护后再使用标准锁定"
+                    .into(),
+            );
         }
         if matches!(
             self.firewall_state,
@@ -924,7 +952,12 @@ impl GuardEngine {
         {
             return Some("请先完成一次新鲜检测".into());
         }
-        if self.firewall_state != FirewallState::ArmedVerified || !self.session_verified {
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.level == LockLevel::Hardcore)
+            && (self.firewall_state != FirewallState::ArmedVerified || !self.session_verified)
+        {
             return Some("尚未核验当前网卡和防火墙规则，请先恢复保护并重检".into());
         }
         if self.session_state != SessionState::AwaitingManualRecover {
@@ -1046,9 +1079,14 @@ impl GuardEngine {
             confirming_targets: self.confirming_targets.clone(),
             snapshot_revision: self.snapshot_revision,
             os: self.os.clone(),
-            phase_notice:
-                "硬核锁定启用系统防火墙，并可关闭已确认异常的目标连接。标准锁定仅监控报警。"
-                    .to_string(),
+            firewall_arming_supported: self.driver.supports_arming(),
+            stale_records: self.stale_records,
+            phase_notice: if self.driver.supports_arming() {
+                "硬核锁定启用系统防火墙并自动掐断异常连接；标准锁定不改动系统防火墙，仍实时监控并自动掐断已确认偏离的连接。"
+            } else {
+                "macOS 标准锁定：实时监控出口与代理链，发现偏离自动经 Clash 掐断异常连接并留档复核（不修改系统 PF 防火墙，避免内核死锁）。"
+            }
+            .to_string(),
             firewall_state: self.firewall_state,
             network_state: self.network_state,
             session_state: self.session_state,

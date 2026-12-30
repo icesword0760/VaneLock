@@ -1,5 +1,4 @@
 use super::*;
-use crate::models::RebootPolicy;
 use anyhow::{bail, Context};
 use std::{
     fs,
@@ -11,9 +10,62 @@ use std::{
 const DIR: &str = "/Library/Application Support/VaneLock/pf";
 const PLIST: &str = "/Library/LaunchDaemons/com.vanelock.pf.plist";
 const SCRIPT: &str = include_str!("pf.sh");
+const MACOS_PF_PAUSED_REASON: &str = "macOS 系统级 PF 防裸连已暂停（规避 macOS 内核 PF 死锁），请使用标准锁定（实时监控并自动掐断异常连接）";
+const INTERACTIVE_AUTH_TIMEOUT_SECS: u64 = 120;
+const PF_EXEC_BUDGET_SECS: u64 = 10;
+const PF_TIMEOUT_COOLDOWN_SECS: u64 = 60;
 pub struct MacPfFirewallDriver;
 static LAST_PF_PERMISSION_DENIED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+static PF_TIMEOUT_COOLDOWN_UNTIL_EPOCH: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+fn now_epoch_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn pf_timeout_cooldown_active() -> bool {
+    let until = PF_TIMEOUT_COOLDOWN_UNTIL_EPOCH.load(std::sync::atomic::Ordering::Relaxed);
+    until > 0 && now_epoch_secs() < until
+}
+
+fn mark_pf_timed_out() {
+    PF_TIMEOUT_COOLDOWN_UNTIL_EPOCH.store(
+        now_epoch_secs().saturating_add(PF_TIMEOUT_COOLDOWN_SECS),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+fn clear_pf_timeout_cooldown() {
+    PF_TIMEOUT_COOLDOWN_UNTIL_EPOCH.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn compute_elevated_budgets(
+    is_root: bool,
+    outer_remaining: Option<std::time::Duration>,
+) -> Result<(std::time::Duration, u64, std::time::Duration)> {
+    if is_root {
+        let exec = outer_remaining.unwrap_or(std::time::Duration::from_secs(PF_EXEC_BUDGET_SECS));
+        ensure!(!exec.is_zero(), "防火墙操作已过期，未请求授权");
+        let exec_secs = exec.as_secs().max(1);
+        return Ok((exec, exec_secs, exec));
+    }
+    // Interactive osascript elevation needs two distinct budgets: up to 120s for
+    // the user to complete Touch ID / admin password entry, followed by a fresh
+    // 10s execution budget once root privileges are granted.
+    let auth_budget = outer_remaining
+        .map(|d| d.min(std::time::Duration::from_secs(INTERACTIVE_AUTH_TIMEOUT_SECS)))
+        .unwrap_or(std::time::Duration::from_secs(
+            INTERACTIVE_AUTH_TIMEOUT_SECS,
+        ));
+    ensure!(!auth_budget.is_zero(), "防火墙操作已过期，未请求授权");
+    let exec_secs = PF_EXEC_BUDGET_SECS;
+    let total_wait = auth_budget + std::time::Duration::from_secs(exec_secs + 5);
+    Ok((auth_budget, exec_secs, total_wait))
+}
 
 fn elevated(
     action: &'static str,
@@ -37,51 +89,64 @@ fn elevated(
     f.read_to_string(&mut script)?;
     ensure!(script == SCRIPT, "脚本校验失败");
     let policy = if keep { "keep" } else { "restore" };
-    // The boot/rescue helper never installs itself. Keep its copy free of nested heredocs.
-    let (prefix, rest) = script
-        .split_once("# BEGIN_INSTALL")
-        .context("缺少脚本标记")?;
-    let (_, suffix) = rest.split_once("# END_INSTALL").context("缺少回滚标记")?;
-    let manager = format!("{prefix}{suffix}");
-    let tun_index = expected_identity;
-    let body = script
-        .replace(
-            "@TUN_INDEX@",
-            &tun_index.map(|index| index.to_string()).unwrap_or_default(),
-        )
-        .replace("@RULES@", rules.trim_end())
-        .replace("@MANAGER@", &manager)
-        .replace("@EXPECTED_LAN@", &LAN.join("\n"));
-    let remaining = COMMAND_DEADLINE
+    let _ = (rules, expected_identity);
+    let body = script.replace("@EXPECTED_LAN@", &LAN.join("\n"));
+    let is_root = unsafe { libc::geteuid() } == 0;
+    let outer_remaining = COMMAND_DEADLINE
         .with(|slot| slot.get())
-        .map(|d| d.saturating_duration_since(std::time::Instant::now()))
-        .unwrap_or(std::time::Duration::from_secs(10));
-    ensure!(!remaining.is_zero(), "防火墙操作已过期，未请求授权");
-    let expires = (std::time::SystemTime::now() + remaining)
+        .map(|d| d.saturating_duration_since(std::time::Instant::now()));
+    let (auth_budget, exec_budget_secs, total_wait) =
+        compute_elevated_budgets(is_root, outer_remaining)?;
+    let auth_expires = (std::time::SystemTime::now() + auth_budget)
         .duration_since(std::time::UNIX_EPOCH)?
         .as_secs()
         .to_string();
-    let out = if unsafe { libc::geteuid() } == 0 {
+    let exec_budget_arg = exec_budget_secs.to_string();
+    let cmd_res = if is_root {
         // The service executes only the fixed embedded program, never an installed script.
         bounded_command(
             Command::new("/bin/sh")
                 .env_clear()
                 .env("LC_ALL", "C")
-                .args(["-c", &body, "vanelock", action, policy, &expires]),
-        )?
+                .args([
+                    "-c",
+                    &body,
+                    "vanelock",
+                    action,
+                    policy,
+                    &auth_expires,
+                    &exec_budget_arg,
+                ]),
+        )
     } else {
         let command = format!(
             r#"on run argv
-return do shell script "/bin/sh -c " & quoted form of (item 1 of argv) & " vanelock {action} {policy} {expires}" with administrator privileges
+return do shell script "/bin/sh -c " & quoted form of (item 1 of argv) & " vanelock {action} {policy} {auth_expires} {exec_budget_arg}" with administrator privileges
 end run"#
         );
-        bounded_command(Command::new("/usr/bin/osascript").args(["-e", &command, &body]))?
+        let deadline = std::time::Instant::now() + total_wait;
+        with_command_deadline(deadline, || {
+            bounded_command(Command::new("/usr/bin/osascript").args(["-e", &command, &body]))
+        })
     };
-    ensure!(
-        out.status.success(),
-        "PF 授权取消或执行失败：{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    let out = match cmd_res {
+        Ok(out) => out,
+        Err(error) => {
+            if error.to_string().contains("防火墙命令超时") {
+                mark_pf_timed_out();
+            }
+            return Err(error);
+        }
+    };
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if out.status.code() == Some(124) || stderr.contains("(124)") {
+            mark_pf_timed_out();
+            bail!("PF 执行超时（内核防火墙可能无响应），请保存工作后考虑重启电脑：{stderr}");
+        }
+        bail!("PF 授权取消或执行失败：{stderr}");
+    }
+    clear_pf_timeout_cooldown();
     Ok(String::from_utf8(out.stdout)?.replace('\r', "\n"))
 }
 #[derive(Debug)]
@@ -105,7 +170,18 @@ fn permission_denied(stderr: &str) -> bool {
 fn pf(args: &[&str]) -> Result<String> {
     use std::sync::atomic::Ordering;
     LAST_PF_PERMISSION_DENIED.store(false, Ordering::Relaxed);
-    let out = bounded_command(Command::new("/sbin/pfctl").env("LC_ALL", "C").args(args))?;
+    if pf_timeout_cooldown_active() {
+        bail!("防火墙命令超时（冷却中），已暂停自动核验");
+    }
+    let out = match bounded_command(Command::new("/sbin/pfctl").env("LC_ALL", "C").args(args)) {
+        Ok(out) => out,
+        Err(error) => {
+            if error.to_string().contains("防火墙命令超时") {
+                mark_pf_timed_out();
+            }
+            return Err(error);
+        }
+    };
     if !out.status.success() {
         let detail = String::from_utf8_lossy(&out.stderr).trim().to_owned();
         LAST_PF_PERMISSION_DENIED.store(permission_denied(&detail), Ordering::Relaxed);
@@ -115,6 +191,7 @@ fn pf(args: &[&str]) -> Result<String> {
         }
         .into());
     }
+    clear_pf_timeout_cooldown();
     Ok(String::from_utf8(out.stdout)?)
 }
 fn is_permission_denied(error: &anyhow::Error) -> bool {
@@ -166,46 +243,6 @@ fn kernel_with_binding(require_live: bool) -> Result<String> {
     );
     Ok(rules)
 }
-impl MacPfFirewallDriver {
-    fn apply(&self, c: &FirewallArmConfig, hard: bool) -> Result<FirewallState> {
-        let rules = render_macos_pf_anchor_rules(c, hard)?;
-        if !hard {
-            ensure!(
-                c.expected_tun_identity.is_some()
-                    && tun_identity(&c.tun_device) == c.expected_tun_identity,
-                "TUN 身份与检测报告不一致，请重新检测"
-            );
-        }
-        if !hard {
-            ensure!(
-                interface_index(&c.tun_device).is_some(),
-                "当前 Clash TUN 接口不存在"
-            );
-        }
-        let keep = c.prefs.reboot_policy == RebootPolicy::KeepProtect;
-        if keep && unsafe { libc::geteuid() } != 0 {
-            write_rescue_file()?;
-        }
-        elevated(
-            if hard { "hard_blocked" } else { "armed" },
-            keep,
-            &rules,
-            c.expected_tun_identity,
-        )?;
-        if !hard {
-            ensure!(
-                binding_identity_matches()
-                    && tun_identity(&c.tun_device) == c.expected_tun_identity,
-                "TUN 身份在安装期间改变，保护规则已保留，请重新绑定"
-            );
-        }
-        Ok(if hard {
-            FirewallState::HardBlocked
-        } else {
-            FirewallState::ArmedVerified
-        })
-    }
-}
 fn format_kernel_summary(rules: &str) -> Result<String> {
     ensure!(!rules.trim().is_empty(), "PF 未加载规则");
     let config = read("vanelock.anchor.conf")?;
@@ -225,6 +262,9 @@ fn format_kernel_summary(rules: &str) -> Result<String> {
 }
 
 fn inspect_status_with_rules() -> (FirewallState, Option<String>) {
+    if pf_timeout_cooldown_active() {
+        return (FirewallState::RecoveryFailed, None);
+    }
     let dir = Path::new(DIR);
     if !dir.join("mode.state").exists() {
         if has_local_records() {
@@ -274,6 +314,9 @@ fn inspect_status_with_rules() -> (FirewallState, Option<String>) {
 }
 
 impl FirewallDriver for MacPfFirewallDriver {
+    fn supports_arming(&self) -> bool {
+        false
+    }
     fn driver_name(&self) -> &'static str {
         "macOS pf (com.vanelock)"
     }
@@ -346,13 +389,14 @@ impl FirewallDriver for MacPfFirewallDriver {
             .ok()
             .and_then(|config| parse_bound_tun(&config))
     }
-    fn arm(&self, c: &FirewallArmConfig) -> Result<FirewallState> {
-        self.apply(c, false)
+    fn arm(&self, _c: &FirewallArmConfig) -> Result<FirewallState> {
+        bail!("{MACOS_PF_PAUSED_REASON}")
     }
-    fn hard_block(&self, p: &FirewallPrefs) -> Result<FirewallState> {
-        self.apply(&FirewallArmConfig::emergency(p), true)
+    fn hard_block(&self, _p: &FirewallPrefs) -> Result<FirewallState> {
+        bail!("{MACOS_PF_PAUSED_REASON}")
     }
     fn disarm(&self) -> Result<FirewallState> {
+        clear_pf_timeout_cooldown();
         elevated("clear", false, "", None)?;
         ensure!(
             self.inspect_status() == FirewallState::Disabled,
@@ -1015,5 +1059,29 @@ mod lan_table_tests {
             LAN.join("\n")
         )));
         assert!(!physical_lan_table_matches(""));
+    }
+
+    #[test]
+    fn elevated_budgets_separate_interactive_auth_from_pf_exec() {
+        let (auth, exec_secs, total) = compute_elevated_budgets(false, None).unwrap();
+        assert_eq!(auth, std::time::Duration::from_secs(INTERACTIVE_AUTH_TIMEOUT_SECS));
+        assert_eq!(exec_secs, PF_EXEC_BUDGET_SECS);
+        assert!(total >= auth + std::time::Duration::from_secs(exec_secs));
+
+        let (root_auth, root_exec, root_total) = compute_elevated_budgets(true, None).unwrap();
+        assert_eq!(root_auth, std::time::Duration::from_secs(PF_EXEC_BUDGET_SECS));
+        assert_eq!(root_exec, PF_EXEC_BUDGET_SECS);
+        assert_eq!(root_total, std::time::Duration::from_secs(PF_EXEC_BUDGET_SECS));
+
+        assert!(compute_elevated_budgets(false, Some(std::time::Duration::ZERO)).is_err());
+    }
+
+    #[test]
+    fn macos_driver_pauses_arming_and_hard_block() {
+        let driver = MacPfFirewallDriver;
+        assert!(!driver.supports_arming());
+        let cfg = FirewallArmConfig::emergency(&FirewallPrefs::default());
+        assert!(driver.arm(&cfg).is_err());
+        assert!(driver.hard_block(&FirewallPrefs::default()).is_err());
     }
 }

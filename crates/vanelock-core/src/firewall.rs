@@ -104,6 +104,12 @@ pub struct FirewallObservation {
 }
 
 pub trait FirewallDriver: Send + Sync {
+    /// Whether this platform driver currently supports arming OS-level firewall rules.
+    /// When false (e.g. macOS PF arming paused to avoid XNU kernel deadlocks), disarm
+    /// and residual cleanup remain fully available while new arming is rejected.
+    fn supports_arming(&self) -> bool {
+        true
+    }
     fn has_protection_records(&self) -> bool {
         false
     }
@@ -396,6 +402,9 @@ pub fn build_windows_wfp_plan(c: &FirewallArmConfig, hard_block: bool) -> Result
 struct Unsupported;
 #[cfg(not(any(windows, target_os = "macos")))]
 impl FirewallDriver for Unsupported {
+    fn supports_arming(&self) -> bool {
+        false
+    }
     fn driver_name(&self) -> &'static str {
         "不支持此平台"
     }
@@ -494,15 +503,23 @@ pub(crate) fn bounded_command(command: &mut std::process::Command) -> Result<std
             break status;
         }
         if Instant::now() >= deadline {
-            // The shell can exit before a descendant closes the inherited pipes.
-            // Never join an unbounded pipe reader on the timeout path.
+            // The shell can exit before a descendant closes the inherited pipes,
+            // and a process stuck in an uninterruptible kernel syscall (e.g. XNU PF
+            // lock contention) can ignore SIGKILL until reboot. Never block forever
+            // in child.wait() or join unbounded pipe readers on the timeout path.
             #[cfg(unix)]
             unsafe {
                 libc::kill(-(child.id() as i32), libc::SIGKILL);
             }
             if status.is_none() {
                 let _ = child.kill();
-                let _ = child.wait();
+                let reap_until = Instant::now() + Duration::from_millis(250);
+                while Instant::now() < reap_until {
+                    match child.try_wait() {
+                        Ok(Some(_)) | Err(_) => break,
+                        Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                    }
+                }
             }
             anyhow::bail!("防火墙命令超时，结果未知，必须重新核验");
         }

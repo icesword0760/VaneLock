@@ -111,15 +111,13 @@ fn dns_deny_stays_before_tun_and_core_bypass_on_both_platforms() {
 
 #[cfg(unix)]
 #[test]
-fn failed_pf_update_restores_existing_anchor_without_clearing_protection() {
+fn pf_script_blocks_arming_clears_legacy_boot_and_enforces_two_phase_deadline() {
     use std::{fs, os::unix::fs::PermissionsExt, process::Command};
     let temp = std::env::temp_dir().join(format!("vanelock-pf-test-{}", uuid::Uuid::new_v4()));
     fs::create_dir_all(&temp).unwrap();
     let dir = temp.join("pf");
     fs::create_dir_all(&dir).unwrap();
     let mock = temp.join("fake-pfctl");
-    // Every pfctl occurrence is replaced with this absolute mock path before execution.
-    // Fail the new anchor load once, then allow the rollback load of the old anchor.
     fs::write(
         &mock,
         format!(
@@ -127,10 +125,8 @@ fn failed_pf_update_restores_existing_anchor_without_clearing_protection() {
 printf '%s\n' "$*" >> '{root}/calls'
 case "$*" in
  '-sr') printf 'anchor "com.vanelock"\n';;
- '-a com.vanelock -sr') cat '{root}/old.rules';;
- '-a com.vanelock -f vanelock.anchor.conf')
-   if [ ! -f '{root}/failed' ]; then touch '{root}/failed'; exit 1; fi
-   cp vanelock.anchor.conf '{root}/restored.rules';;
+ '-a com.vanelock -sr') printf '';;
+ *) exit 0;;
 esac
 "#,
             root = temp.display()
@@ -138,15 +134,16 @@ esac
     )
     .unwrap();
     fs::set_permissions(&mock, fs::Permissions::from_mode(0o700)).unwrap();
-    let old = "pass quick on utun4 all\nblock drop out quick inet all\n";
-    fs::write(temp.join("old.rules"), old).unwrap();
+    let old = "pass out quick proto { tcp, udp } user root no state\nblock drop out quick inet all\n";
     fs::write(dir.join("vanelock.anchor.conf"), old).unwrap();
     fs::write(dir.join("mode.state"), "armed\n").unwrap();
     fs::write(dir.join("kernel.rules"), old).unwrap();
     fs::write(dir.join("boot.id"), "test-boot\n").unwrap();
-    fs::write(dir.join("binding.boot.id"), "original-binding-boot\n").unwrap();
+    fs::write(dir.join("binding.boot.id"), "test-boot\n").unwrap();
     fs::write(dir.join("tun.index"), "42\n").unwrap();
     fs::write(dir.join("pf.token"), "123\n").unwrap();
+    fs::write(temp.join("test.plist"), "plist").unwrap();
+
     let script = include_str!("pf.sh")
         .replace("@EXPECTED_LAN@", &LAN.join("\n"))
         .replace("base='/Library/Application Support/VaneLock'", &format!("base='{}'", temp.display()))
@@ -156,36 +153,84 @@ esac
         .replace("pfctl", &format!("'{}'", mock.display()))
         .replace("@RULES@", "pass quick on utun5 all no state\nblock drop out quick inet all")
         .replace("@TUN_INDEX@", "42")
-        .replace("actual=$(run_bounded osascript -l JavaScript -e 'ObjC.bindFunction(\"if_nametoindex\", [\"unsigned int\", [\"char *\"]]); function run(argv) { return $.if_nametoindex(argv[0]); }' \"$dev\")", "actual=42")
         .replace("@MANAGER@", "#!/bin/sh\nexit 0");
     let script_path = temp.join("apply.sh");
     fs::write(&script_path, script).unwrap();
-    let output = Command::new("/bin/sh")
+
+    // 1. Expired auth_deadline must fail immediately with 124 without touching pfctl.
+    let expired = Command::new("/bin/sh")
         .arg(&script_path)
-        .args(["armed", "restore"])
+        .args(["clear", "restore", "1", "10"])
         .output()
         .unwrap();
-    assert!(!output.status.success());
-    assert_eq!(
-        fs::read_to_string(dir.join("vanelock.anchor.conf")).unwrap(),
-        old
+    assert_eq!(expired.status.code(), Some(124));
+
+    // 2. armed & hard_blocked must be rejected in P0.
+    let future = (std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 120)
+        .to_string();
+    for action in ["armed", "hard_blocked"] {
+        let out = Command::new("/bin/sh")
+            .arg(&script_path)
+            .args([action, "restore", &future, "10"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{action} should be rejected");
+    }
+
+    // 3. boot must safely clear leftover legacy records and plist instead of re-arming user root.
+    let boot_out = Command::new("/bin/sh")
+        .arg(&script_path)
+        .args(["boot", "restore", &future, "10"])
+        .output()
+        .unwrap();
+    assert!(boot_out.status.success());
+    assert!(!dir.join("mode.state").exists());
+    assert!(!temp.join("test.plist").exists());
+
+    // 4. Slow pfctl inside pf.sh run_bounded must return 124 within exec_budget without hanging.
+    let slow_mock = temp.join("slow-pfctl");
+    fs::write(&slow_mock, "#!/bin/sh\nsleep 15\n").unwrap();
+    fs::set_permissions(&slow_mock, fs::Permissions::from_mode(0o700)).unwrap();
+    let slow_script = include_str!("pf.sh")
+        .replace("@EXPECTED_LAN@", &LAN.join("\n"))
+        .replace("base='/Library/Application Support/VaneLock'", &format!("base='{}'", temp.display()))
+        .replace("plist=/Library/LaunchDaemons/com.vanelock.pf.plist", &format!("plist='{}/test.plist'", temp.display()))
+        .replace("[ ! -L \"$p\" ] && [ -d \"$p\" ] && [ \"$(stat -f '%u:%Lp' \"$p\")\" = 0:755 ] || exit 1", ":")
+        .replace("boot=$(run_bounded sysctl -n kern.bootsessionuuid)", "boot=test-boot")
+        .replace("pfctl", &format!("'{}'", slow_mock.display()));
+    let slow_path = temp.join("slow.sh");
+    fs::write(&slow_path, slow_script).unwrap();
+    let start = std::time::Instant::now();
+    let slow_out = Command::new("/bin/sh")
+        .arg(&slow_path)
+        .args(["clear", "restore", &future, "1"])
+        .output()
+        .unwrap();
+    assert!(!slow_out.status.success());
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(4),
+        "pf.sh run_bounded took too long: {:?}",
+        start.elapsed()
     );
-    assert_eq!(
-        fs::read_to_string(temp.join("restored.rules")).unwrap(),
-        old
-    );
-    assert_eq!(
-        fs::read_to_string(dir.join("mode.state")).unwrap(),
-        "armed\n"
-    );
-    assert_eq!(
-        fs::read_to_string(dir.join("binding.boot.id")).unwrap(),
-        "original-binding-boot\n"
-    );
-    assert_eq!(fs::read_to_string(dir.join("tun.index")).unwrap(), "42\n");
-    let calls = fs::read_to_string(temp.join("calls")).unwrap();
-    assert!(!calls.contains("-F ") && !calls.contains("-X ") && !calls.contains("-f /etc/pf.conf"));
+
     fs::remove_dir_all(temp).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn bounded_command_returns_promptly_on_timeout() {
+    let start = std::time::Instant::now();
+    let deadline = start + std::time::Duration::from_millis(120);
+    let err = with_command_deadline(deadline, || {
+        bounded_command(std::process::Command::new("/bin/sh").args(["-c", "sleep 5"]))
+    })
+    .unwrap_err();
+    assert!(err.to_string().contains("防火墙命令超时"));
+    assert!(start.elapsed() < std::time::Duration::from_secs(2));
 }
 
 #[test]
@@ -273,7 +318,7 @@ fn legacy_wfp_metadata_is_recognized_and_future_versions_are_rejected_without_ch
 
 #[cfg(unix)]
 #[test]
-fn pf_boot_helper_refreshes_token_but_preserves_previous_binding_boot_identity() {
+fn pf_boot_helper_clears_legacy_user_root_rules_on_reboot() {
     use std::{fs, os::unix::fs::PermissionsExt, process::Command};
     let temp = std::env::temp_dir().join(format!("vanelock-pf-boot-{}", uuid::Uuid::new_v4()));
     let dir = temp.join("pf");
@@ -290,6 +335,7 @@ fn pf_boot_helper_refreshes_token_but_preserves_previous_binding_boot_identity()
     ] {
         fs::write(dir.join(file), value).unwrap();
     }
+    fs::write(temp.join("test.plist"), "plist").unwrap();
     let fake = temp.join("fake-pfctl");
     fs::write(
         &fake,
@@ -297,11 +343,9 @@ fn pf_boot_helper_refreshes_token_but_preserves_previous_binding_boot_identity()
             r#"#!/bin/sh
 printf '%s\n' "$*" >> '{root}/calls'
 case "$*" in
- '-a com.vanelock -sr') cat '{root}/pf/vanelock.anchor.conf';;
- '-a com.vanelock -t lan -T show') cat '{root}/lan.table';;
+ '-a com.vanelock -sr') printf '';;
  '-sr') printf 'anchor "com.vanelock"\n';;
- '-s info') printf 'Status: Enabled\n';;
- '-E') printf 'Token : 456\n';;
+ *) exit 0;;
 esac
 "#,
             root = temp.display()
@@ -316,7 +360,6 @@ esac
         .replace("[ ! -L \"$p\" ] && [ -d \"$p\" ] && [ \"$(stat -f '%u:%Lp' \"$p\")\" = 0:755 ] || exit 1", ":")
         .replace("boot=$(run_bounded sysctl -n kern.bootsessionuuid)", "boot=current-boot")
         .replace("pfctl", &format!("'{}'", fake.display()));
-    fs::write(temp.join("lan.table"), LAN.join("\n")).unwrap();
     let apply = temp.join("apply.sh");
     fs::write(&apply, script).unwrap();
     let output = Command::new("/bin/sh")
@@ -329,17 +372,12 @@ esac
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(
-        fs::read_to_string(dir.join("boot.id")).unwrap(),
-        "current-boot\n"
-    );
-    assert_eq!(
-        fs::read_to_string(dir.join("binding.boot.id")).unwrap(),
-        "previous-boot\n"
-    );
-    assert_eq!(fs::read_to_string(dir.join("tun.index")).unwrap(), "42\n");
+    assert!(!dir.join("mode.state").exists());
+    assert!(!dir.join("vanelock.anchor.conf").exists());
+    assert!(!temp.join("test.plist").exists());
     let calls = fs::read_to_string(temp.join("calls")).unwrap();
-    assert!(!calls.contains("-F ") && !calls.contains("-X "));
+    assert!(calls.contains("-a com.vanelock -F rules"));
+    assert!(!calls.contains("-f vanelock.anchor.conf"));
     fs::remove_dir_all(temp).unwrap();
 }
 

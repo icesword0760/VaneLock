@@ -305,12 +305,20 @@ fn execute(request: &Request, driver: &dyn FirewallDriver) -> Result<Status> {
     let expected = match request {
         Request::Status | Request::Verify | Request::VerifyOffline => None,
         Request::Arm(c) => {
+            ensure!(
+                driver.supports_arming(),
+                "当前平台已暂停系统级 PF 防火墙武装（规避内核死锁），请使用标准锁定"
+            );
             validate_arm(c)?;
             crate::firewall::ensure_command_deadline()?;
             ensure!(driver.arm(c)? == ArmedVerified, "防火墙写入未通过核验");
             Some(ArmedVerified)
         }
         Request::HardBlock(prefs) => {
+            ensure!(
+                driver.supports_arming(),
+                "当前平台已暂停系统级 PF 防火墙武装（规避内核死锁），请使用标准锁定"
+            );
             crate::firewall::dns(prefs)?;
             let c = FirewallArmConfig::emergency(prefs);
             #[cfg(windows)]

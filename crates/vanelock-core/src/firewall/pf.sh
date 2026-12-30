@@ -6,26 +6,59 @@ umask 022
 base='/Library/Application Support/VaneLock'
 dir="$base/pf"
 plist=/Library/LaunchDaemons/com.vanelock.pf.plist
-command_deadline=${3:-$(($(date +%s) + 8))}
-[ "$(date +%s)" -lt "$command_deadline" ] || exit 124
+# Two-phase deadline: $3 is the authorization expiry (epoch secs), $4 is the
+# post-authorization PF execution budget (seconds). Manual offline calls omit
+# both and receive a fresh 10-second execution budget.
+now=$(date +%s)
+auth_deadline=${3:-$((now + 10))}
+exec_budget=${4:-10}
+case "$auth_deadline" in ''|*[!0-9]*) exit 1;; esac
+case "$exec_budget" in ''|*[!0-9]*) exit 1;; esac
+[ "$now" -lt "$auth_deadline" ] || exit 124
+hard_deadline=$((auth_deadline + exec_budget + 5))
+command_deadline=$((now + exec_budget))
+if [ "$command_deadline" -gt "$hard_deadline" ]; then
+    command_deadline=$hard_deadline
+fi
+[ "$now" -lt "$command_deadline" ] || exit 124
 for p in "$base" "$dir"; do
     if [ ! -e "$p" ]; then mkdir -m 755 "$p"; fi
     [ ! -L "$p" ] && [ -d "$p" ] && [ "$(stat -f '%u:%Lp' "$p")" = 0:755 ] || exit 1
 done
 cd "$dir"
 # Each privileged PF command has a bounded lifetime, including commands invoked
-# after the authorization dialog. Rust separately enforces the request deadline.
+# after the authorization dialog. Child stdio goes to private root-owned temp
+# files inside $dir so an uninterruptible kernel D-state pfctl can never hold
+# osascript's pipe open or trap the shell in wait().
 run_bounded() {
-    remaining=$((command_deadline - $(date +%s)))
-    [ "$remaining" -gt 0 ] || return 124
-    command "$@" &
+    if [ "$(date +%s)" -ge "$command_deadline" ]; then
+        return 124
+    fi
+    tmp_out=$(umask 077; mktemp "$dir/.pfout.XXXXXXXX") || return 1
+    tmp_err=$(umask 077; mktemp "$dir/.pferr.XXXXXXXX") || { rm -f "$tmp_out"; return 1; }
+    command "$@" </dev/null >"$tmp_out" 2>"$tmp_err" &
     command_pid=$!
-    ( sleep "$remaining"; kill -TERM "$command_pid" 2>/dev/null || :; sleep 1; kill -KILL "$command_pid" 2>/dev/null || : ) >/dev/null 2>&1 &
-    watchdog_pid=$!
+    timed_out=0
+    while kill -0 "$command_pid" 2>/dev/null; do
+        if [ "$(date +%s)" -ge "$command_deadline" ]; then
+            timed_out=1
+            kill -TERM "$command_pid" 2>/dev/null || :
+            sleep 0.2
+            kill -KILL "$command_pid" 2>/dev/null || :
+            break
+        fi
+        sleep 0.1
+    done
+    if [ "$timed_out" -eq 1 ]; then
+        cat "$tmp_err" >&2 2>/dev/null || :
+        rm -f "$tmp_out" "$tmp_err"
+        return 124
+    fi
     rc=0
     wait "$command_pid" || rc=$?
-    kill "$watchdog_pid" 2>/dev/null || :
-    wait "$watchdog_pid" 2>/dev/null || :
+    cat "$tmp_out" 2>/dev/null || :
+    cat "$tmp_err" >&2 2>/dev/null || :
+    rm -f "$tmp_out" "$tmp_err"
     return "$rc"
 }
 run_pf() { run_bounded pfctl "$@"; }
@@ -158,114 +191,9 @@ verify() {
 case "$1" in
  clear) clear_rules; exit ;;
  verify) [ ! -e transaction.pending ]; verify "$(cat mode.state)"; [ "$rules" = "$(cat kernel.rules)" ]; echo "$rules"; exit ;;
- boot) mode=$(cat mode.state);;
- armed|hard_blocked) mode=$1;;
+ # P0 safety: never reload legacy `user root` PF rules on reboot. Clear any
+ # leftover boot plist and rules so reboot always restores clean networking.
+ boot) clear_rules; exit ;;
+ armed|hard_blocked) echo "macOS PF 武装已暂停（规避 XNU user 规则内核死锁）" >&2; exit 1 ;;
  *) exit 1;;
 esac
-# Snapshot before replacing any file. An update failure must restore the existing
-# anchor without flushing its rules, releasing its token, or reloading the main ruleset.
-had_protection=no
-previous_rules=$(run_pf -a com.vanelock -sr)
-main_rules=$(run_pf -sr)
-if [ -n "$previous_rules" ] || [ -f mode.state ] || [ -f vanelock.anchor.conf ]; then had_protection=yes; fi
-backup=$(mktemp -d "$dir/rollback.XXXXXXXX")
-for file in mode.state kernel.rules vanelock.anchor.conf pf.wrapper.conf manage.sh tun.index binding.boot.id; do
-    if [ -f "$file" ]; then cp -p "$file" "$backup/$file"; fi
-done
-if [ -f "$plist" ]; then cp -p "$plist" "$backup/plist"; fi
-rollback() {
-    trap - EXIT
-    if [ "$had_protection" = yes ]; then
-        for file in mode.state kernel.rules vanelock.anchor.conf pf.wrapper.conf manage.sh tun.index binding.boot.id; do
-            if [ -f "$backup/$file" ]; then cp -p "$backup/$file" "$file"; else rm -f "$file"; fi
-        done
-        if [ -f "$backup/plist" ]; then cp -p "$backup/plist" "$plist"; else rm -f "$plist"; fi
-        if [ -f "$backup/vanelock.anchor.conf" ]; then
-            run_pf -a com.vanelock -f vanelock.anchor.conf && rm -f transaction.pending || echo '恢复旧防护失败，现有拒绝规则未主动清除' >&2
-        else
-            # A pre-versioned installation may have no saved config. Preserve the
-            # captured kernel rules rather than treating it as an initial arm.
-            echo "$previous_rules" > "$backup/previous.rules"
-            run_pf -a com.vanelock -f "$backup/previous.rules" || echo '旧防护无法重载，规则未主动清除' >&2
-        fi
-    else
-        clear_rules || echo '撤防失败，请执行离线急救命令' >&2
-    fi
-    rm -rf "$backup"
-    exit 1
-}
-trap rollback EXIT
-# A crash at any later stage leaves an explicit unverified transaction.
-echo "$boot" > transaction.pending
-# BEGIN_INSTALL
-if [ "$1" != boot ]; then
-    cat > manage.sh.new <<'END_MANAGER'
-@MANAGER@
-END_MANAGER
-    chmod 444 manage.sh.new
-    mv manage.sh.new manage.sh
-    cat > vanelock.anchor.conf.new <<'RULES'
-@RULES@
-RULES
-    # Insert our entry before all filter/anchor rules, keeping system options first.
-    awk '
-        !inserted && $0 ~ /^[[:space:]]*(anchor|pass|block|antispoof)[[:space:]]/ {
-            print "anchor \"com.vanelock\""; inserted=1
-        }
-        { print }
-        END { if (!inserted) print "anchor \"com.vanelock\"" }
-    ' /etc/pf.conf > pf.wrapper.conf
-    run_pf -n -a com.vanelock -f vanelock.anchor.conf.new
-    mv vanelock.anchor.conf.new vanelock.anchor.conf
-    printf '%s\n' '@TUN_INDEX@' > tun.index
-    echo "$boot" > binding.boot.id
-fi
-# END_INSTALL
-if [ ! -s pf.token ] || [ "$(cat boot.id 2>/dev/null || :)" != "$boot" ]; then
-    echo "$boot" > boot.id
-    result=$(run_pf -E 2>&1)
-    token=$(echo "$result" | awk '/Token/ {print $NF}')
-    case "$token" in ''|*[!0-9]*) echo "无法取得 PF token" >&2; exit 1;; esac
-    (umask 077; echo "$token" > pf.token)
-fi
-check_identity() {
-    [ "$mode" != armed ] && return 0
-    [ "$1" = boot ] && return 0
-    dev=$(awk '/^pass quick on utun[0-9]+ all no state$/ {print $4}' vanelock.anchor.conf)
-    expected=$(cat tun.index)
-    actual=$(run_bounded osascript -l JavaScript -e 'ObjC.bindFunction("if_nametoindex", ["unsigned int", ["char *"]]); function run(argv) { return $.if_nametoindex(argv[0]); }' "$dev")
-    [ -n "$expected" ] && [ "$expected" = "$actual" ]
-}
-check_identity "$1"
-if has_safe_anchor "$main_rules"; then
-    run_pf -a com.vanelock -f vanelock.anchor.conf
-else
-    run_pf -f pf.wrapper.conf
-    run_pf -a com.vanelock -f vanelock.anchor.conf
-fi
-check_identity "$1"
-if [ "$mode" = hard_blocked ]; then
-    run_pf -k 0.0.0.0/0
-    run_pf -K 0.0.0.0/0
-    run_pf -k ::/0
-    run_pf -K ::/0
-fi
-verify "$mode"
-echo "$rules" > kernel.rules
-echo "$mode" > mode.state
-if [ "$1" != boot ]; then
-    if [ "$2" = keep ]; then
-        cat > "$plist" <<'PLIST'
-<?xml version="1.0" encoding="UTF-8"?>
-<plist version="1.0"><dict>
-<key>Label</key><string>com.vanelock.pf</string>
-<key>RunAtLoad</key><true/>
-<key>ProgramArguments</key><array><string>/bin/sh</string><string>/Library/Application Support/VaneLock/pf/manage.sh</string><string>boot</string></array>
-</dict></plist>
-PLIST
-        chmod 444 "$plist"
-    else rm -f "$plist"; fi
-fi
-rm -f transaction.pending
-trap - EXIT
-rm -rf "$backup"

@@ -159,6 +159,7 @@ pub(super) struct CloseAttempt {
     attempts: u8,
     pub(super) retry_at: Option<Instant>,
     previous_presence: Option<bool>,
+    in_flight: bool,
 }
 
 impl CloseAttempt {
@@ -184,7 +185,7 @@ impl GuardEngine {
         let Some(sess) = self.session.as_mut() else {
             return;
         };
-        if sess.level != LockLevel::Hardcore || items.is_empty() {
+        if items.is_empty() {
             return;
         }
         sess.manual_recovery_required = true;
@@ -412,8 +413,7 @@ impl GuardEngine {
         let can_close = !self.observing_topology()
             && (self.network_state == NetworkState::Healthy || resumed)
             && (!self.report_stale || resumed)
-            && sess.level == LockLevel::Hardcore
-            && self.binding_matches(report);
+            && (sess.level == LockLevel::Standard || self.binding_matches(report));
         let mut candidates = vec![];
         let mut changed = resumed && self.network_state == NetworkState::Reconnecting;
         if changed {
@@ -425,7 +425,8 @@ impl GuardEngine {
             };
         }
         let active_ids: std::collections::HashSet<_> = conns.iter().map(|c| &c.id).collect();
-        self.handled_ids.retain(|id, _| active_ids.contains(id));
+        self.handled_ids
+            .retain(|id, attempt| attempt.in_flight || active_ids.contains(id));
         let mut latched = Vec::new();
         for target in &self.targets {
             let Some(base) = sess.baselines.get(&target.id) else {
@@ -498,8 +499,7 @@ impl GuardEngine {
         let Some(base) = sess.baselines.get(&candidate.target.id) else {
             return false;
         };
-        if sess.level != LockLevel::Hardcore
-            || self.session_state != SessionState::TrippedDrift
+        if self.session_state != SessionState::TrippedDrift
             || sess.session_id != candidate.epoch.protection_session_id
             || report.epoch.probe_id != candidate.epoch.probe_id
             || self.network_generation != candidate.epoch.network_generation
@@ -508,7 +508,7 @@ impl GuardEngine {
             || self.network_state != NetworkState::Healthy
             || (self.report_stale && !self.local_recheck_in_progress())
             || self.is_report_expired()
-            || !self.binding_matches(report)
+            || (sess.level == LockLevel::Hardcore && !self.binding_matches(report))
             || !report.tun_verified
             || !report.clash_up
             || !report
@@ -534,11 +534,12 @@ impl GuardEngine {
             return false;
         }
         let attempt = self.handled_ids.entry(candidate.id.clone()).or_default();
-        if attempt.attempts > 0 && !attempt.retry_due() {
+        if attempt.in_flight || (attempt.attempts > 0 && !attempt.retry_due()) {
             return false;
         }
         attempt.attempts += 1;
         attempt.retry_at = None;
+        attempt.in_flight = true;
         true
     }
 
@@ -553,6 +554,7 @@ impl GuardEngine {
         let Some(attempt) = self.handled_ids.get_mut(&candidate.id) else {
             return;
         };
+        attempt.in_flight = false;
         // At most one delayed retry, with fresh authorization. Count unique IDs,
         // not transport attempts. Never retry an ID confirmed absent.
         if still_present != Some(false) && attempt.attempts == 1 {

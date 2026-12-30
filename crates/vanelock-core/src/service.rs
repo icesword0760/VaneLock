@@ -130,6 +130,9 @@ mod desktop {
     }
 
     impl FirewallDriver for ServiceDriver {
+        fn supports_arming(&self) -> bool {
+            self.direct.supports_arming()
+        }
         fn driver_name(&self) -> &'static str {
             self.direct.driver_name()
         }

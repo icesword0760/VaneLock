@@ -15,6 +15,7 @@ use crate::clash::{
     MihomoConfigs, MihomoProxiesResp, MihomoProxyEntry, MihomoRulesResp,
 };
 use crate::models::{AppSnapshot, FirewallState};
+use crate::service_protocol::ServiceState;
 use crate::sys_audit::{run_network_audit, AuditTriState};
 
 const DELAY_TIMEOUT_MS: u32 = 4000;
@@ -34,6 +35,8 @@ pub struct DiagnosisSegment {
 #[serde(rename_all = "camelCase")]
 pub struct ConnectivityDiagnosis {
     pub firewall_blocking: bool,
+    /// Three-state verdict: "blocking" | "clear" | "unknown".
+    pub firewall_verdict: String,
     pub headline: String,
     pub subline: String,
     pub action_hint: String,
@@ -254,6 +257,7 @@ fn pick_reference_candidate(
 
 struct DiagnosisInputs {
     firewall_state: FirewallState,
+    service_state: ServiceState,
     rebind_required: bool,
     bound_tun: Option<String>,
     clash_up: bool,
@@ -272,22 +276,45 @@ fn assemble_diagnosis(inp: DiagnosisInputs) -> ConnectivityDiagnosis {
         inp.firewall_state,
         FirewallState::HardBlocked | FirewallState::ResidualHardBlocked
     );
-    let fw_armed = matches!(
-        inp.firewall_state,
-        FirewallState::ArmedVerified | FirewallState::ResidualArmed
+    let service_unavailable = matches!(
+        inp.service_state,
+        ServiceState::Offline | ServiceState::VersionMismatch
     );
+    let fw_unverified = service_unavailable
+        || matches!(
+            inp.firewall_state,
+            FirewallState::ResidualArmed
+                | FirewallState::Preparing
+                | FirewallState::Recovering
+                | FirewallState::RecoveryFailed
+        );
+    let fw_verified_armed = inp.firewall_state == FirewallState::ArmedVerified && !service_unavailable;
     let target_label = inp
         .target_node
         .clone()
         .unwrap_or_else(|| "当前代理节点".to_string());
 
-    // Case 1: Hard-blocked emergency kill-switch is explicitly blocking everything.
+    // Case 1: Hard-blocked emergency kill-switch (distinguish verified HardBlocked vs unverified ResidualHardBlocked/offline).
     if hard_blocked {
+        let verified_hard = inp.firewall_state == FirewallState::HardBlocked && !service_unavailable;
         return ConnectivityDiagnosis {
             firewall_blocking: true,
-            headline: "当前断网由 VaneLock 紧急断流引起".into(),
-            subline: "紧急断流防火墙正在生效，本机所有非局域网出站流量（包括 Clash）已被主动拦截。".into(),
-            action_hint: "确认敏感客户端已退出或需要恢复联网时，点击下方「关闭防火墙」即可恢复。".into(),
+            firewall_verdict: if verified_hard {
+                "blocking".into()
+            } else {
+                "unknown".into()
+            },
+            headline: if verified_hard {
+                "当前断网由 VaneLock 紧急断流引起".into()
+            } else {
+                "检测到紧急断流记录残留（内核未核验），可能仍在拦截全网".into()
+            },
+            subline: if verified_hard {
+                "紧急断流防火墙正在生效，本机所有非局域网出站流量（包括 Clash）已被主动拦截。".into()
+            } else {
+                "当前无法核验内核规则，但磁盘保留了紧急断流记录，不能排除防火墙仍在阻断全部公网流量。".into()
+            },
+            action_hint: "确认敏感客户端已退出或需要恢复联网时，点击下方「关闭防火墙」清理规则；如管理员撤防也无响应，请保存工作并重启电脑。".into(),
             comparison_mode: "skipped".into(),
             target_node: inp.target_node,
             reference_node: None,
@@ -296,9 +323,17 @@ fn assemble_diagnosis(inp: DiagnosisInputs) -> ConnectivityDiagnosis {
                     id: "firewall".into(),
                     title: "1. VaneLock 防火墙".into(),
                     short_title: "防火墙".into(),
-                    badge: "紧急断流中".into(),
+                    badge: if verified_hard {
+                        "紧急断流中".into()
+                    } else {
+                        "断流残留·未核验".into()
+                    },
                     tone: "err".into(),
-                    detail: "当前处于紧急断流全断模式，主动拦截本机全部公网流量。".into(),
+                    detail: if verified_hard {
+                        "当前处于紧急断流全断模式，主动拦截本机全部公网流量。".into()
+                    } else {
+                        "检测到上次紧急断流记录，但内核状态未核验，可能仍在拦截全网。".into()
+                    },
                 },
                 DiagnosisSegment {
                     id: "clash".into(),
@@ -339,6 +374,7 @@ fn assemble_diagnosis(inp: DiagnosisInputs) -> ConnectivityDiagnosis {
         let old_tun = inp.bound_tun.as_deref().unwrap_or("旧网卡");
         return ConnectivityDiagnosis {
             firewall_blocking: true,
+            firewall_verdict: "blocking".into(),
             headline: "当前断网由 VaneLock 防火墙引起：Clash 换了新虚拟网卡".into(),
             subline: format!(
                 "防火墙规则仍只放行{old_tun}，而 Clash 当前已切换至 {live_tun}，导致新流量被防火墙拦住。"
@@ -385,24 +421,95 @@ fn assemble_diagnosis(inp: DiagnosisInputs) -> ConnectivityDiagnosis {
         };
     }
 
-    // Firewall segment when not blocking Clash.
-    let fw_seg = if inp.firewall_state == FirewallState::Disabled {
+    // Case 2.5: Firewall verification is unavailable / service offline / unverified residual rules.
+    // Never claim "firewall verified OK" or "not VaneLock's fault" when kernel state is unknown!
+    if fw_unverified {
+        let (fw_badge, headline, subline) = if service_unavailable {
+            (
+                if inp.service_state == ServiceState::VersionMismatch {
+                    "服务版本不匹配"
+                } else {
+                    "服务未运行·未核验"
+                },
+                "防火墙核验中断：无法确认当前是否正在影响联网",
+                "本机服务不可用，当前无法核验系统防火墙内核状态，不能排除防火墙规则导致断网的可能。",
+            )
+        } else if inp.firewall_state == FirewallState::RecoveryFailed {
+            (
+                "状态异常",
+                "VaneLock 防火墙状态异常或无响应，可能正在影响联网",
+                "防火墙核验失败、超时或存在未清理的保护记录，当前无法确认网络放行状态。",
+            )
+        } else {
+            (
+                "记录未核验",
+                "检测到未核验的防火墙保护记录，无法排除防火墙影响",
+                "磁盘仍存在保护记录，但尚未核验内核真实规则，不能直接断定防火墙未拦截流量。",
+            )
+        };
+        return ConnectivityDiagnosis {
+            firewall_blocking: true,
+            firewall_verdict: "unknown".into(),
+            headline: headline.into(),
+            subline: subline.into(),
+            action_hint: "请先暂停敏感业务，点击「清除防火墙」清理残留规则；如果管理员撤防也长时间无响应，请保存工作并重启电脑。".into(),
+            comparison_mode: "skipped".into(),
+            target_node: inp.target_node,
+            reference_node: None,
+            segments: vec![
+                DiagnosisSegment {
+                    id: "firewall".into(),
+                    title: "1. VaneLock 防火墙".into(),
+                    short_title: "防火墙".into(),
+                    badge: fw_badge.into(),
+                    tone: "err".into(),
+                    detail: subline.into(),
+                },
+                DiagnosisSegment {
+                    id: "clash".into(),
+                    title: "2. Clash 与虚拟网卡".into(),
+                    short_title: "Clash 网卡".into(),
+                    badge: if inp.clash_up { "在线".into() } else { "离线或无响应".into() },
+                    tone: if inp.clash_up { "warn".into() } else { "err".into() },
+                    detail: if inp.clash_up {
+                        "Clash 控制接口在线，但需先核验或清理系统防火墙状态。".into()
+                    } else {
+                        "无法连接本地 Clash 控制接口。".into()
+                    },
+                },
+                DiagnosisSegment {
+                    id: "reference".into(),
+                    title: "3. 对照通道".into(),
+                    short_title: "对照通道".into(),
+                    badge: "暂停判断".into(),
+                    tone: "warn".into(),
+                    detail: "防火墙核验中断，暂不将断网归因给代理节点。".into(),
+                },
+                DiagnosisSegment {
+                    id: "target".into(),
+                    title: format!("4. 目标节点（{target_label}）"),
+                    short_title: "目标节点".into(),
+                    badge: "暂停判断".into(),
+                    tone: "warn".into(),
+                    detail: "请先清理或恢复防火墙状态后再复测。".into(),
+                },
+            ],
+            checked_at,
+        };
+    }
+
+    // Firewall segment when verified clear or disabled.
+    let fw_seg = if matches!(
+        inp.firewall_state,
+        FirewallState::Disabled | FirewallState::ReadOnlyPreview
+    ) {
         DiagnosisSegment {
             id: "firewall".into(),
             title: "1. VaneLock 防火墙".into(),
             short_title: "防火墙".into(),
             badge: "未开启".into(),
             tone: "ok".into(),
-            detail: "防裸连防火墙当前处于关闭状态，未对本机网络做任何拦截。".into(),
-        }
-    } else if inp.firewall_state == FirewallState::RecoveryFailed {
-        DiagnosisSegment {
-            id: "firewall".into(),
-            title: "1. VaneLock 防火墙".into(),
-            short_title: "防火墙".into(),
-            badge: "状态异常".into(),
-            tone: "err".into(),
-            detail: "检测到防火墙残留或校验失败，可能影响联网，建议先点「关闭防火墙」清理。".into(),
+            detail: "系统防裸连防火墙未开启，未对本机网络做任何系统级拦截。".into(),
         }
     } else {
         let tun_txt = inp.bound_tun.as_deref().unwrap_or("当前 TUN");
@@ -418,50 +525,6 @@ fn assemble_diagnosis(inp: DiagnosisInputs) -> ConnectivityDiagnosis {
         }
     };
 
-    if inp.firewall_state == FirewallState::RecoveryFailed {
-        return ConnectivityDiagnosis {
-            firewall_blocking: true,
-            headline: "VaneLock 防火墙状态异常，可能正在影响联网".into(),
-            subline: "防火墙核验未通过或存在未清理的保护记录。".into(),
-            action_hint: "建议点击下方「关闭防火墙」彻底清理规则并恢复原网，再重新锁定。".into(),
-            comparison_mode: "skipped".into(),
-            target_node: inp.target_node,
-            reference_node: None,
-            segments: vec![
-                fw_seg,
-                DiagnosisSegment {
-                    id: "clash".into(),
-                    title: "2. Clash 与虚拟网卡".into(),
-                    short_title: "Clash 网卡".into(),
-                    badge: if inp.clash_up { "在线".into() } else { "离线".into() },
-                    tone: if inp.clash_up { "ok".into() } else { "err".into() },
-                    detail: if inp.clash_up {
-                        "Clash 进程在线。".into()
-                    } else {
-                        "未检测到 Clash 运行。".into()
-                    },
-                },
-                DiagnosisSegment {
-                    id: "reference".into(),
-                    title: "3. 对照通道".into(),
-                    short_title: "对照通道".into(),
-                    badge: "待清理后复测".into(),
-                    tone: "warn".into(),
-                    detail: "请先清理异常防火墙记录后再复测。".into(),
-                },
-                DiagnosisSegment {
-                    id: "target".into(),
-                    title: format!("4. 目标节点（{target_label}）"),
-                    short_title: "目标节点".into(),
-                    badge: "待清理后复测".into(),
-                    tone: "warn".into(),
-                    detail: "请先清理异常防火墙记录后再复测。".into(),
-                },
-            ],
-            checked_at,
-        };
-    }
-
     // Case 3: Clash is offline or TUN is not active.
     if !inp.clash_up || !inp.route_tun_ok {
         let clash_detail = if !inp.clash_up {
@@ -469,7 +532,7 @@ fn assemble_diagnosis(inp: DiagnosisInputs) -> ConnectivityDiagnosis {
         } else {
             "Clash 已运行，但 TUN 虚拟网卡未开启或默认路由未指向 TUN。".to_string()
         };
-        let (headline, subline, hint) = if fw_armed {
+        let (headline, subline, hint) = if fw_verified_armed {
             (
                 if !inp.clash_up {
                     "Clash 已离线（VaneLock 正按预期拦住裸连以防泄露真实 IP）".into()
@@ -492,6 +555,7 @@ fn assemble_diagnosis(inp: DiagnosisInputs) -> ConnectivityDiagnosis {
         };
         return ConnectivityDiagnosis {
             firewall_blocking: false,
+            firewall_verdict: "clear".into(),
             headline,
             subline,
             action_hint: hint,
@@ -596,7 +660,11 @@ fn assemble_diagnosis(inp: DiagnosisInputs) -> ConnectivityDiagnosis {
                 short_title: "对照通道".into(),
                 badge: "单节点配置".into(),
                 tone: "warn".into(),
-                detail: "你的 Clash 当前仅配置了 1 个可用代理节点，没有其他对照节点可测；第 1 段已确认防裸连防火墙正常放行 Clash。".into(),
+                detail: if fw_verified_armed {
+                    "你的 Clash 当前仅配置了 1 个可用代理节点，没有其他对照节点可测；第 1 段已确认防裸连防火墙正常放行 Clash。".into()
+                } else {
+                    "你的 Clash 当前仅配置了 1 个可用代理节点，没有其他对照节点可测；系统防裸连防火墙未开启。".into()
+                },
             },
             None,
         ),
@@ -638,6 +706,11 @@ fn assemble_diagnosis(inp: DiagnosisInputs) -> ConnectivityDiagnosis {
         ),
     };
 
+    let fw_ok_desc = if fw_verified_armed {
+        "VaneLock 防火墙已核验正常放行 Clash 虚拟网卡"
+    } else {
+        "VaneLock 系统防裸连防火墙未开启（未拦截网络）"
+    };
     let (headline, subline, action_hint) = if !target_ok {
         match ref_ok {
             Some(true) => {
@@ -647,9 +720,9 @@ fn assemble_diagnosis(inp: DiagnosisInputs) -> ConnectivityDiagnosis {
                     .map(|c| c.label.as_str())
                     .unwrap_or("对照节点");
                 let prefix = if comparison_mode == "same_group_peer" {
-                    format!("防火墙正常放行 Clash，且同组备用节点 {ref_lbl} 也能正常连通，仅你当前选中的节点 {target_label} 超时。")
+                    format!("{fw_ok_desc}，且同组备用节点 {ref_lbl} 也能正常连通，仅你当前选中的节点 {target_label} 超时。")
                 } else {
-                    format!("防火墙正常放行 Clash，且你的其他出口 {ref_lbl} 完全正常，仅目标节点 {target_label} 超时。")
+                    format!("{fw_ok_desc}，且你的其他出口 {ref_lbl} 完全正常，仅目标节点 {target_label} 超时。")
                 };
                 (
                     format!("不是 VaneLock 断的网：代理节点 {target_label} 当前无响应"),
@@ -659,12 +732,12 @@ fn assemble_diagnosis(inp: DiagnosisInputs) -> ConnectivityDiagnosis {
             }
             Some(false) => (
                 "不是 VaneLock 防火墙拦截：本机所有代理节点目前均无响应".into(),
-                "VaneLock 防火墙已核验正常放行 Clash 虚拟网卡，但目标节点与对照节点经 Clash 测速均超时，可能是你的宽带/Wi-Fi 断网或机场/中转整体故障。".into(),
+                format!("{fw_ok_desc}，但目标节点与对照节点经 Clash 测速均超时，可能是你的宽带/Wi-Fi 断网或机场/中转整体故障。"),
                 "请先确认电脑 Wi-Fi/宽带能否打开普通国内网页，再检查 Clash 订阅或服务器状态。".into(),
             ),
             None => (
                 format!("不是 VaneLock 防火墙拦截：代理节点 {target_label} 当前无响应"),
-                "VaneLock 防火墙已核验正常放行 Clash 虚拟网卡（你当前是单节点配置，无其他节点可做对照），但该节点经 Clash 测速无响应。".into(),
+                format!("{fw_ok_desc}（你当前是单节点配置，无其他节点可做对照），但该节点经 Clash 测速无响应。"),
                 "无需卸载或撤防 VaneLock；请先确认本机 Wi-Fi/宽带正常，再去 Clash 检查该节点是否维护或到期。".into(),
             ),
         }
@@ -678,6 +751,7 @@ fn assemble_diagnosis(inp: DiagnosisInputs) -> ConnectivityDiagnosis {
 
     ConnectivityDiagnosis {
         firewall_blocking: false,
+        firewall_verdict: "clear".into(),
         headline,
         subline,
         action_hint,
@@ -691,11 +765,22 @@ fn assemble_diagnosis(inp: DiagnosisInputs) -> ConnectivityDiagnosis {
 
 /// Run a live, read-only 4-segment connectivity diagnosis.
 pub async fn run_connectivity_diagnosis(snap: &AppSnapshot) -> ConnectivityDiagnosis {
-    // Fast path: if firewall is explicitly hard-blocked or requires TUN rebind, report immediately.
-    if matches!(
-        snap.firewall_state,
-        FirewallState::HardBlocked | FirewallState::ResidualHardBlocked | FirewallState::RecoveryFailed
-    ) || snap.rebind_required
+    let service_unavailable = matches!(
+        snap.service_mode.state,
+        ServiceState::Offline | ServiceState::VersionMismatch
+    );
+    // Fast path: if firewall is explicitly hard-blocked, unverified, service offline, or requires TUN rebind, report immediately.
+    if service_unavailable
+        || matches!(
+            snap.firewall_state,
+            FirewallState::HardBlocked
+                | FirewallState::ResidualHardBlocked
+                | FirewallState::RecoveryFailed
+                | FirewallState::ResidualArmed
+                | FirewallState::Preparing
+                | FirewallState::Recovering
+        )
+        || snap.rebind_required
     {
         let sys = tokio::task::spawn_blocking(run_network_audit).await.ok();
         let tun_device = sys
@@ -714,6 +799,7 @@ pub async fn run_connectivity_diagnosis(snap: &AppSnapshot) -> ConnectivityDiagn
             });
         return assemble_diagnosis(DiagnosisInputs {
             firewall_state: snap.firewall_state,
+            service_state: snap.service_mode.state,
             rebind_required: snap.rebind_required,
             bound_tun: snap.bound_tun_device.clone(),
             clash_up,
@@ -739,6 +825,7 @@ pub async fn run_connectivity_diagnosis(snap: &AppSnapshot) -> ConnectivityDiagn
     let Some(controller) = disc else {
         return assemble_diagnosis(DiagnosisInputs {
             firewall_state: snap.firewall_state,
+            service_state: snap.service_mode.state,
             rebind_required: snap.rebind_required,
             bound_tun: snap.bound_tun_device.clone(),
             clash_up: false,
@@ -762,6 +849,7 @@ pub async fn run_connectivity_diagnosis(snap: &AppSnapshot) -> ConnectivityDiagn
     let Ok(cfg) = cfg_res else {
         return assemble_diagnosis(DiagnosisInputs {
             firewall_state: snap.firewall_state,
+            service_state: snap.service_mode.state,
             rebind_required: snap.rebind_required,
             bound_tun: snap.bound_tun_device.clone(),
             clash_up: false,
@@ -791,6 +879,7 @@ pub async fn run_connectivity_diagnosis(snap: &AppSnapshot) -> ConnectivityDiagn
     if !route_tun_ok {
         return assemble_diagnosis(DiagnosisInputs {
             firewall_state: snap.firewall_state,
+            service_state: snap.service_mode.state,
             rebind_required: snap.rebind_required,
             bound_tun: snap.bound_tun_device.clone(),
             clash_up: true,
@@ -834,6 +923,7 @@ pub async fn run_connectivity_diagnosis(snap: &AppSnapshot) -> ConnectivityDiagn
 
     assemble_diagnosis(DiagnosisInputs {
         firewall_state: snap.firewall_state,
+        service_state: snap.service_mode.state,
         rebind_required: snap.rebind_required,
         bound_tun: snap.bound_tun_device.clone(),
         clash_up: true,
@@ -944,6 +1034,7 @@ mod tests {
 
         let diag = assemble_diagnosis(DiagnosisInputs {
             firewall_state: FirewallState::ArmedVerified,
+            service_state: ServiceState::Running,
             rebind_required: false,
             bound_tun: Some("utun4".into()),
             clash_up: true,
@@ -967,6 +1058,7 @@ mod tests {
     fn admits_firewall_fault_on_tun_rebind_and_hard_block() {
         let rebind = assemble_diagnosis(DiagnosisInputs {
             firewall_state: FirewallState::ResidualArmed,
+            service_state: ServiceState::Running,
             rebind_required: true,
             bound_tun: Some("utun4".into()),
             clash_up: true,
@@ -984,6 +1076,7 @@ mod tests {
 
         let hard = assemble_diagnosis(DiagnosisInputs {
             firewall_state: FirewallState::HardBlocked,
+            service_state: ServiceState::Running,
             rebind_required: false,
             bound_tun: None,
             clash_up: true,
@@ -1004,6 +1097,7 @@ mod tests {
     fn blames_target_node_when_peer_node_succeeds() {
         let diag = assemble_diagnosis(DiagnosisInputs {
             firewall_state: FirewallState::ArmedVerified,
+            service_state: ServiceState::Running,
             rebind_required: false,
             bound_tun: Some("utun4".into()),
             clash_up: true,
@@ -1031,6 +1125,7 @@ mod tests {
     fn explains_expected_killswitch_when_clash_is_offline_while_armed() {
         let diag = assemble_diagnosis(DiagnosisInputs {
             firewall_state: FirewallState::ArmedVerified,
+            service_state: ServiceState::Running,
             rebind_required: false,
             bound_tun: Some("utun4".into()),
             clash_up: false,
@@ -1043,8 +1138,68 @@ mod tests {
             reference_delay: None,
         });
         assert!(!diag.firewall_blocking);
+        assert_eq!(diag.firewall_verdict, "clear");
         assert!(diag.headline.contains("Clash 已离线"));
         assert_eq!(diag.segments[0].tone, "ok");
         assert_eq!(diag.segments[1].tone, "err");
+    }
+
+    #[test]
+    fn never_claims_verified_ok_when_service_is_offline_or_rules_unverified() {
+        let offline = assemble_diagnosis(DiagnosisInputs {
+            firewall_state: FirewallState::ResidualArmed,
+            service_state: ServiceState::Offline,
+            rebind_required: false,
+            bound_tun: None,
+            clash_up: false,
+            clash_mode: None,
+            tun_device: None,
+            route_tun_ok: false,
+            target_node: None,
+            target_delay: None,
+            reference: None,
+            reference_delay: None,
+        });
+        assert!(offline.firewall_blocking);
+        assert_eq!(offline.firewall_verdict, "unknown");
+        assert!(offline.headline.contains("防火墙核验中断"));
+        assert!(!offline.headline.contains("按预期"));
+        assert_eq!(offline.segments[0].tone, "err");
+
+        let residual = assemble_diagnosis(DiagnosisInputs {
+            firewall_state: FirewallState::ResidualArmed,
+            service_state: ServiceState::NotInstalled,
+            rebind_required: false,
+            bound_tun: None,
+            clash_up: false,
+            clash_mode: None,
+            tun_device: None,
+            route_tun_ok: false,
+            target_node: None,
+            target_delay: None,
+            reference: None,
+            reference_delay: None,
+        });
+        assert!(residual.firewall_blocking);
+        assert_eq!(residual.firewall_verdict, "unknown");
+        assert_eq!(residual.segments[0].tone, "err");
+
+        let residual_hard = assemble_diagnosis(DiagnosisInputs {
+            firewall_state: FirewallState::ResidualHardBlocked,
+            service_state: ServiceState::Offline,
+            rebind_required: false,
+            bound_tun: None,
+            clash_up: false,
+            clash_mode: None,
+            tun_device: None,
+            route_tun_ok: false,
+            target_node: None,
+            target_delay: None,
+            reference: None,
+            reference_delay: None,
+        });
+        assert!(residual_hard.firewall_blocking);
+        assert_eq!(residual_hard.firewall_verdict, "unknown");
+        assert!(residual_hard.headline.contains("未核验"));
     }
 }

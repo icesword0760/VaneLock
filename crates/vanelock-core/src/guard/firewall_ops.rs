@@ -169,6 +169,11 @@ impl GuardEngine {
 
     pub fn manage_service(&mut self, install: bool) -> Result<()> {
         ensure!(!self.is_locked(), "锁定期间不可变更服务模式，请先解锁");
+        if install && !self.driver.supports_arming() {
+            anyhow::bail!(
+                "macOS 系统级 PF 防裸连已暂停，无需再安装后台服务；如已安装旧服务可直接卸载"
+            );
+        }
         self.refresh_firewall();
         if !install {
             ensure!(
@@ -259,18 +264,30 @@ impl GuardEngine {
     }
 
     pub fn arm_firewall_preview(&mut self) -> Result<()> {
+        ensure!(
+            self.driver.supports_arming(),
+            "macOS 系统级 PF 防裸连已暂停（规避 macOS 内核 PF 死锁），请使用标准锁定"
+        );
         ensure!(!self.is_locked(), "请先解锁再独立武装");
         ensure!(self.firewall_state == Disabled, "请先核验现有规则");
         self.arm_current()
     }
 
     pub fn rebind_firewall(&mut self) -> Result<()> {
+        ensure!(
+            self.driver.supports_arming(),
+            "macOS 系统级 PF 防裸连已暂停（规避 macOS 内核 PF 死锁），请清除残留防火墙后改用标准锁定"
+        );
         ensure!(self.rebind_required(), "当前无需重新绑定或尚未确认新网卡");
         self.arm_current()
     }
 
     /// This is the sole hard-block entry point. It is never called by a scan or watcher.
     pub fn emergency_hard_block(&mut self) -> Result<()> {
+        ensure!(
+            self.driver.supports_arming(),
+            "macOS 系统级 PF 断流已暂停（规避 macOS 内核 PF 死锁）"
+        );
         ensure!(
             self.is_locked() && self.lock_level == LockLevel::Hardcore,
             "紧急断流仅适用于已锁定的硬核模式"
@@ -407,6 +424,11 @@ impl GuardEngine {
                 Disabled if self.verification_unavailable => (
                     "未发现保护记录",
                     "无权限核验旧版防火墙规则。如曾启用保护，请以管理员身份核验。",
+                    "neutral",
+                ),
+                Disabled if !self.driver.supports_arming() => (
+                    "监控与自动断连",
+                    "macOS 系统级 PF 防裸连已暂停（规避内核死锁）；锁定期间仍实时监控出口并自动掐断偏离连接。",
                     "neutral",
                 ),
                 Disabled => (

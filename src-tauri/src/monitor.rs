@@ -308,7 +308,20 @@ pub(super) async fn controller_matches_report(engine: &GuardEngine) -> bool {
 
 /// Caller holds firewall_io. Never block engine users on an IPC or authorization timeout.
 pub(super) async fn refresh_driver(app: &AppHandle, state: &AppState) {
-    let driver = state.engine.lock().await.driver_handle();
+    let (driver, skip_poll) = {
+        let eng = state.engine.lock().await;
+        let snap = eng.snapshot();
+        // When PF arming is paused on macOS, no service is installed, and firewall is
+        // already cleanly disabled, avoid spawning periodic pfctl checks in the background.
+        let skip = !snap.firewall_arming_supported
+            && snap.firewall_state == vanelock_core::models::FirewallState::Disabled
+            && snap.service_mode.state == vanelock_core::service_protocol::ServiceState::NotInstalled
+            && !eng.is_locked();
+        (eng.driver_handle(), skip)
+    };
+    if skip_poll {
+        return;
+    }
     let observation = tokio::task::block_in_place(|| driver.observe());
     let mut slot = state.active_scan_handle.lock().await;
     let mut eng = state.engine.lock().await;
@@ -405,7 +418,14 @@ async fn respond(
     let Ok(_io) = state.firewall_io.try_lock() else {
         return;
     };
-    refresh_driver(app, &state).await;
+    let needs_fw_refresh = {
+        let eng = engine.lock().await;
+        eng.lock_level() == vanelock_core::models::LockLevel::Hardcore
+            || eng.firewall_state() != vanelock_core::models::FirewallState::Disabled
+    };
+    if needs_fw_refresh {
+        refresh_driver(app, &state).await;
+    }
     if engine.lock().await.observation_epoch().as_ref() != Some(&epoch) {
         return;
     }

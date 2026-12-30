@@ -1150,13 +1150,16 @@ async fn build_shared_checks(
         ),
     };
 
+    let macos_pf_paused = cfg!(target_os = "macos");
     let ready = if cfg!(windows) {
         snap.discovery.mihomo_exe_path.is_some()
+    } else if macos_pf_paused {
+        true
     } else {
         snap.discovery.service_mode_root
     };
     let c2_ok = ready && !snap.discovery.multiple_instances_detected;
-    if !ready && !cfg!(windows) {
+    if !ready && !cfg!(windows) && !macos_pf_paused {
         sanitized_issues.push(SanitizedIssue {
             check_number: 2,
             target_alias: None,
@@ -1178,6 +1181,8 @@ async fn build_shared_checks(
             "以当前核验为准"
         } else if snap.discovery.multiple_instances_detected {
             "多实例待确认"
+        } else if macos_pf_paused {
+            "macOS 标准模式"
         } else if ready {
             "前提就绪"
         } else if cfg!(windows) {
@@ -1191,6 +1196,11 @@ async fn build_shared_checks(
         } else if snap.discovery.multiple_instances_detected {
             "检测到多个运行中的 Mihomo 实例，已优先选择 root 实例，建议关闭冗余实例避免混淆。"
                 .to_string()
+        } else if macos_pf_paused {
+            format!(
+                "Mihomo {} 运行中；macOS 系统级 PF 防裸连已暂停（规避内核死锁），当前由标准锁定负责实时监控与自动掐断异常连接。",
+                snap.version.version
+            )
         } else if snap.discovery.service_mode_root {
             format!(
                 "Mihomo {} 以 root (Service Mode) 运行。",

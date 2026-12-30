@@ -66,7 +66,11 @@ fn schema_version() -> u32 {
     PREFS_SCHEMA_VERSION
 }
 fn default_lock_level() -> LockLevel {
-    LockLevel::Hardcore
+    if cfg!(target_os = "macos") {
+        LockLevel::Standard
+    } else {
+        LockLevel::Hardcore
+    }
 }
 fn route_only() -> TargetPolicy {
     TargetPolicy::RouteOnly
@@ -526,18 +530,29 @@ async fn download_update(
 fn ensure_update_safe(eng: &GuardEngine) -> anyhow::Result<()> {
     use vanelock_core::{models::FirewallState, service_protocol::ServiceState};
     let snap = eng.snapshot();
+    let firewall_clear = matches!(
+        eng.firewall_state(),
+        FirewallState::Disabled | FirewallState::ReadOnlyPreview
+    );
+    let service_unavailable = matches!(
+        snap.service_mode.state,
+        ServiceState::Offline | ServiceState::VersionMismatch
+    );
+    // On platforms with active firewall arming (e.g. Windows WFP), keep the strict
+    // requirement that service verification is healthy before installing updates.
+    // Only on macOS P0 (arming paused) when kernel rules and disk records are cleanly
+    // cleared and verified, allow updating past a stale/offline legacy service.
+    let allow_legacy_service_upgrade = !snap.firewall_arming_supported
+        && firewall_clear
+        && !snap.stale_records
+        && !eng.driver().verification_unavailable();
     anyhow::ensure!(
         !eng.is_locked()
-            && matches!(
-                eng.firewall_state(),
-                FirewallState::Disabled | FirewallState::ReadOnlyPreview
-            )
-            && !matches!(
-                snap.service_mode.state,
-                ServiceState::Offline | ServiceState::VersionMismatch
-            )
+            && firewall_clear
+            && !snap.stale_records
+            && (!service_unavailable || allow_legacy_service_upgrade)
             && snap.firewall_severity != "danger",
-        "请先解锁并确认防裸连已撤防，再安装更新。"
+        "请先解锁并确认防裸连已撤防且无残留记录，再安装更新。"
     );
     Ok(())
 }

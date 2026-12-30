@@ -640,6 +640,10 @@ pub struct IpRiskReport {
     pub checked_at: DateTime<Utc>,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSnapshot {
@@ -652,6 +656,10 @@ pub struct AppSnapshot {
     pub snapshot_revision: u64,
     pub os: String,
     pub phase_notice: String,
+    #[serde(default = "default_true")]
+    pub firewall_arming_supported: bool,
+    #[serde(default)]
+    pub stale_records: bool,
     pub firewall_state: FirewallState,
     pub service_mode: crate::service_protocol::ServiceModeSnapshot,
     pub session_verified: bool,
