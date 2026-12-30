@@ -1027,18 +1027,39 @@ export default function App() {
   const rescueNotice = serviceUnavailable
     ? "服务当前不可用。本次撤防会单独请求管理员授权，成功后可在设置中修复或卸载服务。"
     : null;
-  const serviceTone: LampTone = serviceRunning ? "green" : serviceInstalled ? "amber" : "gray";
-  const serviceLabel = serviceRunning
-    ? `服务模式运行中${service.serviceVersion ? ` · v${service.serviceVersion.replace(/^v/, "")}` : ""}`
-    : service.state === "version_mismatch" ? "服务需更新"
-    : service.state === "offline" ? "服务未运行" : "按需授权（默认）";
-  const authorizationDetail = serviceRunning
-    ? "服务模式 · 每 15 秒实时核验内核"
-    : serviceInstalled
-      ? "服务当前不可用，尚未恢复持续内核核验，请更新或修复服务。"
-      : snap.os === "windows"
-        ? "按需授权：需以管理员身份启动 VaneLock 才能操作 WFP 防火墙。"
-        : "按需授权：锁定与解锁时请求管理员授权；后台持续监测 TUN 网卡身份，不重复读取内核规则。";
+  const serviceTone: LampTone = !snap.firewallArmingSupported
+    ? serviceInstalled
+      ? "amber"
+      : "gray"
+    : serviceRunning
+      ? "green"
+      : serviceInstalled
+        ? "amber"
+        : "gray";
+  const serviceLabel = !snap.firewallArmingSupported
+    ? serviceInstalled
+      ? "旧版服务待卸载"
+      : "已暂停（标准模式）"
+    : serviceRunning
+      ? `服务模式运行中${service.serviceVersion ? ` · v${service.serviceVersion.replace(/^v/, "")}` : ""}`
+      : service.state === "version_mismatch" ? "服务需更新"
+      : service.state === "offline" ? "服务未运行" : "按需授权（默认）";
+  const authorizationDetail = !snap.firewallArmingSupported
+    ? serviceInstalled
+      ? "检测到旧版后台服务；macOS 已暂停 PF 防裸连，无需更新服务，清除残留记录后直接卸载即可。"
+      : "macOS 当前使用标准锁定（实时监控并自动掐断异常连接），无需后台服务。"
+    : serviceRunning
+      ? "服务模式 · 每 15 秒实时核验内核"
+      : serviceInstalled
+        ? "服务当前不可用，尚未恢复持续内核核验，请更新或修复服务。"
+        : snap.os === "windows"
+          ? "按需授权：需以管理员身份启动 VaneLock 才能操作 WFP 防火墙。"
+          : "按需授权：锁定与解锁时请求管理员授权；后台持续监测 TUN 网卡身份，不重复读取内核规则。";
+  const serviceCardDetail = !snap.firewallArmingSupported
+    ? serviceInstalled
+      ? "检测到旧版后台服务。macOS 已暂停 PF 防裸连，无需更新服务；清除残留记录后直接卸载即可。"
+      : null
+    : service.detail;
   const openServiceSettings = () => {
     setShowResultsDetail(false);
     setActiveTab("settings");
@@ -1240,9 +1261,11 @@ export default function App() {
       snap.firewallState === "recovering";
     if (fwUnverified) {
       const fwBadge = serviceUnavailable
-        ? service.state === "version_mismatch"
-          ? "服务需更新"
-          : "服务未运行"
+        ? !snap.firewallArmingSupported
+          ? "旧版服务待卸载"
+          : service.state === "version_mismatch"
+            ? "服务需更新"
+            : "服务未运行"
         : snap.firewallState === "recovery_failed"
           ? "状态异常"
           : "记录未核验";
@@ -2501,31 +2524,63 @@ export default function App() {
               )}
             </div>
 
-            <div className="sec-hd">3. 底层防裸连防火墙（硬核锁定时生效）</div>
+            <div className="sec-hd">
+              {snap.firewallArmingSupported ? "3. 底层防裸连防火墙（硬核锁定时生效）" : "3. 底层防裸连防火墙（macOS 已暂停）"}
+            </div>
             <section className="sec-box drill-card service-mode-card" ref={serviceCardRef} tabIndex={-1} aria-label="防裸连授权模式（服务模式）">
               <div className="drill-row service-mode-heading">
                 <strong>防裸连授权模式（服务模式）</strong>
                 <span className={`phase-pill sp-${serviceTone}`} role="status"><Lamp tone={serviceTone} size={8} />{serviceLabel}</span>
               </div>
-              <p className="trow-sub"><strong>按需授权（默认）</strong>　不装常驻系统后台。{snap.os === "windows" ? "请以管理员身份启动 VaneLock 以操作防火墙，普通权限下只能查看有限信息。" : "锁定与解锁时按需请求管理员授权，后台持续监测 TUN 网卡身份，但不重复读取内核规则。"}</p>
-              <p className="trow-sub"><strong>服务模式（可选）</strong>　安装独立受限系统服务，只接受固定防裸连指令，不接受任意规则或命令。安装后锁定和解锁免重复授权，后台每 15 秒实时核验内核规则。解锁撤防后可一键卸载，回到按需授权。</p>
-              {service.detail && <p className={`service-mode-detail sp-${serviceTone}`}>{service.detail}</p>}
+              {snap.firewallArmingSupported ? (
+                <>
+                  <p className="trow-sub"><strong>按需授权（默认）</strong>　不装常驻系统后台。{snap.os === "windows" ? "请以管理员身份启动 VaneLock 以操作防火墙，普通权限下只能查看有限信息。" : "锁定与解锁时按需请求管理员授权，后台持续监测 TUN 网卡身份，但不重复读取内核规则。"}</p>
+                  <p className="trow-sub"><strong>服务模式（可选）</strong>　安装独立受限系统服务，只接受固定防裸连指令，不接受任意规则或命令。安装后锁定和解锁免重复授权，后台每 15 秒实时核验内核规则。解锁撤防后可一键卸载，回到按需授权。</p>
+                </>
+              ) : (
+                <p className="trow-sub">
+                  macOS 系统级 PF 防裸连已暂停（规避 macOS 内核 PF 死锁），当前使用<strong>标准锁定</strong>（实时监控出口并自动掐断异常连接），无需安装或更新后台服务。
+                </p>
+              )}
+              {serviceCardDetail && <p className={`service-mode-detail sp-${serviceTone}`}>{serviceCardDetail}</p>}
               <div className="drill-actions">
                 {snap.firewallArmingSupported && service.state !== "running" && <button className="btn" disabled={!!busy || isLocked} onClick={() => void handleManageService(true)}>
                   {busy === "install_service" ? "正在处理…" : service.state === "version_mismatch" ? "更新服务模式" : service.state === "offline" ? "修复 / 重装服务" : "安装服务模式"}
                 </button>}
-                {serviceInstalled && <button className="btn" disabled={!!busy || isLocked || hasResidualFirewall} onClick={() => setModal({ type: "uninstall_service" })}>
-                  {busy === "uninstall_service" ? "正在卸载…" : "卸载服务模式"}
-                </button>}
+                {!snap.firewallArmingSupported && serviceInstalled && (hasResidualFirewall || !!snap.staleRecords) && (
+                  <button
+                    className="btn btn-danger"
+                    disabled={!!busy || isLocked}
+                    onClick={() => setModal({ type: "clear", drill: false })}
+                  >
+                    第 1 步：清除旧版残留记录
+                  </button>
+                )}
+                {serviceInstalled && (
+                  <button
+                    className="btn"
+                    disabled={!!busy || isLocked || hasResidualFirewall || !!snap.staleRecords}
+                    onClick={() => setModal({ type: "uninstall_service" })}
+                  >
+                    {busy === "uninstall_service"
+                      ? "正在卸载…"
+                      : !snap.firewallArmingSupported
+                        ? (hasResidualFirewall || !!snap.staleRecords ? "第 2 步：卸载旧版服务" : "卸载旧版服务")
+                        : "卸载服务模式"}
+                  </button>
+                )}
               </div>
-              {!snap.firewallArmingSupported && (
+              {isLocked ? (
+                <p className="trow-sub">锁定期间不可变更服务模式，请先解锁。{effectiveLevel === "hardcore" && rescueNotice}</p>
+              ) : serviceInstalled && (hasResidualFirewall || !!snap.staleRecords) ? (
                 <p className="trow-sub">
-                  macOS 系统级 PF 防裸连已暂停（规避内核死锁），无需再安装后台服务；如之前装过旧版服务，清除残留规则后可点击上方「卸载服务模式」。
+                  {snap.firewallArmingSupported
+                    ? "仍有防裸连保护或残留规则，请先关闭保护并清除规则，再卸载服务模式。可先更新或修复服务。"
+                    : "请先点上方红色「第 1 步：清除旧版残留记录」，清完后「第 2 步：卸载旧版服务」会立即亮起，点击即可彻底移除旧服务（均需管理员授权）。"}
                 </p>
-              )}
-              {isLocked ? <p className="trow-sub">锁定期间不可变更服务模式，请先解锁。{effectiveLevel === "hardcore" && rescueNotice}</p>
-                : serviceInstalled && hasResidualFirewall ? <p className="trow-sub">仍有防裸连保护或残留规则，请先关闭保护并清除规则，再卸载服务模式。可先更新或修复服务。</p>
-                : <p className="trow-sub">安装、更新、修复或卸载服务时需要管理员授权。</p>}
+              ) : serviceInstalled || snap.firewallArmingSupported ? (
+                <p className="trow-sub">{snap.firewallArmingSupported ? "安装、更新、修复或卸载服务时需要管理员授权。" : "点击上方「卸载旧版服务」即可彻底移除旧版后台服务（需要管理员授权）。"}</p>
+              ) : null}
             </section>
             <div className="sec-box">
               <div className="trow">

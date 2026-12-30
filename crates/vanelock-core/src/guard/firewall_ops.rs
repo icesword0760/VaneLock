@@ -357,6 +357,13 @@ impl GuardEngine {
             ServiceState::Offline | ServiceState::VersionMismatch
         ) && !matches!(self.firewall_state, ResidualHardBlocked | HardBlocked)
         {
+            if !self.driver.supports_arming() {
+                return (
+                    "旧版服务待卸载".into(),
+                    "检测到旧版后台服务（macOS 已暂停 PF 防裸连，无需更新服务）。请在设置中清除残留记录后直接卸载旧版服务。".into(),
+                    if protecting { "danger" } else { "warning" }.into(),
+                );
+            }
             let label = if self.service_mode.state == ServiceState::VersionMismatch {
                 "服务需更新"
             } else {
