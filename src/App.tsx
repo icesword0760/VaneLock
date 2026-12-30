@@ -1077,6 +1077,8 @@ export default function App() {
     </div>
   );
   const hasResidualFirewall = !isLocked && !["disabled", "read_only_preview"].includes(snap.firewallState);
+  const hasLegacyFirewallArtifacts = serviceInstalled || hasResidualFirewall || !!snap.staleRecords;
+  const showFirewallSettings = snap.firewallArmingSupported || hasLegacyFirewallArtifacts;
   const hardBlocked = ["hard_blocked", "residual_hard_blocked"].includes(snap.firewallState);
   if (hardBlocked || snap.rebindRequired || snap.firewallSeverity === "danger") {
     guideCls = "gc-red";
@@ -1554,7 +1556,7 @@ export default function App() {
               </>
             )}
           </button>
-          {!isLocked && (
+          {!isLocked && snap.firewallArmingSupported && (
             <button
               className="lock-dd-btn"
               disabled={!!busy || isScanning}
@@ -1563,7 +1565,7 @@ export default function App() {
               {lvlShort} ▾
             </button>
           )}
-          {!isLocked && ddOpen && (
+          {!isLocked && snap.firewallArmingSupported && ddOpen && (
             <div className="dd-menu">
               <div
                 className={`dd-item ${snap.lockLevel === "standard" ? "selected" : ""}`}
@@ -2203,70 +2205,74 @@ export default function App() {
         {activeTab === "drills" && (
           <div>
             <div className="page-title-row">
-              <span className="page-title"><Icon name="flask" size={15} />防裸连自检演习</span>
+              <span className="page-title">
+                <Icon name={snap.firewallArmingSupported ? "flask" : "lifebuoy"} size={15} />
+                {snap.firewallArmingSupported ? "防裸连自检演习" : "断网排查（4 段链路定责）"}
+              </span>
             </div>
-            <div className="policy-legend" style={{ marginTop: -4, marginBottom: 10 }}>
-              检查规则与有限范围的连通性结果。此演习不能替代物理网卡抓包，也不能单独证明零泄漏（<strong>平时日常使用无需点这页</strong>）。
-            </div>
-            <section className="sec-box drill-card">
-              <div className="drill-row">
-                <div>
-                  <strong>系统防裸连防火墙</strong>
-                  <div className="trow-sub" style={{ marginTop: 2 }}>
-                    底层驱动：{firewallInfo?.name ?? "读取中…"}
-                    <span className={`phase-pill sp-${serviceTone} service-drill-badge`}>{serviceRunning ? "服务模式" : serviceInstalled ? "服务模式待修复" : "按需授权"}</span>
+            {snap.firewallArmingSupported && (
+              <>
+                <div className="policy-legend" style={{ marginTop: -4, marginBottom: 10 }}>
+                  检查规则与有限范围的连通性结果。此演习不能替代物理网卡抓包，也不能单独证明零泄漏（<strong>平时日常使用无需点这页</strong>）。
+                </div>
+                <section className="sec-box drill-card">
+                  <div className="drill-row">
+                    <div>
+                      <strong>系统防裸连防火墙</strong>
+                      <div className="trow-sub" style={{ marginTop: 2 }}>
+                        底层驱动：{firewallInfo?.name ?? "读取中…"}
+                        <span className={`phase-pill sp-${serviceTone} service-drill-badge`}>{serviceRunning ? "服务模式" : serviceInstalled ? "服务模式待修复" : "按需授权"}</span>
+                      </div>
+                    </div>
+                    <span className={`phase-pill sp-${fwTone}`}><Lamp tone={fwTone} size={8} /> {fwLabel}</span>
                   </div>
-                </div>
-                <span className={`phase-pill sp-${fwTone}`}><Lamp tone={fwTone} size={8} /> {fwLabel}</span>
-              </div>
-              <div className="trow-sub">
-                {snap.firewallSeverity === "success"
-                  ? serviceRunning
-                    ? "内核规则和当前 TUN 绑定均已核验。"
-                    : "本次启用时已核验，当前 TUN 网卡身份一致。"
-                  : snap.firewallDetail}
-                {snap.firewallState === "disabled" && !isLocked && " 请先确认防火墙已开启，再按步骤演习。"}
-                {snap.firewallState === "armed_verified" && isLocked && " 第 3 步会同时解除本次锁定。"}
-              </div>
-              <div className="service-drill-mode">
-                <span className="trow-sub">{authorizationDetail}</span>
-                <button className="btn" onClick={openServiceSettings}>服务模式设置</button>
-              </div>
-              {snap.firewallArmingSupported && snap.firewallState === "disabled" && !isLocked && !serviceUnavailable && (
-                <div className="drill-actions">
-                  <button
-                    className="btn btn-green"
-                    disabled={!!busy || isLocked || isScanning}
-                    onClick={() => void runFirewall("arm_firewall_preview")}
-                  >
-                    {busy === "arm_firewall_preview" ? "正在开启…" : "开启防裸连防火墙"}
-                  </button>
-                </div>
-              )}
-              {!snap.firewallArmingSupported && snap.firewallState === "disabled" && (
-                <div className="trow-sub" style={{ marginTop: 6 }}>
-                  macOS 系统级 PF 防裸连已暂停（规避 macOS XNU 内核死锁）；日常锁定请直接使用标准模式，仍支持实时监控与自动掐断异常连接。
-                </div>
-              )}
-              {!isLocked && snap.firewallState !== "disabled" && (
-                <div className="drill-actions">
-                  <button
-                    className="btn btn-danger"
-                    disabled={!!busy}
-                    onClick={() => setModal({ type: "clear", drill: false })}
-                  >
-                    关闭防火墙并恢复原网
-                  </button>
-                </div>
-              )}
-            </section>
+                  <div className="trow-sub">
+                    {snap.firewallSeverity === "success"
+                      ? serviceRunning
+                        ? "内核规则和当前 TUN 绑定均已核验。"
+                        : "本次启用时已核验，当前 TUN 网卡身份一致。"
+                      : snap.firewallDetail}
+                    {snap.firewallState === "disabled" && !isLocked && " 请先确认防火墙已开启，再按步骤演习。"}
+                    {snap.firewallState === "armed_verified" && isLocked && " 第 3 步会同时解除本次锁定。"}
+                  </div>
+                  <div className="service-drill-mode">
+                    <span className="trow-sub">{authorizationDetail}</span>
+                    <button className="btn" onClick={openServiceSettings}>服务模式设置</button>
+                  </div>
+                  {snap.firewallState === "disabled" && !isLocked && !serviceUnavailable && (
+                    <div className="drill-actions">
+                      <button
+                        className="btn btn-green"
+                        disabled={!!busy || isLocked || isScanning}
+                        onClick={() => void runFirewall("arm_firewall_preview")}
+                      >
+                        {busy === "arm_firewall_preview" ? "正在开启…" : "开启防裸连防火墙"}
+                      </button>
+                    </div>
+                  )}
+                  {!isLocked && snap.firewallState !== "disabled" && (
+                    <div className="drill-actions">
+                      <button
+                        className="btn btn-danger"
+                        disabled={!!busy}
+                        onClick={() => setModal({ type: "clear", drill: false })}
+                      >
+                        关闭防火墙并恢复原网
+                      </button>
+                    </div>
+                  )}
+                </section>
+              </>
+            )}
 
-            <section className="sec-box drill-card" style={{ marginTop: 10 }}>
+            <section className="sec-box drill-card" style={{ marginTop: snap.firewallArmingSupported ? 10 : 0 }}>
               <div className="drill-row">
                 <div>
                   <strong>断网一键排查（4 段链路定责）</strong>
                   <div className="trow-sub" style={{ marginTop: 2 }}>
-                    怀疑是防火墙断网还是代理节点挂了？2 秒分清防火墙、Clash 网卡、对照节点与目标节点状态（全程走 Clash 内部测速，不裸连）。
+                    {snap.firewallArmingSupported
+                      ? "怀疑是防火墙断网还是代理节点挂了？2 秒分清防火墙、Clash 网卡、对照节点与目标节点状态（全程走 Clash 内部测速，不裸连）。"
+                      : "访问突然超时或连不上？2 秒分清是本机 Clash 网卡、宽带/中转，还是单个代理节点挂了（全程走 Clash 内部只读测速，不裸连）。"}
                   </div>
                 </div>
                 <button
@@ -2303,40 +2309,79 @@ export default function App() {
                 </div>
               )}
             </section>
-            {snap.rebindRequired && (
-              <div className="drill-actions">
-                <button className="btn btn-amber" disabled={!!busy || isScanning} onClick={() => setModal({ type: "rebind" })}>重新绑定当前 TUN</button>
-              </div>
-            )}
-            <details className="sec-box sec-box-muted emergency-block-section">
-              <summary>手动紧急断流</summary>
-              <p className="trow-sub">硬核锁定期间可主动执行，可能中断整台电脑的外网连接，Clash 恢复后仍需手动解除。</p>
-              <button className="btn btn-danger" data-destructive="true" disabled={!!busy || hardBlocked || !isLocked || effectiveLevel !== "hardcore"} onClick={() => setModal({ type: "hard_block" })}>紧急断流…</button>
-            </details>
-            {drills.map(([cmd, title, help, action], i) => {
-              const r = results[cmd];
-              const tone = r?.status === "passed" ? "green" : r?.status === "failed" || r?.status === "leaked" ? "red" : "amber";
-              return (
-                <section className="sec-box drill-card" key={cmd}>
-                  <div className="drill-row">
-                    <strong><span className="cnum">{i + 1}</span>{title}</strong>
-                    <button className={i === 2 ? "btn btn-danger" : "btn"} disabled={!!busy}
-                      onClick={() => i === 2 ? setModal({ type: "clear", drill: true }) : void runFirewall(cmd)}>
-                      {busy === cmd ? "执行中…" : action}
-                    </button>
+
+            {!snap.firewallArmingSupported && hasLegacyFirewallArtifacts && (
+              <section className="sec-box drill-card" style={{ marginTop: 10 }}>
+                <div className="drill-row">
+                  <div>
+                    <strong>旧版防裸连残留待清理</strong>
+                    <div className="trow-sub" style={{ marginTop: 2 }}>
+                      检测到旧版 PF 保护记录或旧版后台服务，清理并卸载后本提示会自动消失。
+                    </div>
                   </div>
-                  <div className="trow-sub">{help}{i === 0 && !serviceRunning && (serviceInstalled ? " 服务当前不可用，请先到设置更新或修复服务。" : snap.os === "windows" ? " 按需授权时请以管理员身份启动 VaneLock。" : " 按需授权时，本次手动核验会请求管理员授权。")}</div>
-                  {r && <div className={`drill-result sp-${tone}`} role="status">
-                    <strong>演习结果 · {resultNames[r.status]}</strong>　{r.message}
-                    {r.details.map((line, j) => <div key={j}>{line}</div>)}
-                  </div>}
-                </section>
-              );
-            })}
-            <details className="sec-box sec-box-muted">
-              <summary>极端断网急救 · 查看终端一键恢复命令</summary>
-              {rescue}
-            </details>
+                  <span className={`phase-pill sp-${fwTone}`}><Lamp tone={fwTone} size={8} /> {fwLabel}</span>
+                </div>
+                <div className="drill-actions">
+                  {(hasResidualFirewall || !!snap.staleRecords) && (
+                    <button
+                      className="btn btn-danger"
+                      disabled={!!busy || isLocked}
+                      onClick={() => setModal({ type: "clear", drill: false })}
+                    >
+                      清除旧版残留记录
+                    </button>
+                  )}
+                  {serviceInstalled && (
+                    <button className="btn" onClick={openServiceSettings}>
+                      前往设置卸载旧版服务
+                    </button>
+                  )}
+                </div>
+                <details style={{ marginTop: 6 }}>
+                  <summary className="trow-sub" style={{ cursor: "pointer" }}>如应用内清理失败，查看终端急救命令</summary>
+                  {rescue}
+                </details>
+              </section>
+            )}
+
+            {snap.firewallArmingSupported && (
+              <>
+                {snap.rebindRequired && (
+                  <div className="drill-actions">
+                    <button className="btn btn-amber" disabled={!!busy || isScanning} onClick={() => setModal({ type: "rebind" })}>重新绑定当前 TUN</button>
+                  </div>
+                )}
+                <details className="sec-box sec-box-muted emergency-block-section">
+                  <summary>手动紧急断流</summary>
+                  <p className="trow-sub">硬核锁定期间可主动执行，可能中断整台电脑的外网连接，Clash 恢复后仍需手动解除。</p>
+                  <button className="btn btn-danger" data-destructive="true" disabled={!!busy || hardBlocked || !isLocked || effectiveLevel !== "hardcore"} onClick={() => setModal({ type: "hard_block" })}>紧急断流…</button>
+                </details>
+                {drills.map(([cmd, title, help, action], i) => {
+                  const r = results[cmd];
+                  const tone = r?.status === "passed" ? "green" : r?.status === "failed" || r?.status === "leaked" ? "red" : "amber";
+                  return (
+                    <section className="sec-box drill-card" key={cmd}>
+                      <div className="drill-row">
+                        <strong><span className="cnum">{i + 1}</span>{title}</strong>
+                        <button className={i === 2 ? "btn btn-danger" : "btn"} disabled={!!busy}
+                          onClick={() => i === 2 ? setModal({ type: "clear", drill: true }) : void runFirewall(cmd)}>
+                          {busy === cmd ? "执行中…" : action}
+                        </button>
+                      </div>
+                      <div className="trow-sub">{help}{i === 0 && !serviceRunning && (serviceInstalled ? " 服务当前不可用，请先到设置更新或修复服务。" : snap.os === "windows" ? " 按需授权时请以管理员身份启动 VaneLock。" : " 按需授权时，本次手动核验会请求管理员授权。")}</div>
+                      {r && <div className={`drill-result sp-${tone}`} role="status">
+                        <strong>演习结果 · {resultNames[r.status]}</strong>　{r.message}
+                        {r.details.map((line, j) => <div key={j}>{line}</div>)}
+                      </div>}
+                    </section>
+                  );
+                })}
+                <details className="sec-box sec-box-muted">
+                  <summary>极端断网急救 · 查看终端一键恢复命令</summary>
+                  {rescue}
+                </details>
+              </>
+            )}
           </div>
         )}
 
@@ -2524,141 +2569,149 @@ export default function App() {
               )}
             </div>
 
-            <div className="sec-hd">
-              {snap.firewallArmingSupported ? "3. 底层防裸连防火墙（硬核锁定时生效）" : "3. 底层防裸连防火墙（macOS 已暂停）"}
-            </div>
-            <section className="sec-box drill-card service-mode-card" ref={serviceCardRef} tabIndex={-1} aria-label="防裸连授权模式（服务模式）">
-              <div className="drill-row service-mode-heading">
-                <strong>防裸连授权模式（服务模式）</strong>
-                <span className={`phase-pill sp-${serviceTone}`} role="status"><Lamp tone={serviceTone} size={8} />{serviceLabel}</span>
-              </div>
-              {snap.firewallArmingSupported ? (
-                <>
-                  <p className="trow-sub"><strong>按需授权（默认）</strong>　不装常驻系统后台。{snap.os === "windows" ? "请以管理员身份启动 VaneLock 以操作防火墙，普通权限下只能查看有限信息。" : "锁定与解锁时按需请求管理员授权，后台持续监测 TUN 网卡身份，但不重复读取内核规则。"}</p>
-                  <p className="trow-sub"><strong>服务模式（可选）</strong>　安装独立受限系统服务，只接受固定防裸连指令，不接受任意规则或命令。安装后锁定和解锁免重复授权，后台每 15 秒实时核验内核规则。解锁撤防后可一键卸载，回到按需授权。</p>
-                </>
-              ) : (
-                <p className="trow-sub">
-                  macOS 系统级 PF 防裸连已暂停（规避 macOS 内核 PF 死锁），当前使用<strong>标准锁定</strong>（实时监控出口并自动掐断异常连接），无需安装或更新后台服务。
-                </p>
-              )}
-              {serviceCardDetail && <p className={`service-mode-detail sp-${serviceTone}`}>{serviceCardDetail}</p>}
-              <div className="drill-actions">
-                {snap.firewallArmingSupported && service.state !== "running" && <button className="btn" disabled={!!busy || isLocked} onClick={() => void handleManageService(true)}>
-                  {busy === "install_service" ? "正在处理…" : service.state === "version_mismatch" ? "更新服务模式" : service.state === "offline" ? "修复 / 重装服务" : "安装服务模式"}
-                </button>}
-                {!snap.firewallArmingSupported && serviceInstalled && (hasResidualFirewall || !!snap.staleRecords) && (
-                  <button
-                    className="btn btn-danger"
-                    disabled={!!busy || isLocked}
-                    onClick={() => setModal({ type: "clear", drill: false })}
-                  >
-                    第 1 步：清除旧版残留记录
-                  </button>
+            {showFirewallSettings && (
+              <>
+                <div className="sec-hd">
+                  {snap.firewallArmingSupported ? "3. 底层防裸连防火墙（硬核锁定时生效）" : "3. 旧版防裸连清理（清完后自动隐藏）"}
+                </div>
+                <section className="sec-box drill-card service-mode-card" ref={serviceCardRef} tabIndex={-1} aria-label="防裸连授权模式（服务模式）">
+                  <div className="drill-row service-mode-heading">
+                    <strong>{snap.firewallArmingSupported ? "防裸连授权模式（服务模式）" : "旧版防裸连记录与后台服务"}</strong>
+                    <span className={`phase-pill sp-${serviceTone}`} role="status"><Lamp tone={serviceTone} size={8} />{serviceLabel}</span>
+                  </div>
+                  {snap.firewallArmingSupported ? (
+                    <>
+                      <p className="trow-sub"><strong>按需授权（默认）</strong>　不装常驻系统后台。{snap.os === "windows" ? "请以管理员身份启动 VaneLock 以操作防火墙，普通权限下只能查看有限信息。" : "锁定与解锁时按需请求管理员授权，后台持续监测 TUN 网卡身份，但不重复读取内核规则。"}</p>
+                      <p className="trow-sub"><strong>服务模式（可选）</strong>　安装独立受限系统服务，只接受固定防裸连指令，不接受任意规则或命令。安装后锁定和解锁免重复授权，后台每 15 秒实时核验内核规则。解锁撤防后可一键卸载，回到按需授权。</p>
+                    </>
+                  ) : (
+                    <p className="trow-sub">
+                      macOS 系统级 PF 防裸连已暂停（规避内核死锁），当前使用<strong>标准锁定</strong>（实时监控并自动掐断异常连接），不再需要 PF 防火墙或常驻后台服务。清完下方旧残留后，本节会自动隐藏。
+                    </p>
+                  )}
+                  {serviceCardDetail && <p className={`service-mode-detail sp-${serviceTone}`}>{serviceCardDetail}</p>}
+                  <div className="drill-actions">
+                    {snap.firewallArmingSupported && service.state !== "running" && <button className="btn" disabled={!!busy || isLocked} onClick={() => void handleManageService(true)}>
+                      {busy === "install_service" ? "正在处理…" : service.state === "version_mismatch" ? "更新服务模式" : service.state === "offline" ? "修复 / 重装服务" : "安装服务模式"}
+                    </button>}
+                    {!snap.firewallArmingSupported && (hasResidualFirewall || !!snap.staleRecords) && (
+                      <button
+                        className="btn btn-danger"
+                        disabled={!!busy || isLocked}
+                        onClick={() => setModal({ type: "clear", drill: false })}
+                      >
+                        {serviceInstalled ? "第 1 步：清除旧版残留记录" : "清除旧版残留记录"}
+                      </button>
+                    )}
+                    {serviceInstalled && (
+                      <button
+                        className="btn"
+                        disabled={!!busy || isLocked || hasResidualFirewall || !!snap.staleRecords}
+                        onClick={() => setModal({ type: "uninstall_service" })}
+                      >
+                        {busy === "uninstall_service"
+                          ? "正在卸载…"
+                          : !snap.firewallArmingSupported
+                            ? (hasResidualFirewall || !!snap.staleRecords ? "第 2 步：卸载旧版服务" : "卸载旧版服务")
+                            : "卸载服务模式"}
+                      </button>
+                    )}
+                  </div>
+                  {isLocked ? (
+                    <p className="trow-sub">锁定期间不可变更服务模式，请先解锁。{effectiveLevel === "hardcore" && rescueNotice}</p>
+                  ) : serviceInstalled && (hasResidualFirewall || !!snap.staleRecords) ? (
+                    <p className="trow-sub">
+                      {snap.firewallArmingSupported
+                        ? "仍有防裸连保护或残留规则，请先关闭保护并清除规则，再卸载服务模式。可先更新或修复服务。"
+                        : "请先点上方红色「第 1 步：清除旧版残留记录」，清完后「第 2 步：卸载旧版服务」会立即亮起，点击即可彻底移除旧服务（均需管理员授权）。"}
+                    </p>
+                  ) : serviceInstalled || snap.firewallArmingSupported ? (
+                    <p className="trow-sub">{snap.firewallArmingSupported ? "安装、更新、修复或卸载服务时需要管理员授权。" : "点击上方「卸载旧版服务」即可彻底移除旧版后台服务（需要管理员授权）。"}</p>
+                  ) : null}
+                </section>
+                {snap.firewallArmingSupported && (
+                  <>
+                    <div className="sec-box">
+                      <div className="trow">
+                        <div>
+                          <strong>允许本机与当前局域网设备通信</strong>
+                          <div className="trow-sub">
+                            关闭 LAN 仍会拦截私网 DNS 的 53 和 853 端口。开启 LAN 时可例外放行指定公司 DNS 的 53 端口，紧急断流不保留这条例外。
+                          </div>
+                        </div>
+                        <button
+                          className={`sw ${snap.firewallPrefs.allowLan ? "on" : ""}`}
+                          disabled={isLocked}
+                          aria-label="允许局域网设备通信"
+                          onClick={() => handleUpdatePrefs({ allowLan: !snap.firewallPrefs.allowLan })}
+                        />
+                      </div>
+
+                      <div className="trow" style={{ flexDirection: "column", alignItems: "stretch", gap: 6 }}>
+                        <div>
+                          <strong>意外重启后的安全策略（二选一）</strong>
+                          <div className="trow-sub">
+                            下次武装时生效。选择维持保护后，重启也可能需要手动撤防。
+                          </div>
+                        </div>
+                        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
+                          <button
+                            className={`btn ${snap.firewallPrefs.rebootPolicy === "restore_net" ? "btn-green" : ""}`}
+                            disabled={isLocked}
+                            onClick={() => handleUpdatePrefs({ rebootPolicy: "restore_net" })}
+                          >
+                            重启优先恢复联网
+                          </button>
+                          <button
+                            className={`btn ${snap.firewallPrefs.rebootPolicy === "keep_protect" ? "btn-amber" : ""}`}
+                            disabled={isLocked}
+                            onClick={() => handleUpdatePrefs({ rebootPolicy: "keep_protect" })}
+                          >
+                            重启优先维持保护
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="trow" style={{ flexDirection: "column", alignItems: "stretch", gap: 6 }}>
+                        <div>
+                          <strong>公司内网专用 DNS（绝大多数人留空即可）</strong>
+                          <div className="trow-sub">
+                            仅接受私网、运营商共享或链路本地 IPv4 地址。填写后点击「保存」。
+                          </div>
+                        </div>
+                        <div style={{ display: "flex", gap: 6 }}>
+                          <input
+                            className="input-field"
+                            disabled={isLocked}
+                            value={dnsDraft}
+                            onChange={(e) => setDnsDraft(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter" && !isLocked) handleUpdatePrefs({ companyDns: dnsDraft });
+                            }}
+                            placeholder="选填（例如 10.0.0.53）"
+                          />
+                          <button
+                            className="btn"
+                            disabled={isLocked || dnsDraft === snap.firewallPrefs.companyDns}
+                            onClick={() => handleUpdatePrefs({ companyDns: dnsDraft })}
+                          >
+                            保存
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="sec-box sec-box-danger drill-card">
+                      <strong>紧急恢复联网</strong>
+                      <div>撤除 VaneLock 防线并解锁，不卸载软件、不改动 Clash 配置。macOS 首次挂载可能重载 PF 主规则，影响其他网络软件的动态规则。撤防会保留空锚点。</div>
+                      <button className="btn btn-danger" disabled={!!busy} onClick={() => setModal({ type: "clear", drill: false })}>清除 VaneLock 保护及残留记录</button>
+                    </div>
+                  </>
                 )}
-                {serviceInstalled && (
-                  <button
-                    className="btn"
-                    disabled={!!busy || isLocked || hasResidualFirewall || !!snap.staleRecords}
-                    onClick={() => setModal({ type: "uninstall_service" })}
-                  >
-                    {busy === "uninstall_service"
-                      ? "正在卸载…"
-                      : !snap.firewallArmingSupported
-                        ? (hasResidualFirewall || !!snap.staleRecords ? "第 2 步：卸载旧版服务" : "卸载旧版服务")
-                        : "卸载服务模式"}
-                  </button>
-                )}
-              </div>
-              {isLocked ? (
-                <p className="trow-sub">锁定期间不可变更服务模式，请先解锁。{effectiveLevel === "hardcore" && rescueNotice}</p>
-              ) : serviceInstalled && (hasResidualFirewall || !!snap.staleRecords) ? (
-                <p className="trow-sub">
-                  {snap.firewallArmingSupported
-                    ? "仍有防裸连保护或残留规则，请先关闭保护并清除规则，再卸载服务模式。可先更新或修复服务。"
-                    : "请先点上方红色「第 1 步：清除旧版残留记录」，清完后「第 2 步：卸载旧版服务」会立即亮起，点击即可彻底移除旧服务（均需管理员授权）。"}
-                </p>
-              ) : serviceInstalled || snap.firewallArmingSupported ? (
-                <p className="trow-sub">{snap.firewallArmingSupported ? "安装、更新、修复或卸载服务时需要管理员授权。" : "点击上方「卸载旧版服务」即可彻底移除旧版后台服务（需要管理员授权）。"}</p>
-              ) : null}
-            </section>
-            <div className="sec-box">
-              <div className="trow">
-                <div>
-                  <strong>允许本机与当前局域网设备通信</strong>
-                  <div className="trow-sub">
-                    关闭 LAN 仍会拦截私网 DNS 的 53 和 853 端口。开启 LAN 时可例外放行指定公司 DNS 的 53 端口，紧急断流不保留这条例外。
-                  </div>
-                </div>
-                <button
-                  className={`sw ${snap.firewallPrefs.allowLan ? "on" : ""}`}
-                  disabled={isLocked}
-                  aria-label="允许局域网设备通信"
-                  onClick={() => handleUpdatePrefs({ allowLan: !snap.firewallPrefs.allowLan })}
-                />
-              </div>
+              </>
+            )}
 
-              <div className="trow" style={{ flexDirection: "column", alignItems: "stretch", gap: 6 }}>
-                <div>
-                  <strong>意外重启后的安全策略（二选一）</strong>
-                  <div className="trow-sub">
-                    下次武装时生效。选择维持保护后，重启也可能需要手动撤防。
-                  </div>
-                </div>
-                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
-                  <button
-                    className={`btn ${snap.firewallPrefs.rebootPolicy === "restore_net" ? "btn-green" : ""}`}
-                    disabled={isLocked}
-                    onClick={() => handleUpdatePrefs({ rebootPolicy: "restore_net" })}
-                  >
-                    重启优先恢复联网
-                  </button>
-                  <button
-                    className={`btn ${snap.firewallPrefs.rebootPolicy === "keep_protect" ? "btn-amber" : ""}`}
-                    disabled={isLocked}
-                    onClick={() => handleUpdatePrefs({ rebootPolicy: "keep_protect" })}
-                  >
-                    重启优先维持保护
-                  </button>
-                </div>
-              </div>
-
-              <div className="trow" style={{ flexDirection: "column", alignItems: "stretch", gap: 6 }}>
-                <div>
-                  <strong>公司内网专用 DNS（绝大多数人留空即可）</strong>
-                  <div className="trow-sub">
-                    仅接受私网、运营商共享或链路本地 IPv4 地址。填写后点击「保存」。
-                  </div>
-                </div>
-                <div style={{ display: "flex", gap: 6 }}>
-                  <input
-                    className="input-field"
-                    disabled={isLocked}
-                    value={dnsDraft}
-                    onChange={(e) => setDnsDraft(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" && !isLocked) handleUpdatePrefs({ companyDns: dnsDraft });
-                    }}
-                    placeholder="选填（例如 10.0.0.53）"
-                  />
-                  <button
-                    className="btn"
-                    disabled={isLocked || dnsDraft === snap.firewallPrefs.companyDns}
-                    onClick={() => handleUpdatePrefs({ companyDns: dnsDraft })}
-                  >
-                    保存
-                  </button>
-                </div>
-              </div>
-            </div>
-
-            <div className="sec-box sec-box-danger drill-card">
-              <strong>紧急恢复联网</strong>
-              <div>撤除 VaneLock 防线并解锁，不卸载软件、不改动 Clash 配置。macOS 首次挂载可能重载 PF 主规则，影响其他网络软件的动态规则。撤防会保留空锚点。</div>
-              <button className="btn btn-danger" disabled={!!busy} onClick={() => setModal({ type: "clear", drill: false })}>清除 VaneLock 保护及残留记录</button>
-            </div>
-
-            <div className="sec-hd">4. 关于、更新与开源项目</div>
+            <div className="sec-hd">{showFirewallSettings ? "4. 关于、更新与开源项目" : "3. 关于、更新与开源项目"}</div>
             <div className="sec-box drill-card">
               <div className="drill-row">
                 <div>
@@ -2866,8 +2919,8 @@ export default function App() {
           <span>IP 画像</span>
         </button>
         <button className={`dock-tab ${activeTab === "drills" ? "active" : ""}`} onClick={() => setActiveTab("drills")}>
-          <Icon name="flask" size={17} />
-          <span>演练</span>
+          <Icon name={snap.firewallArmingSupported ? "flask" : "lifebuoy"} size={17} />
+          <span>{snap.firewallArmingSupported ? "演练" : "排查"}</span>
         </button>
         <button className={`dock-tab ${activeTab === "settings" ? "active" : ""}`} onClick={() => setActiveTab("settings")}>
           <Icon name="settings" size={17} />
@@ -2880,11 +2933,25 @@ export default function App() {
           <div className="modal-box" ref={modalRef} role="dialog" aria-modal="true" aria-label="操作确认" tabIndex={-1} onClick={(e) => e.stopPropagation()} onKeyDown={(e) => { if (e.key === "Escape") setModal(null); }}>
             {modal.type === "uninstall_service" && (
               <>
-                <div className="modal-title">卸载服务模式？</div>
-                <div className="modal-body">卸载后恢复「按需授权（默认）」，不再有常驻系统服务与每 15 秒内核规则核验。<p>{snap.os === "windows" ? "此后请以管理员身份启动 VaneLock，普通权限下只能查看有限信息。" : "此后锁定与解锁时会按需请求管理员授权。后台持续监测 TUN 网卡身份，但不重复读取内核规则。"}</p></div>
+                <div className="modal-title">{snap.firewallArmingSupported ? "卸载服务模式？" : "卸载旧版后台服务？"}</div>
+                <div className="modal-body">
+                  {snap.firewallArmingSupported ? (
+                    <>
+                      卸载后恢复「按需授权（默认）」，不再有常驻系统服务与每 15 秒内核规则核验。
+                      <p>{snap.os === "windows" ? "此后请以管理员身份启动 VaneLock，普通权限下只能查看有限信息。" : "此后锁定与解锁时会按需请求管理员授权。后台持续监测 TUN 网卡身份，但不重复读取内核规则。"}</p>
+                    </>
+                  ) : (
+                    <>
+                      卸载后将彻底移除旧版常驻系统服务，释放后台进程。
+                      <p>macOS 后续继续使用标准锁定（实时监控并自动掐断偏离连接），无需再安装后台服务。</p>
+                    </>
+                  )}
+                </div>
                 <div className="modal-actions">
                   <button className="btn" onClick={() => setModal(null)}>取消</button>
-                  <button className="btn" disabled={!!busy || isLocked || hasResidualFirewall} onClick={() => void handleManageService(false)}>确认卸载并恢复按需授权</button>
+                  <button className="btn" disabled={!!busy || isLocked || hasResidualFirewall || !!snap.staleRecords} onClick={() => void handleManageService(false)}>
+                    {snap.firewallArmingSupported ? "确认卸载并恢复按需授权" : "确认卸载旧版服务"}
+                  </button>
                 </div>
               </>
             )}
