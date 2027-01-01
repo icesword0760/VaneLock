@@ -888,24 +888,32 @@ impl LocalTopologyWatcher {
             self.discovery = discover_clash();
             self.discovered_at = Some(Instant::now());
         }
-        let discovery = self.discovery.as_ref()?;
+        let mut endpoint = self.discovery.as_ref()?.endpoint.clone();
         let (cfg, prox) = tokio::join!(
-            mihomo_get_json::<serde_json::Value>(&discovery.endpoint, "/configs"),
-            mihomo_get_json::<MihomoProxiesResp>(&discovery.endpoint, "/proxies"),
+            mihomo_get_json::<serde_json::Value>(&endpoint, "/configs"),
+            mihomo_get_json::<MihomoProxiesResp>(&endpoint, "/proxies"),
         );
         let (cfg, prox) = match (cfg, prox) {
             (Ok(cfg), Ok(prox)) => (cfg, prox),
             _ => {
                 self.discovery = discover_clash();
                 self.discovered_at = Some(Instant::now());
-                return None;
+                endpoint = self.discovery.as_ref()?.endpoint.clone();
+                let (cfg2, prox2) = tokio::join!(
+                    mihomo_get_json::<serde_json::Value>(&endpoint, "/configs"),
+                    mihomo_get_json::<MihomoProxiesResp>(&endpoint, "/proxies"),
+                );
+                match (cfg2, prox2) {
+                    (Ok(cfg), Ok(prox)) => (cfg, prox),
+                    _ => return None,
+                }
             }
         };
         // These fields include DNS/TUN configuration, not transient request errors.
         let config_key = serde_json::to_string(&cfg).ok()?;
         let cfg: MihomoConfigs = serde_json::from_value(cfg).ok()?;
         if self.rules_due(&config_key) {
-            let rules = mihomo_get_json::<MihomoRulesResp>(&discovery.endpoint, "/rules").await;
+            let rules = mihomo_get_json::<MihomoRulesResp>(&endpoint, "/rules").await;
             self.rules_checked_at = Some(Instant::now());
             self.update_rules(rules);
         }

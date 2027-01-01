@@ -319,8 +319,8 @@ pub(super) fn spawn_local_clash_watcher(
                 let eng = engine.lock().await;
                 eng.recheck_due()
                     || (eng.is_locked()
-                        && !eng.is_report_stale()
-                        && last_scan.elapsed() >= REVERIFY)
+                        && ((!eng.is_report_stale() && last_scan.elapsed() >= REVERIFY)
+                            || (eng.is_report_expired() && !eng.observing_topology())))
             };
             if due {
                 last_scan = Instant::now();

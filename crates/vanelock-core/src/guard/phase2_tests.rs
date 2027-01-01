@@ -1834,3 +1834,19 @@ fn watch_notification_awaits_permission_and_rechecks_inflight_batch_on_restart()
     drop(third);
     let _ = std::fs::remove_file(path);
 }
+
+#[test]
+fn watch_expired_report_does_not_fabricate_controller_unavailable() {
+    let mut eng = watch_engine();
+    eng.lock(false, None).unwrap();
+    if let Some(report) = eng.last_report.as_mut() {
+        report.scanned_at = Utc::now() - chrono::Duration::seconds(MAX_REPORT_AGE_SECS + 60);
+    }
+    assert!(eng.is_report_expired());
+    eng.observe_connections(&controller(), &[connection("ok", "Claude", "A")]);
+    assert!(
+        !eng.history.failed(),
+        "live /connections read with expired scan report must not mark controller unavailable"
+    );
+    assert!(eng.history_list().is_empty());
+}

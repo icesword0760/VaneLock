@@ -691,20 +691,20 @@ impl History {
 
     pub fn unavailable(&mut self, at: i64) {
         let since = *self.failed_since.get_or_insert(at);
-        if at < since || !self.meta.open.contains_key(HEALTH) && at - since > 15_000 {
+        if at < since || !self.meta.open.contains_key(HEALTH) && at - since > 30_000 {
             self.failed_since = Some(at);
             return;
         }
-        if at - since >= 5_000 {
-            let mut s = Sample::new(HEALTH, "监测能力", "控制器与连接列表可读");
-            s.predicted = Some("无法核验出口".into());
+        if at - since >= 15_000 {
+            let mut s = Sample::new(HEALTH, "Clash 状态", "Clash 接口正常");
+            s.predicted = Some("接口持续失联".into());
             self.observe(s, at);
         }
     }
     pub fn readable(&mut self, at: i64) {
         self.failed_since = None;
         if self.meta.open.contains_key(HEALTH) {
-            self.observe(Sample::new(HEALTH, "监测能力", "控制器与连接列表可读"), at);
+            self.observe(Sample::new(HEALTH, "Clash 状态", "Clash 接口正常"), at);
         }
     }
     pub fn failed(&self) -> bool {
@@ -871,7 +871,7 @@ impl History {
             "预计路由变化"
         };
         let mut reason = if health {
-            "Clash 离线或连接列表持续不可读，无法核验出口".to_owned()
+            "连续超过 15 秒无法读取 Clash 连接列表，暂时无法核验出口".to_owned()
         } else if business && s.selection_confirmed && s.predicted.is_none() {
             format!("节点已切回，仍有 {} 条旧连接走其他出口", s.bad.len())
         } else if business {
@@ -1240,20 +1240,20 @@ mod tests {
     #[test]
     fn watch_health_loss_is_debounced_not_repeated_and_never_counts_as_traffic() {
         let mut h = History::default();
-        for i in 0..5 {
+        for i in 0..15 {
             h.unavailable(i * 1000);
         }
         assert!(h.list().is_empty());
-        h.unavailable(5000);
-        assert!(h.take_notice(6400).is_none());
-        let n = h.take_notice(6500).unwrap();
+        h.unavailable(15_000);
+        assert!(h.take_notice(16_400).is_none());
+        let n = h.take_notice(16_500).unwrap();
         assert!(n.unavailable && !n.direct && n.count == 0);
-        for i in 7..75 {
+        for i in 17..85 {
             h.unavailable(i * 1000);
         }
-        assert!(h.take_notice(75000).is_none());
+        assert!(h.take_notice(85_000).is_none());
         assert_eq!(h.list()[0].connection_count, 0);
-        for i in 76..=106 {
+        for i in 86..=116 {
             h.readable(i * 1000);
         }
         assert_eq!(h.list()[0].state, State::Recovered);

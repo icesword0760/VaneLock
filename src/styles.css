@@ -1418,7 +1418,7 @@ button:focus-visible, input:focus-visible, select:focus-visible {
   color: var(--text-secondary);
 }
 .history-card header > strong { flex: 1 1 80px; min-width: 0; font-size: 13px; color: var(--text); }
-.history-unread { width: 7px; height: 7px; border-radius: 50%; background: var(--red); }
+.history-unread { width: 7px; height: 7px; border-radius: 50%; background: var(--accent); }
 .history-route {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 15px minmax(0, 1fr);

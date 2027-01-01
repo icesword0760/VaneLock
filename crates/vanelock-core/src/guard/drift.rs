@@ -896,14 +896,14 @@ impl GuardEngine {
             self.history.failed(),
             self.session_state,
         );
-        let valid = report.clash_up
+        let controller_alive = report.clash_up
             && report.tun_verified
-            && !self.is_report_expired()
             && self
                 .last_topology
                 .as_ref()
                 .is_none_or(|fp| fp.tun_device.is_some() && fp.mihomo_pid == c.mihomo_pid);
-        if valid {
+        let valid = controller_alive && !self.is_report_expired();
+        if controller_alive {
             self.history.readable(at);
             self.connection_evidence_failed = false;
         }
@@ -946,7 +946,7 @@ impl GuardEngine {
             }
             self.history.observe(s, at);
         }
-        if !valid {
+        if !controller_alive {
             self.watch_unavailable();
         }
         self.sync_watch_state();

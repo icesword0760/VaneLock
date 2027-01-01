@@ -249,6 +249,25 @@ function observedDuration(ms: number) {
   return (hours ? hours + " 小时 " : "") + (minutes ? minutes + " 分 " : "") + seconds % 60 + " 秒";
 }
 
+function cleanSegmentDetail(detail: string) {
+  return detail.replace(/^\s*·\s*/, "").trim();
+}
+
+function formatHistoryTimeline(r: HistoryRecord, day: string) {
+  const start = recordTime(r.startedAt, day);
+  if (r.endedAt === null) {
+    return r.observedMs >= 1000
+      ? `${start} 发现 · 进行中（已持续 ${observedDuration(r.observedMs)}）`
+      : `${start} 发现 · 进行中`;
+  }
+  const end = recordTime(r.endedAt, day);
+  const endLabel = r.state === "recovered" ? "确认恢复" : "结束";
+  if (r.observedMs < 1000) {
+    return `${start} 发现（瞬时命中 ${r.observations} 次）· ${end} ${endLabel}`;
+  }
+  return `${start} 发现 · 持续 ${observedDuration(r.observedMs)} · ${end} ${endLabel}`;
+}
+
 function HistoryDetails({ record, day }: { record: HistoryRecord; day: string }) {
   const [expanded, setExpanded] = useState(false);
   return (
@@ -256,15 +275,18 @@ function HistoryDetails({ record, day }: { record: HistoryRecord; day: string })
       <summary>变化明细{record.segments.length > 0 && "（" + record.segments.length + " 段）"}</summary>
       {expanded && (
         <>
-          <p>首次观测 {record.actualFirst} · 最近观测 {recordTime(record.lastSeenAt, day)}</p>
+          <p>首次观测 {record.actualFirst} · 最近观测 {recordTime(record.lastSeenAt, day)}{record.hasGap ? " · 期间存在采样间隔" : ""}</p>
           {record.configRestoredAt !== null && <p>配置切回 {recordTime(record.configRestoredAt, day)}</p>}
           {record.connectionsEndedAt !== null && <p>异常连接结束 {recordTime(record.connectionsEndedAt, day)}</p>}
-          {record.segments.map((part, i) => (
-            <div key={i} className="history-segment">
-              <time>{recordTime(part.at, day)}</time>
-              <div><strong>{part.actual}</strong><p className="trow-sub">{part.evidence}{part.detail && " · " + part.detail}</p></div>
-            </div>
-          ))}
+          {record.segments.map((part, i) => {
+            const clean = cleanSegmentDetail(part.detail);
+            return (
+              <div key={i} className="history-segment">
+                <time>{recordTime(part.at, day)}</time>
+                <div><strong>{part.actual}</strong><p className="trow-sub">{part.evidence}{clean && " · " + clean}</p></div>
+              </div>
+            );
+          })}
         </>
       )}
     </details>
@@ -430,8 +452,13 @@ const HistoryPanel = memo(function HistoryPanel({ revision, unread, acceptSnapsh
                 <div><small>{historyExitLabel(r)}</small>{r.actualLatest}</div>
               </div>
               <p>{r.reason.includes(r.evidence) ? r.reason : r.evidence + (r.reason ? " · " + r.reason : "")}</p>
-              <p className="trow-sub">{recordTime(r.startedAt, day)} – {r.endedAt === null ? "进行中" : recordTime(r.endedAt, day)} · 观测 {observedDuration(r.observedMs)}</p>
-              <p className="trow-sub">异常连接 {r.connectionCount} 条 · 观察 {r.observations} 次{r.hasGap && " · 有观测空档"}</p>
+              {r.targetId !== "__controller" && r.segments[0]?.detail && cleanSegmentDetail(r.segments[0].detail) !== r.reason && (
+                <p className="trow-sub" style={{ color: "var(--text)", fontFamily: "var(--mono)" }}>
+                  触发明细：{cleanSegmentDetail(r.segments[0].detail)}
+                </p>
+              )}
+              <p className="trow-sub">{formatHistoryTimeline(r, day)}</p>
+              <p className="trow-sub">异常连接 {r.connectionCount} 条 · 观察 {r.observations} 次</p>
               <HistoryDetails record={r} day={day} />
               <div className="history-actions">
                 {r.readAt === null && r.ignoredAt === null && <button className="btn-link" disabled={working} onClick={() => void act("read", r.id)}>标为已读</button>}
