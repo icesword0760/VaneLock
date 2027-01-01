@@ -12,6 +12,14 @@ fn is_direct(chain: &[String]) -> bool {
     chain.iter().any(|node| node.eq_ignore_ascii_case("DIRECT"))
 }
 
+fn exit_differs(conn: &TargetConnectionEvidence, expected: &str) -> bool {
+    is_direct(&conn.proxy_chain)
+        || conn
+            .proxy_chain
+            .first()
+            .is_some_and(|leaf| !leaf.trim().is_empty() && leaf != expected)
+}
+
 fn live_drift(
     target: &WatchTarget,
     base: &TargetBaseline,
@@ -20,12 +28,7 @@ fn live_drift(
     let expected = base.proxy_chain.first()?;
     let hit = connections
         .iter()
-        .filter(|c| {
-            is_direct(&c.proxy_chain)
-                || c.proxy_chain
-                    .first()
-                    .is_some_and(|leaf| !leaf.trim().is_empty() && leaf != expected)
-        })
+        .filter(|c| c.attributed && exit_differs(c, expected))
         .min_by_key(|c| {
             (
                 !is_direct(&c.proxy_chain),
@@ -53,7 +56,7 @@ fn live_drift(
         } else {
             hit.proxy_chain[0].clone()
         },
-        reason: if !hit.actionable {
+        reason: if !hit.actionable && !target.custom {
             let proc_label = if hit.process.trim().is_empty() {
                 "未知进程"
             } else {
@@ -64,9 +67,7 @@ fn live_drift(
             } else {
                 hit.host.trim()
             };
-            format!(
-                "目标域名出现异常连接（{proc_label} · {host_label}），无法唯一确认所属应用，仅提醒"
-            )
+            format!("目标连接出口异常（{proc_label} · {host_label}），不满足断开条件，仅提醒")
         } else {
             let exit = if direct {
                 "DIRECT"
@@ -87,6 +88,13 @@ fn compare_target(
 ) -> Result<Option<DriftItem>, &'static str> {
     if let Some(drift) = live_drift(target, base, &obs.live_connections) {
         return Ok(Some(drift));
+    }
+    if obs
+        .live_connections
+        .iter()
+        .any(|c| !c.attributed && exit_differs(c, &base.proxy_chain[0]))
+    {
+        return Err("专属域名出现异常连接，所属应用待核实");
     }
     if obs.direct_detected || is_direct(&obs.proxy_chain) {
         return Err("探针或规则显示直连风险，未确认业务连接");
@@ -122,7 +130,7 @@ fn compare_target(
                     DriftKind::ProbeIp,
                     "两次探针确认出口 IP 变化，无法证明现有业务连接的 IP 变化",
                 ),
-                IpConfirmation::Unstable => {
+                IpConfirmation::Unstable { .. } => {
                     (DriftKind::UnstableIp, "两次探测得到不同的新 IP，出口不稳定")
                 }
                 _ => return Err("出口 IP 变化尚未复核"),
@@ -139,7 +147,14 @@ fn compare_target(
                 target_id: target.id.clone(),
                 target_name: target.short_name.clone(),
                 expected_display: display(old),
-                actual_display: display(new),
+                actual_display: match obs.ip_confirmation {
+                    IpConfirmation::Unstable { first, second } => format!(
+                        "{} → {}",
+                        display(&first.to_string()),
+                        display(&second.to_string())
+                    ),
+                    _ => display(new),
+                },
                 action: Default::default(),
             }));
         }
@@ -443,6 +458,24 @@ impl GuardEngine {
                 continue;
             };
             for conn in target_connection_evidence(target, conns) {
+                if !conn.attributed
+                    && exit_differs(&conn, &base.proxy_chain[0])
+                    && self.drifted.is_empty()
+                {
+                    let note =
+                        format!("{} 专属域名出现异常连接，所属应用待核实", target.short_name);
+                    if !self.degraded_targets.contains(&note) {
+                        self.degraded_targets.push(note);
+                        if matches!(
+                            self.session_state,
+                            SessionState::LockedGreen | SessionState::LockedWithWarnings
+                        ) {
+                            self.session_state = SessionState::EvidenceInsufficient;
+                        }
+                        changed = true;
+                    }
+                    continue;
+                }
                 let Some(event) = live_drift(target, base, std::slice::from_ref(&conn)) else {
                     continue;
                 };
@@ -630,6 +663,63 @@ impl GuardEngine {
     }
 }
 
+// A scan describes exit verification. Only the independent, live connections
+// reader owns the controller outage timer.
+#[derive(Clone, Default)]
+pub(super) struct WatchVerification {
+    pub(super) controller: Option<ClashDiscovery>,
+    replacement: Option<ClashDiscovery>,
+    pub(super) pending: Option<&'static str>,
+    pub(super) ambiguous: Option<String>,
+    pub(super) route_review: std::collections::BTreeSet<String>,
+    verified: BTreeMap<String, (u64, String)>,
+    auxiliary: std::collections::BTreeSet<(String, u8)>,
+    warn: bool,
+}
+
+const INSTANCE_CHANGED: &str = "检测到 Clash 实例变化，正在重新确认";
+const RECHECK_EXIT: &str = "出口体检未完成，正在重新核验";
+const TUN_UNVERIFIED: &str = "TUN 未确认接管，正在重新核验";
+
+fn report_config(report: &ScanReport) -> Option<(u64, String)> {
+    let mode = report.clash_mode.as_ref()?.to_ascii_lowercase();
+    matches!(mode.as_str(), "rule" | "global").then_some((report.rules_fingerprint?, mode))
+}
+
+impl WatchVerification {
+    fn update_warnings(&mut self, report: &ScanReport) {
+        use crate::models::CheckStatus;
+        let mut current = std::collections::BTreeSet::new();
+        let mut count = 0;
+        let mut warn = false;
+        for (id, check) in report.shared_checks.iter().map(|c| ("", c)).chain(
+            report
+                .per_target_checks
+                .iter()
+                .flat_map(|(id, checks)| checks.iter().map(move |check| (id.as_str(), check))),
+        ) {
+            if check.blocking || !matches!(check.status, CheckStatus::Warn | CheckStatus::Fail) {
+                continue;
+            }
+            count += 1;
+            // Do not defer definitive risk verdicts, direct hits or an unknown
+            // prerequisite. Only these auxiliary probes are debounced.
+            if matches!(
+                (check.number, check.status),
+                (5 | 10 | 12, CheckStatus::Warn) | (11, _)
+            ) {
+                let key = (id.to_owned(), check.number);
+                warn |= self.auxiliary.contains(&key);
+                current.insert(key);
+            } else {
+                warn = true;
+            }
+        }
+        self.auxiliary = current;
+        self.warn = warn || count < report.warn_issues;
+    }
+}
+
 fn watch_sample(
     target: &WatchTarget,
     base: &TargetBaseline,
@@ -640,11 +730,7 @@ fn watch_sample(
     let expected = &base.proxy_chain[0];
     let mut label = base.proxy_chain.join(" ← ");
     if let Some(ip) = &base.raw_ip {
-        label.push_str(&format!(
-            " · {} ({})",
-            mask_ip(ip),
-            short_ip_fingerprint(ip)
-        ));
+        label.push_str(&format!(" · {}", watch_ip_label(ip)));
     }
     let mut sample = Sample::new(&target.id, &target.name, &label);
     for conn in connections {
@@ -653,6 +739,12 @@ fn watch_sample(
             continue;
         };
         let direct = is_direct(&conn.proxy_chain);
+        if !conn.attributed {
+            // Dedicated-domain traffic is a possible risk, never proof that
+            // the app deviated, and never proof of recovery.
+            sample.uncertain |= direct || leaf != expected;
+            continue;
+        }
         let mut hash = std::collections::hash_map::DefaultHasher::new();
         (
             controller.mihomo_pid,
@@ -662,23 +754,13 @@ fn watch_sample(
         )
             .hash(&mut hash);
         if !direct && leaf == expected {
-            if conn.attributed && !conn.id.is_empty() {
+            if !conn.id.is_empty() {
                 sample.business_ok = true;
                 sample.normal_keys.push(hash.finish());
             }
             continue;
         }
-        let ambiguous = !conn.attributed;
         let process = conn.process.rsplit(['/', '\\']).next().unwrap_or_default();
-        let detail = format!(
-            "{process} · {}{}",
-            conn.host,
-            if ambiguous {
-                "（所属应用未完全确认）"
-            } else {
-                ""
-            }
-        );
         sample.bad.push(Hit {
             key: hash.finish(),
             actual: if direct {
@@ -686,15 +768,121 @@ fn watch_sample(
             } else {
                 leaf.clone()
             },
-            detail,
-            ambiguous,
+            detail: if process.is_empty() {
+                conn.host.clone()
+            } else {
+                format!("{process} · {}", conn.host)
+            },
             direct,
         });
     }
     sample
 }
 
+fn watch_ip_label(ip: &str) -> String {
+    format!("{} ({})", mask_ip(ip), short_ip_fingerprint(ip))
+}
+
+fn add_scan_ip(s: &mut Sample, base: &TargetBaseline, obs: &TargetObservation) {
+    if base.evidence != EvidenceGrade::A {
+        return;
+    }
+    if obs.evidence == EvidenceGrade::A
+        && obs.proxy_chain.first() == base.proxy_chain.first()
+        && !obs.probe_chain_mismatch
+    {
+        if let Some(ip) = &obs.raw_ip {
+            if Some(ip) == base.raw_ip.as_ref() {
+                s.ip_ok = true;
+            } else {
+                match obs.ip_confirmation {
+                    IpConfirmation::Confirmed => s.ip_bad = Some(watch_ip_label(ip)),
+                    IpConfirmation::Unstable { first, second } => {
+                        s.ip_unstable = Some((
+                            watch_ip_label(&first.to_string()),
+                            watch_ip_label(&second.to_string()),
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    s.ip_unknown = !s.ip_ok && s.ip_bad.is_none() && s.ip_unstable.is_none();
+}
+
+// The original hop order is leaf → inner groups → matched outer group.
+// A relay in the middle can look like a group in /connections. Require actual
+// group metadata for every historical intermediate and a current rule match.
+fn watch_selection(
+    target: &WatchTarget,
+    base: &TargetBaseline,
+    fp: &crate::clash::LocalTopologyFingerprint,
+) -> Option<String> {
+    let table = fp.watch_table.as_ref()?;
+    let chain =
+        crate::probe::infer_watch_route(&target.domain, &fp.mode, &table.rules, &table.proxies)?;
+    if base.proxy_chain.len() < 2
+        || chain.last() != base.proxy_chain.last()
+        || base.proxy_chain.iter().skip(1).any(|name| {
+            table.proxies.get(name).is_none_or(|entry| {
+                entry.all.is_none() || entry.proxy_type.eq_ignore_ascii_case("relay")
+            })
+        })
+        || chain
+            .iter()
+            .chain(&base.proxy_chain)
+            .any(|name| table.dialers.contains(name))
+    {
+        return None;
+    }
+    chain.first().cloned()
+}
+
 impl GuardEngine {
+    pub(super) fn initialize_watch(&mut self) {
+        self.watch = WatchVerification::default();
+        if let Some(session) = self.session.as_ref() {
+            if let (Some(hash), Some(mode)) = (
+                session.locked_rules_fingerprint,
+                session.locked_mode.as_ref(),
+            ) {
+                for id in session.baselines.keys() {
+                    self.watch
+                        .verified
+                        .insert(id.clone(), (hash, mode.to_ascii_lowercase()));
+                }
+            }
+        }
+        let Some(report) = &self.last_report else {
+            return;
+        };
+        self.watch.controller = report
+            .controller
+            .clone()
+            .filter(|c| same_controller_instance(c, c));
+        if self.watch.controller.is_none() {
+            self.request_watch_review(INSTANCE_CHANGED, Duration::ZERO);
+        }
+    }
+
+    pub fn watch_controller(&self) -> Option<ClashDiscovery> {
+        self.watch.controller.clone()
+    }
+
+    pub fn watch_recheck_requested(&self) -> bool {
+        self.watch.pending.is_some() || self.history.failed()
+    }
+
+    fn request_watch_review(&mut self, reason: &'static str, delay: Duration) {
+        self.watch.pending = Some(reason);
+        // Repeated connection polls must not keep pushing the retry into the future.
+        self.settle_until
+            .get_or_insert_with(|| Instant::now() + delay);
+        self.network_state = NetworkState::Reconnecting;
+        self.sync_watch_state();
+    }
+
     pub(super) fn sync_watch_state(&mut self) {
         self.drifted = self.history.drifts();
         self.session_state = match self.watch_status().0 {
@@ -704,24 +892,22 @@ impl GuardEngine {
                     .session
                     .as_ref()
                     .is_some_and(|s| s.force_warn_count > 0)
-                    || self.last_report.as_ref().is_some_and(|r| r.warn_issues > 0) =>
+                    || self.watch.warn =>
             {
                 SessionState::LockedWithWarnings
             }
             "normal" => SessionState::LockedGreen,
             "idle" => SessionState::Unlocked,
-            _ if self.network_state == NetworkState::Offline => SessionState::TrippedDown,
             _ => SessionState::EvidenceInsufficient,
         };
     }
 
-    pub fn watch_unavailable(&mut self) {
+    pub(super) fn watch_unavailable(&mut self) {
         if !self.watch_only() || !self.is_locked() {
             return;
         }
         let before = self.history.revision();
         let first = !self.history.failed();
-        self.conn_failed_probe = self.active_probe.as_ref().map(|ep| ep.probe_id);
         if first {
             self.history.gap();
         }
@@ -733,51 +919,64 @@ impl GuardEngine {
         }
     }
 
-    // Only resolve groups that participate in a baseline. A missing group,
-    // cycle or unreadable rule set never counts as a positive match.
     pub fn observe_watch_topology(&mut self, fp: Option<&crate::clash::LocalTopologyFingerprint>) {
         if !self.watch_only() || !self.is_locked() {
             return;
         }
-        let Some(fp) = fp else {
-            self.watch_unavailable();
-            return;
-        };
-        if self.last_topology.as_ref() == Some(fp) {
+        if self.last_topology.as_ref() == fp {
             return;
         }
-        self.last_topology = Some(fp.clone());
-        let session = self.session.as_ref().unwrap();
-        let groups: BTreeMap<_, _> = fp
-            .group_choices
-            .iter()
-            .map(|(g, n)| (g.as_str(), n.as_str()))
-            .collect();
+        self.last_topology = fp.cloned();
         self.watch_routes.clear();
-        for (id, base) in &session.baselines {
-            let mut leaf = if fp.mode.eq_ignore_ascii_case("direct") {
-                "DIRECT"
-            } else if fp.mode.eq_ignore_ascii_case("global") {
-                "GLOBAL"
-            } else if let Some(group) = base.proxy_chain.get(1..).and_then(|groups| groups.last()) {
-                group.as_str()
-            } else {
+        self.watch.route_review.clear();
+        let Some(fp) = fp else { return };
+        if fp.tun_device.is_none() {
+            if self.watch.pending != Some(TUN_UNVERIFIED) {
+                self.request_watch_review(TUN_UNVERIFIED, Duration::from_secs(5));
+                self.bump_snapshot();
+            }
+            return;
+        }
+        if !self.report_stale
+            && self.watch.pending.is_none()
+            && self
+                .last_report
+                .as_ref()
+                .zip(self.watch.controller.as_ref())
+                .is_some_and(|(report, c)| !self.watch_config_current(report, c))
+        {
+            self.request_watch_review(RECHECK_EXIT, Duration::ZERO);
+            self.bump_snapshot();
+        }
+        let session = self.session.as_ref().unwrap();
+        for target in &self.targets {
+            let Some(base) = session.baselines.get(&target.id) else {
                 continue;
             };
-            let mut chain = std::collections::BTreeSet::new();
-            while let Some(next) = groups.get(leaf) {
-                if !chain.insert(leaf) {
-                    leaf = "";
-                    break;
-                }
-                leaf = next;
-            }
-            if !chain.is_empty() || leaf.eq_ignore_ascii_case("DIRECT") {
-                self.watch_routes.insert(id.clone(), leaf.to_owned());
-            } else {
-                self.watch_routes.insert(id.clone(), String::new());
+            if let Some(leaf) = watch_selection(target, base, fp) {
+                self.watch_routes.insert(target.id.clone(), leaf);
+            } else if base.proxy_chain.windows(2).any(|hop| {
+                !fp.group_choices
+                    .iter()
+                    .any(|(group, choice)| group == &hop[1] && choice == &hop[0])
+            }) {
+                // A choice changed, but its effect on this application is unknown.
+                self.watch.route_review.insert(target.id.clone());
             }
         }
+    }
+
+    fn watch_config_current(&self, report: &ScanReport, controller: &ClashDiscovery) -> bool {
+        self.last_topology.as_ref().is_none_or(|fp| {
+            fp.mihomo_pid == controller.mihomo_pid
+                && fp.tun_device.is_some()
+                && fp.tun_device == report.tun_device
+                && report.rules_fingerprint == Some(fp.rules_fingerprint)
+                && report
+                    .clash_mode
+                    .as_deref()
+                    .is_some_and(|mode| mode.eq_ignore_ascii_case(&fp.mode))
+        })
     }
 
     pub(super) fn apply_watch_scan(&mut self) {
@@ -785,32 +984,53 @@ impl GuardEngine {
         self.history.rechecking = false;
         let session = self.session.as_ref().unwrap();
         let report = self.last_report.as_ref().unwrap();
-        let Some(controller) = report.controller.as_ref().filter(|c| {
-            same_controller_instance(c, c)
-                && report.clash_up
-                && report.tun_verified
-                && report.connections_readable
-        }) else {
-            self.watch_unavailable();
+        self.watch.update_warnings(report);
+        let controller = report
+            .controller
+            .as_ref()
+            .filter(|c| same_controller_instance(c, c));
+        let superseded = self
+            .watch
+            .replacement
+            .as_ref()
+            .is_some_and(|new| controller.is_none_or(|c| !same_controller_instance(new, c)));
+        let Some(controller) = controller.filter(|_| report.clash_up && !superseded) else {
+            let reason = if superseded || report.controller.is_some() {
+                INSTANCE_CHANGED
+            } else {
+                RECHECK_EXIT
+            };
+            self.request_watch_review(reason, Duration::from_secs(5));
             return;
         };
-        if self.conn_failed_probe == Some(report.epoch.probe_id) && self.history.failed() {
-            return;
-        }
-        self.history.readable(at);
-        self.connection_evidence_failed = false;
-        self.degraded_targets.clear();
-        self.watch_unverified.clear();
-        let intact = report.rules_fingerprint.is_some()
-            && report.rules_fingerprint == session.locked_rules_fingerprint
-            && report.clash_mode == session.locked_mode;
-        if report
+        let config = report_config(report);
+        let system_blocked = report
             .shared_checks
             .iter()
-            .any(|c| c.blocking && c.status == crate::models::CheckStatus::Fail)
+            .any(|c| c.blocking && c.status == crate::models::CheckStatus::Fail);
+        let trusted = report.tun_verified
+            && report.tun_device.is_some()
+            && report.connections_readable
+            && config.is_some()
+            && !system_blocked
+            && self.watch_config_current(report, controller);
+        if trusted {
+            self.watch.controller = Some(controller.clone());
+            self.watch.replacement = None;
+            self.watch.pending = None;
+        } else if !self
+            .watch
+            .controller
+            .as_ref()
+            .is_some_and(|old| same_controller_instance(old, controller))
         {
-            self.degraded_targets.push("系统接管状态异常".into());
+            self.request_watch_review(RECHECK_EXIT, Duration::from_secs(5));
+            return;
         }
+        self.connection_evidence_failed = self.history.failed();
+        self.watch.ambiguous = None;
+        self.degraded_targets.clear();
+        self.watch_unverified.clear();
         for target in &self.targets {
             let Some(base) = session.baselines.get(&target.id) else {
                 continue;
@@ -821,140 +1041,189 @@ impl GuardEngine {
                 continue;
             };
             let mut s = watch_sample(target, base, controller, &obs.live_connections);
-            let expected = &base.proxy_chain[0];
-            let selected = self.watch_routes.get(&target.id);
-            let current = selected.filter(|v| !v.is_empty()).or_else(|| {
-                if obs.baseline_chain_intact {
-                    Some(expected)
-                } else if obs.live_connections.is_empty() {
-                    obs.proxy_chain.first()
-                } else {
-                    None
-                }
-            });
-            s.selection_confirmed = selected == Some(expected) || obs.baseline_chain_intact;
-            if let Some(leaf) = current.filter(|v| *v != expected) {
-                s.predicted = Some(leaf.clone());
+            if s.uncertain {
+                self.watch.ambiguous = Some(format!(
+                    "{} 专属域名出现异常连接，所属应用待核实",
+                    target.short_name
+                ));
             }
-            s.uncertain |= !intact
-                || selected.is_some_and(|v| v.is_empty())
-                || (current.is_none() && !s.business_ok && s.bad.is_empty())
-                || (obs.direct_detected && s.bad.is_empty());
-            if base.evidence == EvidenceGrade::A {
-                if obs.evidence == EvidenceGrade::A
-                    && obs.proxy_chain.first() == Some(expected)
-                    && !obs.probe_chain_mismatch
-                {
-                    if let Some(ip) = &obs.raw_ip {
-                        if Some(ip) == base.raw_ip.as_ref() {
-                            s.ip_ok = true;
-                        } else if matches!(
-                            obs.ip_confirmation,
-                            IpConfirmation::Confirmed | IpConfirmation::Unstable
-                        ) {
-                            s.ip_bad =
-                                Some(format!("{} ({})", mask_ip(ip), short_ip_fingerprint(ip)));
-                        }
-                    }
+            add_scan_ip(&mut s, base, obs);
+            let expected = &base.proxy_chain[0];
+            let actual_ok = if base.evidence == EvidenceGrade::A {
+                s.ip_ok
+            } else {
+                s.business_ok
+            };
+            if trusted
+                && actual_ok
+                && !s.uncertain
+                && s.bad.is_empty()
+                && !obs.direct_detected
+                && !obs.probe_chain_mismatch
+            {
+                if let Some(config) = &config {
+                    self.watch
+                        .verified
+                        .insert(target.id.clone(), config.clone());
+                    self.watch.route_review.remove(&target.id);
                 }
-                s.ip_unknown = !s.ip_ok && s.ip_bad.is_none();
+            }
+            let intact = trusted && self.watch.verified.get(&target.id) == config.as_ref();
+            let selected = self.watch_routes.get(&target.id);
+            s.selection_confirmed = intact
+                && (selected == Some(expected)
+                    || (selected.is_none() && obs.baseline_chain_intact));
+            s.uncertain |= !intact
+                || self.watch.route_review.contains(&target.id)
+                || (obs.direct_detected && s.bad.is_empty())
+                || obs.probe_chain_mismatch
+                || (!actual_ok
+                    && s.bad.is_empty()
+                    && selected.is_none()
+                    && !obs.baseline_chain_intact);
+            if !s.uncertain && !s.ip_unknown {
+                s.predicted = selected.filter(|leaf| *leaf != expected).cloned();
             }
             if s.uncertain || s.ip_unknown {
                 self.degraded_targets.push(target.name.clone());
                 self.watch_unverified.insert(target.id.clone());
             }
-            s.uncertain |= report
-                .shared_checks
-                .iter()
-                .any(|c| c.blocking && c.status == crate::models::CheckStatus::Fail);
-            // Do not let old connection samples replace newer live evidence.
-            if self.live_incidents.contains_key(&target.id) {
+            if self.live_incidents.contains_key(&target.id) || self.history.failed() {
                 self.history
-                    .prior_evidence(s, obs.sampled_at.timestamp_millis());
-                continue;
+                    .merge_independent(s, obs.sampled_at.timestamp_millis());
+            } else {
+                self.history.observe(s, at);
             }
-            self.history.observe(s, at);
         }
-        self.sync_watch_state();
+        if !trusted {
+            let reason = if !report.tun_verified || report.tun_device.is_none() {
+                TUN_UNVERIFIED
+            } else if report.shared_checks.iter().any(|c| {
+                c.number == 5 && c.blocking && c.status == crate::models::CheckStatus::Fail
+            }) {
+                "纯 IP 流量发现直连风险，已停止外部探测，正在复核"
+            } else if system_blocked {
+                "系统接管状态异常，正在重新核验"
+            } else {
+                RECHECK_EXIT
+            };
+            self.request_watch_review(reason, Duration::from_secs(5));
+        } else {
+            self.sync_watch_state();
+        }
     }
 
     fn observe_watch_connections(&mut self, c: &ClashDiscovery, conns: &[MihomoConnection]) {
         let (Some(session), Some(report)) = (&self.session, &self.last_report) else {
             return;
         };
-        if !report
-            .controller
-            .as_ref()
-            .is_some_and(|old| same_controller_instance(old, c))
-        {
-            self.watch_unavailable();
-            return;
-        }
-        let at = now();
         let before = (
             self.history.revision(),
             self.history.failed(),
             self.session_state,
+            self.watch.pending,
+            self.watch.ambiguous.clone(),
+            self.degraded_targets.len(),
         );
-        let controller_alive = report.clash_up
-            && report.tun_verified
-            && self
-                .last_topology
-                .as_ref()
-                .is_none_or(|fp| fp.tun_device.is_some() && fp.mihomo_pid == c.mihomo_pid);
-        let valid = controller_alive && !self.is_report_expired();
-        if controller_alive {
-            self.history.readable(at);
-            self.connection_evidence_failed = false;
-        }
-        let intact = valid
-            && !self.report_stale
-            && !self.observing_topology()
-            && report.rules_fingerprint.is_some()
-            && report.rules_fingerprint == session.locked_rules_fingerprint
-            && report.clash_mode == session.locked_mode;
-        for target in &self.targets {
-            let Some(base) = session.baselines.get(&target.id) else {
-                continue;
-            };
-            let evidence = crate::probe::watch_connection_evidence(target, conns);
-            let mut s = watch_sample(target, base, c, &evidence);
-            let expected = &base.proxy_chain[0];
-            s.uncertain |= !intact
-                || self.confirming_targets.contains(&target.id)
-                || self.watch_unverified.contains(&target.id)
-                || report
-                    .shared_checks
-                    .iter()
-                    .any(|c| c.blocking && c.status == crate::models::CheckStatus::Fail);
-            if let Some(leaf) = self.watch_routes.get(&target.id) {
-                s.selection_confirmed = leaf == expected;
-                if leaf.is_empty() {
-                    s.uncertain = true;
-                } else if leaf != expected {
-                    s.predicted = Some(leaf.clone());
+        let at = now();
+        self.history.readable(at);
+        self.connection_evidence_failed = false;
+        if !self
+            .watch
+            .controller
+            .as_ref()
+            .is_some_and(|old| same_controller_instance(old, c))
+        {
+            self.watch.replacement = same_controller_instance(c, c).then(|| c.clone());
+            self.request_watch_review(INSTANCE_CHANGED, Duration::ZERO);
+        } else {
+            // If discovery returned to the original instance, a fresh matching
+            // report may bind it again. Never pin a transient replacement forever.
+            self.watch.replacement = None;
+            let config = report_config(report);
+            let valid = self.watch.pending.is_none()
+                && !self.report_stale
+                && !self.is_report_expired()
+                && !self.observing_topology()
+                && report.tun_verified
+                && report.connections_readable
+                && self.watch_config_current(report, c)
+                && config.is_some();
+            self.watch.ambiguous = None;
+            for target in &self.targets {
+                let Some(base) = session.baselines.get(&target.id) else {
+                    continue;
+                };
+                let evidence = crate::probe::watch_connection_evidence(target, conns);
+                let mut s = watch_sample(target, base, c, &evidence);
+                let expected = &base.proxy_chain[0];
+                if s.uncertain {
+                    self.watch.ambiguous = Some(format!(
+                        "{} 专属域名出现异常连接，所属应用待核实",
+                        target.short_name
+                    ));
                 }
-            } else if let Some(obs) = report.observations.get(&target.id) {
-                s.selection_confirmed = obs.baseline_chain_intact && intact;
-                if obs.live_connections.is_empty() && !obs.baseline_chain_intact {
-                    s.predicted = obs.proxy_chain.first().filter(|v| *v != expected).cloned();
+                // A node-only target may have been idle throughout the full
+                // check. Its next attributed request can verify the new config.
+                // An IP baseline always needs its own full trace as well.
+                if valid
+                    && base.evidence == EvidenceGrade::B
+                    && s.business_ok
+                    && s.bad.is_empty()
+                    && !s.uncertain
+                    && report
+                        .observations
+                        .get(&target.id)
+                        .is_some_and(|o| !o.direct_detected && !o.probe_chain_mismatch)
+                {
+                    if let Some(config) = &config {
+                        self.watch
+                            .verified
+                            .insert(target.id.clone(), config.clone());
+                    }
+                    self.watch.route_review.remove(&target.id);
+                    if self.watch_unverified.remove(&target.id) {
+                        self.degraded_targets.retain(|name| name != &target.name);
+                    }
                 }
+                if self.watch.route_review.contains(&target.id) && self.watch.ambiguous.is_none() {
+                    self.watch.ambiguous = Some(format!(
+                        "{} 预计路由待核实，等待实际出口证据",
+                        target.short_name
+                    ));
+                }
+                s.uncertain |= !valid
+                    || self.watch.route_review.contains(&target.id)
+                    || self.watch.verified.get(&target.id) != config.as_ref()
+                    || self.confirming_targets.contains(&target.id)
+                    || self.watch_unverified.contains(&target.id);
+                if !s.uncertain {
+                    if let Some(leaf) = self.watch_routes.get(&target.id) {
+                        s.selection_confirmed = leaf == expected;
+                        s.predicted = (leaf != expected).then(|| leaf.clone());
+                    } else {
+                        s.selection_confirmed = report
+                            .observations
+                            .get(&target.id)
+                            .is_some_and(|o| o.baseline_chain_intact);
+                    }
+                }
+                if !s.bad.is_empty() || s.predicted.is_some() {
+                    let observed = self.active_probe.as_ref().unwrap_or(&report.epoch).probe_id;
+                    self.live_incidents.insert(target.id.clone(), observed);
+                }
+                self.history.observe(s, at);
             }
-            if !s.bad.is_empty() || s.predicted.is_some() {
-                let observed = self.active_probe.as_ref().unwrap_or(&report.epoch).probe_id;
-                self.live_incidents.insert(target.id.clone(), observed);
-            }
-            self.history.observe(s, at);
+            self.sync_watch_state();
         }
-        if !controller_alive {
-            self.watch_unavailable();
-        }
-        self.sync_watch_state();
         if before
             != (
                 self.history.revision(),
                 self.history.failed(),
                 self.session_state,
+                self.watch.pending,
+                self.watch.ambiguous.clone(),
+                self.degraded_targets.len(),
             )
         {
             self.bump_snapshot();

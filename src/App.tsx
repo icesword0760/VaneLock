@@ -250,22 +250,51 @@ function observedDuration(ms: number) {
 }
 
 function cleanSegmentDetail(detail: string) {
-  return detail.replace(/^\s*·\s*/, "").trim();
+  return detail.replace(/\s*[、·](?:\s*[、·])+\s*/g, " · ")
+    .replace(/^[\s、·]+|[\s、·]+$/g, "").trim();
+}
+
+function historyDisplayRecord(record: HistoryRecord): HistoryRecord {
+  if (record.targetId !== "__controller") return record;
+  // Legacy health records cannot establish whether the interface was actually offline.
+  const legacyText = (text: string) => text
+    .replace(/监测能力(?:失效)?/g, "监测状态")
+    .replace(/无法核验出口/g, "出口待复核");
+  return {
+    ...record,
+    targetNameSnapshot: "Clash 状态",
+    expectedSnapshot: legacyText(record.expectedSnapshot),
+    actualFirst: legacyText(record.actualFirst),
+    actualLatest: legacyText(record.actualLatest),
+    evidence: legacyText(record.evidence),
+    reason: legacyText(record.reason),
+    segments: record.segments.map(part => ({
+      ...part,
+      actual: legacyText(part.actual),
+      evidence: legacyText(part.evidence),
+      detail: cleanSegmentDetail(legacyText(part.detail)),
+    })),
+  };
 }
 
 function formatHistoryTimeline(r: HistoryRecord, day: string) {
   const start = recordTime(r.startedAt, day);
-  if (r.endedAt === null) {
-    return r.observedMs >= 1000
-      ? `${start} 发现 · 进行中（已持续 ${observedDuration(r.observedMs)}）`
-      : `${start} 发现 · 进行中`;
-  }
-  const end = recordTime(r.endedAt, day);
-  const endLabel = r.state === "recovered" ? "确认恢复" : "结束";
-  if (r.observedMs < 1000) {
-    return `${start} 发现（瞬时命中 ${r.observations} 次）· ${end} ${endLabel}`;
-  }
-  return `${start} 发现 · 持续 ${observedDuration(r.observedMs)} · ${end} ${endLabel}`;
+  const observation = r.observedMs > 0
+    ? `累计观测异常 ${observedDuration(r.observedMs)}`
+    : `命中 ${r.observations} 次`;
+  const stateLabel = {
+    active: "异常仍在观测中",
+    recovering: "异常已暂停，正在确认恢复",
+    idle_unconfirmed: "异常连接已结束，等待新流量验证",
+    interrupted: "监测已中断，恢复未确认",
+    recovered: "确认恢复",
+  }[r.state];
+  const end = r.endedAt === null ? "" : `${recordTime(r.endedAt, day)} `;
+  return `${start} 发现 · ${observation} · ${end}${stateLabel}`;
+}
+
+function isForegroundScan(snapshot: AppSnapshot | null) {
+  return snapshot?.probeState === "scanning" && !snapshot.backgroundScan;
 }
 
 function HistoryDetails({ record, day }: { record: HistoryRecord; day: string }) {
@@ -296,7 +325,7 @@ function HistoryDetails({ record, day }: { record: HistoryRecord; day: string })
 function historyExitLabel(record: HistoryRecord) {
   if (record.targetId === "__controller") return "监测状态";
   if (record.evidence === "预计路由变化") return "预计出口";
-  if (record.evidence === "探针 IP 偏离") return "探针出口";
+  if (record.evidence === "探针 IP 偏离" || record.evidence === "出口 IP 不稳定") return "探针出口";
   return record.segments.length > 1 ? "最近出口" : "实际出口";
 }
 
@@ -330,7 +359,7 @@ const HistoryPanel = memo(function HistoryPanel({ revision, unread, acceptSnapsh
     void invoke<HistoryRecord[]>("history_list").then((list) => {
       if (disposed) return;
       setError("");
-      setRecords(list);
+      setRecords(list.map(historyDisplayRecord));
       setFilter(old => old && !list.some(r => r.targetId === old) ? "" : old);
     }).catch(e => {
       if (!disposed) setError(String(e));
@@ -732,6 +761,7 @@ export default function App() {
 
   const isLocked = Boolean(snap?.session);
   const isScanning = snap?.probeState === "scanning";
+  const foregroundScanning = isForegroundScan(snap);
   const report = snap?.lastReport ?? null;
 
   const activeTargets = useMemo(() => {
@@ -1289,7 +1319,7 @@ export default function App() {
     pillTxt = "曾有出口偏离 · 待确认";
     guideCls = "gc-amber";
     guideText = "保护仍在运行且当前出口已回到基线；核对下方异常记录后，点「已知晓，恢复绿灯」即可收起提醒（不会解锁或重装防火墙）。";
-  } else if (isScanning) {
+  } else if (foregroundScanning) {
     dialCls = "dial-scanning";
     arcStroke = "#e55b0c";
     dashOffset = C * 0.35;
@@ -1394,7 +1424,7 @@ export default function App() {
     }
   }
 
-  if (routeUnconfirmed && !directHit && !isScanning && !snap.reportStale && !snap.reportExpired && (snap.sessionState === "locked_with_warnings" || snap.sessionState === "unlocked")) {
+  if (routeUnconfirmed && !directHit && !foregroundScanning && !snap.reportStale && !snap.reportExpired && (snap.sessionState === "locked_with_warnings" || snap.sessionState === "unlocked")) {
     pillCls = "sp-amber";
     pillIcon = "alertTriangle";
     arcStroke = "#d99007";
@@ -1408,7 +1438,7 @@ export default function App() {
     leftStatusTxt = "路由待确认";
   }
   // An IP sample from a later report never upgrades the user-approved baseline.
-  if (ipDegradedToNode && !directHit && !isScanning && !snap.reportStale && !snap.reportExpired && (pillCls === "sp-green" || snap.sessionState === "locked_with_warnings" || (snap.sessionState === "unlocked" && canLock))) {
+  if (ipDegradedToNode && !directHit && !foregroundScanning && !snap.reportStale && !snap.reportExpired && (pillCls === "sp-green" || snap.sessionState === "locked_with_warnings" || (snap.sessionState === "unlocked" && canLock))) {
     dialCls = "dial-locked-warn";
     arcStroke = "#d99007";
     pillCls = "sp-amber";
@@ -2106,7 +2136,7 @@ export default function App() {
                 <circle className="ring-track" cx="132" cy="132" r="114" />
                 <g className="dial-arc-wrap">
                   <circle
-                    key={isScanning ? "scan" : "idle"}
+                    key={foregroundScanning ? "scan" : "idle"}
                     className="ring-arc"
                     cx="132"
                     cy="132"
@@ -2125,9 +2155,9 @@ export default function App() {
               </span>
               <div className="dial-ip" title={centerMain}>{centerMain}</div>
               <div className="dial-sub" title={centerSub}>{centerSub}</div>
-              <span className={`dial-cta ${isScanning ? "cta-scan" : ""}`}>
+              <span className={`dial-cta ${foregroundScanning ? "cta-scan" : ""}`}>
                 {!isScanning && <Icon name="search" size={12.5} />}
-                <span>{isScanning ? "扫描中…" : "点击重新检测"}</span>
+                <span>{isScanning ? (snap.backgroundScan ? "后台复检中…" : "扫描中…") : "点击重新检测"}</span>
               </span>
             </button>
 
@@ -2310,7 +2340,7 @@ export default function App() {
               <section className="drift-action-card" aria-label="当前出口变化">
                 {snap.drifted.map((d, index) => (
                   <div className="drift-action-item" key={d.targetId + "-" + index}>
-                    <strong>{d.targetName}{d.kind === "direct" && " · DIRECT 直连"}</strong>
+                    <strong>{d.targetName}{d.kind === "direct" ? " · DIRECT 直连" : d.kind === "unstable_ip" ? " · 出口 IP 不稳定" : ""}</strong>
                     <div className="drift-route"><span>基准 {d.expectedDisplay}</span><Icon name="arrowRight" size={12} /><span>观测 {d.actualDisplay}</span></div>
                     <p>{d.reason}</p>
                   </div>
@@ -2327,7 +2357,7 @@ export default function App() {
                 <h2><Icon name="alertOctagon" size={15} />出口变化需要处理</h2>
                 {snap.drifted.map((drift) => (
                   <div className="drift-action-item" key={`${drift.targetId}-${drift.process}-${drift.host}-${drift.kind}-${drift.firstSeenAt}-${drift.actualDisplay}`}>
-                    <strong>{drift.targetName}{drift.kind === "direct" ? " 命中 DIRECT 直连" : drift.kind === "probe_ip" || drift.kind === "unstable_ip" ? " 探针出口发生变化" : " 使用了其他节点"}</strong>
+                    <strong>{drift.targetName}{drift.kind === "direct" ? " 命中 DIRECT 直连" : drift.kind === "unstable_ip" ? " 出口 IP 不稳定" : drift.kind === "probe_ip" ? " 探针出口发生变化" : " 使用了其他节点"}</strong>
                     <div className="drift-route"><span>原来 {drift.expectedDisplay}</span><Icon name="arrowRight" size={12} /><span>现在 {drift.actualDisplay}</span></div>
                     <p>{drift.reason}</p>
                     <p>进程：{drift.process || "未知"} · 目标：{drift.host || "未知"}</p>
@@ -2357,7 +2387,7 @@ export default function App() {
                   <h2><Icon name="alertTriangle" size={15} />刚才抓到过出口偏离（现已恢复 · 监控未中断）</h2>
                   {(snap.lastDriftIncidents ?? []).map((drift) => (
                     <div className="drift-action-item" key={`${drift.targetId}-${drift.process}-${drift.host}-${drift.kind}-${drift.firstSeenAt}-${drift.actualDisplay}`}>
-                      <strong>{drift.targetName}{drift.kind === "direct" ? " 曾命中 DIRECT 直连" : drift.kind === "probe_ip" || drift.kind === "unstable_ip" ? " 探针出口曾发生变化" : " 曾使用了其他节点"}</strong>
+                      <strong>{drift.targetName}{drift.kind === "direct" ? " 曾命中 DIRECT 直连" : drift.kind === "unstable_ip" ? " 曾出现出口 IP 不稳定" : drift.kind === "probe_ip" ? " 探针出口曾发生变化" : " 曾使用了其他节点"}</strong>
                       <div className="drift-route"><span>基线 {drift.expectedDisplay}</span><Icon name="arrowRight" size={12} /><span>曾偏离至 {drift.actualDisplay}</span></div>
                       <p>{drift.reason}</p>
                       <p>进程：{drift.process || "未知"} · 目标：{drift.host || "未知"}</p>

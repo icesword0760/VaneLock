@@ -36,7 +36,8 @@ pub struct PrefsStateBackup {
 #[derive(Clone)]
 pub struct GuardEngine {
     history: History,
-    conn_failed_probe: Option<u64>,
+    watch: drift::WatchVerification,
+    background_scan: bool,
     watch_unverified: std::collections::BTreeSet<String>,
     watch_routes: BTreeMap<String, String>,
     last_topology: Option<crate::clash::LocalTopologyFingerprint>,
@@ -120,7 +121,8 @@ impl GuardEngine {
         };
         Self {
             history: History::default(),
-            conn_failed_probe: None,
+            watch: Default::default(),
+            background_scan: false,
             watch_unverified: Default::default(),
             watch_routes: BTreeMap::new(),
             last_topology: None,
@@ -183,6 +185,7 @@ impl GuardEngine {
                 self.history = history;
                 self.session = session;
                 if self.session.is_some() {
+                    self.initialize_watch();
                     self.session_state = SessionState::EvidenceInsufficient;
                     self.report_stale = true;
                     self.settle_until = Some(Instant::now());
@@ -197,6 +200,7 @@ impl GuardEngine {
         if self.watch_only() {
             self.history
                 .start(self.session.as_ref().unwrap(), &self.targets);
+            self.initialize_watch();
         }
     }
 
@@ -248,13 +252,19 @@ impl GuardEngine {
             return (status, message);
         }
         if self.history.failed()
+            || self.watch.pending.is_some()
+            || self.watch.ambiguous.is_some()
             || self.report_stale
             || self.is_report_expired()
             || !self.confirming_targets.is_empty()
             || !self.degraded_targets.is_empty() && status == "normal"
         {
             let note = if self.history.failed() {
-                "控制器或连接列表不可用，暂时无法核验出口"
+                "实时连接列表暂不可读，正在重试"
+            } else if let Some(reason) = self.watch.pending {
+                reason
+            } else if let Some(ambiguous) = self.watch.ambiguous.as_deref() {
+                ambiguous
             } else if !self.confirming_targets.is_empty() {
                 "正在复核探针 IP"
             } else {
@@ -567,6 +577,7 @@ impl GuardEngine {
 
     pub fn begin_scan(&mut self) -> ProbeEpoch {
         self.confirming_targets.clear();
+        self.background_scan = false;
         self.probe_state = ProbeState::Scanning;
         let probe_id = self.next_probe_id;
         self.next_probe_id += 1;
@@ -585,10 +596,31 @@ impl GuardEngine {
         epoch
     }
 
+    pub fn mark_background_scan(&mut self) {
+        self.background_scan = self.is_locked() && self.active_probe.is_some();
+    }
+
+    pub fn active_scan_epoch(&self) -> Option<&ProbeEpoch> {
+        self.active_probe.as_ref()
+    }
+
+    pub fn abort_scan(&mut self, epoch: &ProbeEpoch) {
+        if self.active_probe.as_ref() != Some(epoch) {
+            return;
+        }
+        self.cancel_active_scan(true);
+        if self.is_locked() {
+            self.settle_until = Some(Instant::now() + Duration::from_secs(5));
+            self.recompute_session_state();
+        }
+        self.bump_snapshot();
+    }
+
     pub fn bump_network_generation(&mut self) {
         if self.watch_only() {
             self.history.gap();
             self.watch_routes.clear();
+            self.watch.route_review.clear();
             self.last_topology = None;
         }
         self.network_generation += 1;
@@ -1167,6 +1199,7 @@ impl GuardEngine {
 
     fn reset_session(&mut self) {
         self.history.stop();
+        self.watch = Default::default();
         self.watch_unverified.clear();
         self.watch_routes.clear();
         self.last_topology = None;
@@ -1235,6 +1268,7 @@ impl GuardEngine {
             .last_report
             .as_ref()
             .and_then(|r| r.controller.as_ref())
+            .or(self.watch.controller.as_ref())
             .map(|ctrl| match &ctrl.endpoint {
                 crate::clash::ClashEndpoint::LoopbackHttp { addr, .. } => addr.to_string(),
                 #[cfg(unix)]
@@ -1256,6 +1290,7 @@ impl GuardEngine {
             }
         }
         AppSnapshot {
+            background_scan: self.background_scan && self.active_probe.is_some(),
             watch_status:watch_status.into(),watch_message,controller_address,
             watch_rechecking:self.history.rechecking,history_revision:self.history.revision(),
             unread_count:self.history.unread(),history_error:self.history.error(),

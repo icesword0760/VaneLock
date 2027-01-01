@@ -467,7 +467,7 @@ fn t08_t11_mixed_connections_recheck_id_and_count_only_verified_disappearance() 
 }
 
 #[test]
-fn ambiguous_connections_alert_only_while_standard_closes_actionable_drift() {
+fn ambiguous_connections_need_review_while_standard_closes_actionable_drift() {
     let c = controller();
     for (level, proc) in [
         (LockLevel::Standard, "Chrome"),
@@ -479,7 +479,9 @@ fn ambiguous_connections_alert_only_while_standard_closes_actionable_drift() {
         assert!(eng
             .observe_connections(&c, &[connection("id", proc, "DIRECT")])
             .is_empty());
-        assert_eq!(eng.session_state(), SessionState::TrippedDrift);
+        assert_eq!(eng.session_state(), SessionState::EvidenceInsufficient);
+        assert!(eng.snapshot().drifted.is_empty());
+        assert!(eng.snapshot().last_drift_incidents.is_empty());
     }
 
     // Standard mode now closes confirmed actionable drifted connections via Clash API
@@ -918,23 +920,26 @@ fn v041_hardcore_short_lived_drift_latches_until_confirmed_while_standard_auto_r
             sniff_host: String::new(),
             destination_ip: String::new(),
             destination_port: "443".into(),
-            process: "cli-helper".into(),
-            process_path: "/usr/local/bin/cli-helper".into(),
+            process: "Claude Helper".into(),
+            process_path: String::new(),
             dns_mode: String::new(),
+            inbound_type: "Tun".into(),
         },
     };
     let _ = eng.observe_connections(&ctrl, &[short_lived]);
     assert_eq!(eng.session_state(), SessionState::TrippedDrift);
     assert!(eng.snapshot().session.unwrap().manual_recovery_required);
 
-    // Next full scan runs AFTER cli-helper exited (only baseline "A" remains).
+    // Next full scan runs AFTER the attributed helper exited (only baseline "A" remains).
     scan(&mut eng, "A");
     let snap = eng.snapshot();
     assert_eq!(snap.session_state, SessionState::AwaitingManualRecover);
     assert!(snap.drifted.is_empty());
     assert_eq!(snap.last_drift_incidents.len(), 1);
     assert_eq!(snap.last_drift_incidents[0].actual_display, "exit-other");
-    assert!(snap.last_drift_incidents[0].reason.contains("cli-helper"));
+    assert!(snap.last_drift_incidents[0]
+        .reason
+        .contains("Claude Helper"));
 
     // User reviews and explicitly confirms -> returns to LockedGreen & clears history.
     eng.confirm_manual_recover().unwrap();
@@ -1605,14 +1610,7 @@ fn watch_anticipated_route_and_sticky_connections_are_different() {
         .proxy_chain
         .push("Group".into());
     eng.lock(false, None).unwrap();
-    let mut fp = crate::clash::LocalTopologyFingerprint {
-        mihomo_pid: Some(42),
-        configs_fingerprint: 0,
-        mode: "rule".into(),
-        group_choices: vec![("Group".into(), "B".into())],
-        tun_device: Some("utun4".into()),
-        rules_fingerprint: 1,
-    };
+    let mut fp = watch_topology("Group", "B");
     eng.observe_watch_topology(Some(&fp));
     eng.observe_connections(&controller(), &[]);
     assert!(eng
@@ -1624,7 +1622,7 @@ fn watch_anticipated_route_and_sticky_connections_are_different() {
         serde_json::to_value(eng.history_list()).unwrap()[0]["connectionCount"],
         0
     );
-    fp.group_choices[0].1 = "A".into();
+    fp = watch_topology("Group", "A");
     eng.observe_watch_topology(Some(&fp));
     eng.observe_connections(
         &controller(),
@@ -1642,7 +1640,7 @@ fn watch_anticipated_route_and_sticky_connections_are_different() {
 }
 
 #[test]
-fn watch_shared_domain_attribution_is_explicit_and_not_actionable() {
+fn watch_shared_domain_without_attribution_is_excluded() {
     let mut conn = connection("unknown", "", "DIRECT");
     conn.metadata.host = "example.googleapis.com".into();
     let target = default_targets()
@@ -1650,8 +1648,7 @@ fn watch_shared_domain_attribution_is_explicit_and_not_actionable() {
         .find(|t| t.id == "antigravity")
         .unwrap();
     let evidence = crate::probe::watch_connection_evidence(&target, &[conn]);
-    assert_eq!(evidence.len(), 1);
-    assert!(!evidence[0].actionable);
+    assert!(evidence.is_empty());
 }
 
 #[test]
@@ -1764,8 +1761,15 @@ fn watch_unattributed_direct_does_not_consume_confirmed_upgrade() {
     let mut eng = watch_engine();
     eng.lock(false, None).unwrap();
     eng.observe_connections(&controller(), &[connection("uncertain", "", "DIRECT")]);
-    assert_eq!(eng.snapshot().watch_status, "active");
-    assert!(!eng.history.take_notice(now() + 2000).unwrap().direct);
+    assert_eq!(eng.snapshot().watch_status, "unavailable");
+    assert!(eng
+        .snapshot()
+        .watch_message
+        .unwrap()
+        .contains("所属应用待核实"));
+    assert!(eng.snapshot().drifted.is_empty());
+    assert!(eng.history_list().is_empty());
+    assert!(eng.history.take_notice(now() + 2000).is_none());
     eng.observe_connections(
         &controller(),
         &[connection("confirmed", "Claude", "DIRECT")],
@@ -1849,4 +1853,402 @@ fn watch_expired_report_does_not_fabricate_controller_unavailable() {
         "live /connections read with expired scan report must not mark controller unavailable"
     );
     assert!(eng.history_list().is_empty());
+}
+
+#[test]
+fn watch_failed_check_never_fabricates_outage_or_forgets_live_identity() {
+    for up in [false, true] {
+        let mut eng = watch_engine();
+        eng.lock(false, None).unwrap();
+        let ep = eng.begin_scan();
+        eng.apply_scan_report(make_report(ep, up, false, 1, 0, vec![]), Ok(vec![]));
+        for _ in 0..40 {
+            eng.observe_connections(&controller(), &[]);
+            assert!(!eng.history.failed());
+        }
+        assert!(eng.history_list().is_empty());
+        assert_eq!(eng.snapshot().watch_status, "unavailable");
+        assert!(eng.settle_until.is_some());
+        eng.observe_connections(&controller(), &[connection("hit", "Claude", "DIRECT")]);
+        assert_eq!(eng.snapshot().watch_status, "direct");
+    }
+}
+
+#[test]
+fn watch_readable_replacement_is_rechecked_and_never_treated_as_offline() {
+    for change in 0..4 {
+        let mut eng = watch_engine();
+        eng.lock(false, None).unwrap();
+        eng.connection_read_failed(&eng.observation_epoch().unwrap());
+        let mut replacement = controller();
+        match change {
+            0 => replacement.mihomo_pid = Some(100),
+            1 => replacement.mihomo_exe_path = Some("replacement".into()),
+            2 => {
+                replacement.endpoint = crate::clash::ClashEndpoint::LoopbackHttp {
+                    addr: "127.0.0.1:9124".parse().unwrap(),
+                    secret: None,
+                }
+            }
+            _ => replacement.mihomo_pid = None,
+        }
+        for _ in 0..30 {
+            eng.observe_connections(&replacement, &[connection("new", "Claude", "DIRECT")]);
+        }
+        assert!(!eng.history.failed());
+        assert!(eng.history_list().is_empty());
+        assert!(eng
+            .snapshot()
+            .watch_message
+            .unwrap()
+            .contains("Clash 实例变化"));
+        assert!(eng.recheck_due());
+    }
+}
+
+#[test]
+fn watch_shared_background_traffic_never_creates_incidents_or_notifications() {
+    let mut eng = watch_engine();
+    eng.toggle_target("claude").unwrap();
+    eng.toggle_target("antigravity").unwrap();
+    let ep = eng.begin_scan();
+    eng.apply_scan_report(
+        make_report(
+            ep,
+            true,
+            true,
+            0,
+            0,
+            vec![make_obs("antigravity", EvidenceGrade::B, None, &["A"])],
+        ),
+        Ok(vec![]),
+    );
+    eng.lock(false, None).unwrap();
+    for domain in [
+        "googleapis.com",
+        "oauth2.googleapis.com",
+        "aicode.googleapis.com",
+    ] {
+        for process in ["", "Chrome", "mihomo"] {
+            let mut c = connection("shared", process, "DIRECT");
+            c.metadata.host = domain.into();
+            eng.observe_connections(&controller(), &[c]);
+            assert_eq!(eng.session_state(), SessionState::LockedGreen);
+            assert!(eng.history_list().is_empty());
+            assert!(eng.history.take_notice(now() + 2_000).is_none());
+        }
+    }
+    let mut c = connection("owned", "Antigravity Helper", "DIRECT");
+    c.metadata.host = "oauth2.googleapis.com".into();
+    eng.observe_connections(&controller(), &[c]);
+    assert_eq!(eng.snapshot().watch_status, "direct");
+}
+
+#[test]
+fn watch_transient_auxiliary_warning_is_detailed_and_only_repeats_turn_yellow() {
+    use crate::models::{CheckItem, CheckStatus};
+    let mut eng = watch_engine();
+    eng.lock(false, None).unwrap();
+    for (number, yellow) in [
+        (5, false),
+        (11, false),
+        (11, true),
+        (0, false),
+        (11, false),
+        (10, false),
+        (10, true),
+    ] {
+        let ep = eng.begin_scan();
+        let mut report = make_report(
+            ep,
+            true,
+            true,
+            0,
+            usize::from(number != 0),
+            vec![make_obs("claude", EvidenceGrade::B, None, &["A"])],
+        );
+        if number != 0 {
+            let check = CheckItem {
+                number,
+                title: String::new(),
+                status: CheckStatus::Warn,
+                blocking: false,
+                badge: String::new(),
+                detail: "待核验".into(),
+            };
+            if number == 5 {
+                report.shared_checks.push(check);
+            } else {
+                report
+                    .per_target_checks
+                    .insert("claude".into(), vec![check]);
+            }
+        }
+        eng.apply_scan_report(report, Ok(vec![]));
+        assert_eq!(
+            eng.snapshot().last_report.unwrap().warn_issues,
+            usize::from(number != 0)
+        );
+        assert_eq!(
+            eng.session_state(),
+            if yellow {
+                SessionState::LockedWithWarnings
+            } else {
+                SessionState::LockedGreen
+            }
+        );
+    }
+}
+
+#[test]
+fn watch_topology_read_error_is_not_a_connection_failure_or_cancellation() {
+    let mut eng = watch_engine();
+    eng.lock(false, None).unwrap();
+    let ep = eng.begin_scan();
+    eng.observe_watch_topology(None);
+    assert!(!eng.history.failed());
+    assert_eq!(eng.active_probe.as_ref(), Some(&ep));
+    eng.observe_connections(&controller(), &[connection("live", "Claude", "DIRECT")]);
+    assert_eq!(eng.snapshot().watch_status, "direct");
+}
+
+#[test]
+fn watch_reverified_rules_or_mode_can_recover_without_moving_baseline() {
+    for mode in ["rule", "global"] {
+        let mut eng = watch_engine();
+        eng.lock(false, None).unwrap();
+        eng.observe_connections(&controller(), &[connection("bad", "Claude", "B")]);
+        let ep = eng.begin_scan();
+        let mut r = make_report(
+            ep,
+            true,
+            true,
+            0,
+            0,
+            vec![make_obs("claude", EvidenceGrade::B, None, &["A"])],
+        );
+        r.rules_fingerprint = Some(2);
+        r.clash_mode = Some(mode.into());
+        eng.apply_scan_report(r, Ok(vec![]));
+        eng.observe_connections(&controller(), &[connection("new", "Claude", "A")]);
+        assert_eq!(eng.snapshot().watch_status, "recovering");
+        let session = eng.session().unwrap();
+        assert_eq!(session.locked_rules_fingerprint, Some(1));
+        assert_eq!(session.locked_mode.as_deref(), Some("rule"));
+        assert_eq!(session.baselines["claude"].proxy_chain, ["A"]);
+    }
+}
+
+#[test]
+fn watch_failed_live_read_does_not_swallow_scan_direct_evidence() {
+    let mut eng = watch_engine();
+    eng.lock(false, None).unwrap();
+    let ep = eng.begin_scan();
+    eng.connection_read_failed(&eng.observation_epoch().unwrap());
+    eng.apply_scan_report(
+        make_report(
+            ep,
+            true,
+            true,
+            0,
+            0,
+            vec![make_obs("claude", EvidenceGrade::B, None, &["DIRECT"])],
+        ),
+        Ok(vec![]),
+    );
+    assert_eq!(eng.snapshot().watch_status, "direct");
+    assert!(eng.history.failed());
+}
+
+fn watch_topology(rule_group: &str, selected: &str) -> crate::clash::LocalTopologyFingerprint {
+    use crate::clash::{LocalTopologyFingerprint, MihomoRuleEntry, WatchRouteTable};
+    let proxies = serde_json::from_value(serde_json::json!({
+        "A":{"name":"A","type":"fixture"},
+        "B":{"name":"B","type":"fixture"},
+        "Group":{"name":"Group","type":"Selector","all":["A","B"],"now":selected},
+        "Other":{"name":"Other","type":"Selector","all":["A","B"],"now":"A"}
+    }))
+    .unwrap();
+    LocalTopologyFingerprint {
+        mihomo_pid: Some(42),
+        configs_fingerprint: 0,
+        mode: "rule".into(),
+        group_choices: vec![("Group".into(), selected.into())],
+        tun_device: Some("utun4".into()),
+        rules_fingerprint: 1,
+        watch_table: Some(Arc::new(WatchRouteTable {
+            rules: vec![MihomoRuleEntry {
+                rule_type: "Match".into(),
+                payload: String::new(),
+                proxy: rule_group.into(),
+            }]
+            .into(),
+            proxies,
+            dialers: Default::default(),
+        })),
+    }
+}
+
+#[test]
+fn watch_rewritten_rule_dialer_and_ambiguous_hop_do_not_predict() {
+    for variant in 0..5 {
+        let mut eng = watch_engine();
+        let obs = eng
+            .last_report
+            .as_mut()
+            .unwrap()
+            .observations
+            .get_mut("claude")
+            .unwrap();
+        if variant == 1 {
+            obs.proxy_chain.push("non-group".into());
+        }
+        obs.proxy_chain.push("Group".into());
+        eng.lock(false, None).unwrap();
+        let mut fp = watch_topology(if variant == 0 { "Other" } else { "Group" }, "B");
+        if variant == 2 {
+            Arc::get_mut(fp.watch_table.as_mut().unwrap())
+                .unwrap()
+                .dialers
+                .insert("B".into());
+        }
+        if variant == 3 {
+            fp.rules_fingerprint = 2;
+        }
+        if variant == 4 {
+            fp.watch_table = None;
+        }
+        eng.observe_watch_topology(Some(&fp));
+        eng.observe_connections(&controller(), &[]);
+        assert_ne!(eng.snapshot().watch_status, "normal", "variant {variant}");
+        assert!(eng.history_list().is_empty());
+        assert!(eng.history.take_notice(now() + 2_000).is_none());
+        eng.observe_connections(&controller(), &[connection("owned", "Claude", "DIRECT")]);
+        assert_eq!(eng.snapshot().watch_status, "direct");
+    }
+}
+
+#[test]
+fn watch_unstable_ip_survives_read_failure_and_upgrades_only_after_agreement() {
+    use crate::models::{DriftKind, IpConfirmation};
+    let mut eng = watch_engine();
+    eng.set_target_policy("claude", TargetPolicy::StableRegion)
+        .unwrap();
+    let sample = |ip| make_obs("claude", EvidenceGrade::A, Some(ip), &["A"]);
+    let ep = eng.begin_scan();
+    eng.apply_scan_report(
+        make_report(ep, true, true, 0, 0, vec![sample("192.0.2.1")]),
+        Ok(vec![]),
+    );
+    eng.lock(false, None).unwrap();
+    let ep = eng.begin_scan();
+    eng.connection_read_failed(&eng.observation_epoch().unwrap());
+    let mut obs = sample("192.0.2.3");
+    obs.ip_confirmation = IpConfirmation::Unstable {
+        first: "192.0.2.2".parse().unwrap(),
+        second: "192.0.2.3".parse().unwrap(),
+    };
+    eng.apply_scan_report(
+        make_report(ep, true, true, 0, 0, vec![obs.clone()]),
+        Ok(vec![]),
+    );
+    assert_eq!(eng.snapshot().drifted[0].kind, DriftKind::UnstableIp);
+    let text = serde_json::to_string(&eng.history_list()).unwrap();
+    assert!(text.contains("出口 IP 不稳定"));
+    for value in ["192.0.2.2", "192.0.2.3"] {
+        assert!(!text.contains(value));
+        assert!(text.contains(&short_ip_fingerprint(value)));
+    }
+    eng.observe_connections(&controller(), &[]);
+    let ep = eng.begin_scan();
+    obs.ip_confirmation = IpConfirmation::Confirmed;
+    eng.apply_scan_report(make_report(ep, true, true, 0, 0, vec![obs]), Ok(vec![]));
+    assert_eq!(eng.snapshot().drifted[0].kind, DriftKind::ProbeIp);
+    assert_eq!(
+        eng.session().unwrap().baselines["claude"].raw_ip.as_deref(),
+        Some("192.0.2.1")
+    );
+}
+
+#[test]
+fn watch_background_abort_does_not_cancel_a_newer_scan() {
+    let mut eng = watch_engine();
+    eng.lock(false, None).unwrap();
+    let first = eng.begin_scan();
+    eng.mark_background_scan();
+    assert!(eng.snapshot().background_scan);
+    eng.abort_scan(&first);
+    assert_eq!(eng.probe_state(), ProbeState::Cancelled);
+    assert!(!eng.snapshot().background_scan);
+    assert!(eng.active_probe.is_none());
+    assert!(eng.settle_until.is_some());
+    let second = eng.begin_scan();
+    eng.abort_scan(&first);
+    assert_eq!(eng.active_probe, Some(second));
+    assert!(!eng.snapshot().background_scan);
+}
+
+#[test]
+fn watch_new_identity_must_pass_review_before_it_can_report_drift() {
+    let mut eng = watch_engine();
+    eng.lock(false, None).unwrap();
+    let mut new = controller();
+    new.mihomo_pid = Some(43);
+    let old = eng.begin_scan();
+    eng.observe_connections(&new, &[]);
+    let good = || make_obs("claude", EvidenceGrade::B, None, &["A"]);
+    eng.apply_scan_report(make_report(old, true, true, 0, 0, vec![good()]), Ok(vec![]));
+    assert_ne!(eng.snapshot().watch_status, "normal");
+    assert!(!eng.history.failed());
+    eng.settle_until = None;
+    let mut fresh = make_report(eng.begin_scan(), true, true, 0, 0, vec![good()]);
+    fresh.controller = Some(new.clone());
+    eng.apply_scan_report(fresh, Ok(vec![]));
+    assert_eq!(eng.snapshot().watch_status, "normal");
+    eng.observe_connections(&new, &[connection("owned", "Claude", "B")]);
+    assert_eq!(eng.snapshot().watch_status, "active");
+}
+
+#[test]
+fn watch_live_business_can_verify_a_changed_config_after_an_idle_scan() {
+    let mut eng = watch_engine();
+    eng.lock(false, None).unwrap();
+    eng.observe_connections(&controller(), &[connection("bad", "Claude", "B")]);
+    let mut report = make_report(
+        eng.begin_scan(),
+        true,
+        true,
+        0,
+        0,
+        vec![make_obs("claude", EvidenceGrade::C, None, &["A"])],
+    );
+    report.rules_fingerprint = Some(2);
+    eng.apply_scan_report(report, Ok(vec![]));
+    eng.observe_connections(&controller(), &[]);
+    assert_ne!(eng.snapshot().watch_status, "normal");
+    eng.observe_connections(&controller(), &[connection("fresh", "Claude", "A")]);
+    assert_eq!(eng.snapshot().watch_status, "recovering");
+}
+
+#[test]
+fn watch_inflight_live_hit_does_not_block_a_later_ip_recovery_sample() {
+    use crate::models::IpConfirmation;
+    let mut eng = watch_engine();
+    eng.set_target_policy("claude", TargetPolicy::StableRegion)
+        .unwrap();
+    let scan_ip = |eng: &mut GuardEngine, ip, verdict| {
+        let mut obs = make_obs("claude", EvidenceGrade::A, Some(ip), &["A"]);
+        obs.ip_confirmation = verdict;
+        let epoch = eng.active_probe.clone().unwrap_or_else(|| eng.begin_scan());
+        eng.apply_scan_report(make_report(epoch, true, true, 0, 0, vec![obs]), Ok(vec![]));
+    };
+    scan_ip(&mut eng, "192.0.2.1", IpConfirmation::NotNeeded);
+    eng.lock(false, None).unwrap();
+    scan_ip(&mut eng, "192.0.2.2", IpConfirmation::Confirmed);
+    eng.begin_scan();
+    eng.observe_connections(&controller(), &[connection("bad", "Claude", "B")]);
+    eng.observe_connections(&controller(), &[]);
+    scan_ip(&mut eng, "192.0.2.1", IpConfirmation::NotNeeded);
+    eng.observe_connections(&controller(), &[connection("clean", "Claude", "A")]);
+    assert_eq!(eng.snapshot().watch_status, "recovering");
 }

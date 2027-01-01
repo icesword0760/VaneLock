@@ -261,6 +261,7 @@ export interface AppSnapshot {
   networkState: NetworkState;
   sessionState: SessionState;
   probeState: ProbeState;
+  backgroundScan: boolean;
   activeProbeId: number | null;
   reportStale: boolean;
   reportExpired: boolean;

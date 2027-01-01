@@ -3,6 +3,7 @@ use serde::Deserialize;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[cfg(unix)]
@@ -71,7 +72,7 @@ pub struct MihomoConfigs {
     pub tun: MihomoTunConfig,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct MihomoProxyEntry {
     pub name: String,
     #[serde(rename = "type")]
@@ -89,7 +90,7 @@ pub struct MihomoProxiesResp {
     pub proxies: HashMap<String, MihomoProxyEntry>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct MihomoRuleEntry {
     #[serde(rename = "type")]
     pub rule_type: String,
@@ -105,6 +106,8 @@ pub struct MihomoRulesResp {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MihomoConnMetadata {
+    #[serde(default, rename = "type")]
+    pub inbound_type: String,
     #[serde(default)]
     pub network: String,
     #[serde(default)]
@@ -752,6 +755,45 @@ fn require_connections(resp: MihomoConnectionsResp) -> Result<Vec<MihomoConnecti
         .ok_or_else(|| anyhow!("Mihomo connections response is missing its connection list"))
 }
 
+// Keep routing evidence separate from the lightweight identity used to
+// invalidate scans. Polls share the rules; no large table crosses the UI boundary.
+#[derive(Debug, PartialEq, Eq)]
+pub struct WatchRouteTable {
+    pub(crate) rules: Arc<[MihomoRuleEntry]>,
+    pub(crate) proxies: HashMap<String, MihomoProxyEntry>,
+    pub(crate) dialers: std::collections::BTreeSet<String>,
+}
+
+#[derive(Deserialize)]
+struct WatchProxies {
+    proxies: HashMap<String, WatchProxy>,
+}
+
+#[derive(Deserialize)]
+struct WatchProxy {
+    #[serde(flatten)]
+    entry: MihomoProxyEntry,
+    #[serde(default, rename = "dialer-proxy", alias = "dialerProxy")]
+    dialer: Option<String>,
+}
+
+impl WatchProxies {
+    fn split(self) -> (MihomoProxiesResp, std::collections::BTreeSet<String>) {
+        let mut dialers = std::collections::BTreeSet::new();
+        let proxies = self
+            .proxies
+            .into_iter()
+            .map(|(name, proxy)| {
+                if proxy.dialer.is_some_and(|value| !value.trim().is_empty()) {
+                    dialers.insert(name.clone());
+                }
+                (name, proxy.entry)
+            })
+            .collect();
+        (MihomoProxiesResp { proxies }, dialers)
+    }
+}
+
 /// Lightweight local IPC fingerprint for 2s watcher (ZERO external traffic!).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalTopologyFingerprint {
@@ -761,6 +803,7 @@ pub struct LocalTopologyFingerprint {
     pub group_choices: Vec<(String, String)>,
     pub tun_device: Option<String>,
     pub rules_fingerprint: u64,
+    pub watch_table: Option<Arc<WatchRouteTable>>,
 }
 
 /// Reads only a validated single connection resource. A successful response means
@@ -840,6 +883,7 @@ pub fn revalidate_controller_instance(expected: &ClashDiscovery) -> Option<Clash
 
 impl LocalTopologyFingerprint {
     pub fn retain_groups(&mut self, groups: &[String]) {
+        self.watch_table = None;
         let global = self.mode.eq_ignore_ascii_case("global");
         self.group_choices.retain(|(name, _)| {
             groups.contains(name) || (global && name.eq_ignore_ascii_case("GLOBAL"))
@@ -855,6 +899,7 @@ pub struct LocalTopologyWatcher {
     discovered_at: Option<Instant>,
     rules_checked_at: Option<Instant>,
     configs_fingerprint: Option<String>,
+    rules: Option<Arc<[MihomoRuleEntry]>>,
     rules_fingerprint: u64,
 }
 impl LocalTopologyWatcher {
@@ -869,6 +914,11 @@ impl LocalTopologyWatcher {
     fn update_rules(&mut self, result: Result<MihomoRulesResp>) {
         if let Ok(response) = result {
             self.rules_fingerprint = hash_rules(&response.rules);
+            self.rules = Some(response.rules.into());
+        } else {
+            // Preserve the last fingerprint, but do not predict from stale rules.
+            self.rules = None;
+            self.rules_checked_at = None;
         }
     }
 
@@ -879,29 +929,70 @@ impl LocalTopologyWatcher {
                 .is_none_or(|at| at.elapsed() >= Duration::from_secs(20))
     }
 
+    /// Request fresh process/endpoint discovery without discarding the last
+    /// identity: it remains available for read-only connection collection.
+    pub fn request_rediscovery(&mut self) {
+        self.discovered_at = None;
+    }
+
+    async fn rediscover(&mut self) -> Option<()> {
+        let discovery = tokio::task::spawn_blocking(discover_clash).await.ok()??;
+        if self
+            .discovery
+            .as_ref()
+            .is_some_and(|old| discovery_identity_gap(old, &discovery))
+        {
+            // Config-file fallback cannot prove the trusted process vanished.
+            // Keep it for read-only reads, but return no actionable topology.
+            return None;
+        }
+        let changed = self.discovery.as_ref().is_none_or(|old| {
+            old.endpoint != discovery.endpoint
+                || old.mihomo_pid != discovery.mihomo_pid
+                || old.mihomo_exe_path != discovery.mihomo_exe_path
+                || old.mihomo_uid != discovery.mihomo_uid
+        });
+        if changed {
+            self.configs_fingerprint = None;
+            self.rules_checked_at = None;
+            self.rules_fingerprint = 0;
+            self.rules = None;
+        }
+        self.discovery = Some(discovery);
+        self.discovered_at = Some(Instant::now());
+        Some(())
+    }
+
     pub async fn sample(&mut self) -> Option<LocalTopologyFingerprint> {
+        // Discovery runs off the async executor so this deadline is effective.
+        let result = bounded_topology_sample(self.sample_inner(), Duration::from_secs(4)).await;
+        if result.is_none() {
+            self.request_rediscovery();
+        }
+        result
+    }
+
+    async fn sample_inner(&mut self) -> Option<LocalTopologyFingerprint> {
         if self.discovery.is_none()
             || self
                 .discovered_at
-                .is_none_or(|at| at.elapsed() >= Duration::from_secs(30))
+                .is_none_or(|at| at.elapsed() >= Duration::from_secs(5))
         {
-            self.discovery = discover_clash();
-            self.discovered_at = Some(Instant::now());
+            self.rediscover().await?;
         }
         let mut endpoint = self.discovery.as_ref()?.endpoint.clone();
         let (cfg, prox) = tokio::join!(
             mihomo_get_json::<serde_json::Value>(&endpoint, "/configs"),
-            mihomo_get_json::<MihomoProxiesResp>(&endpoint, "/proxies"),
+            mihomo_get_json::<WatchProxies>(&endpoint, "/proxies"),
         );
         let (cfg, prox) = match (cfg, prox) {
             (Ok(cfg), Ok(prox)) => (cfg, prox),
             _ => {
-                self.discovery = discover_clash();
-                self.discovered_at = Some(Instant::now());
+                self.rediscover().await?;
                 endpoint = self.discovery.as_ref()?.endpoint.clone();
                 let (cfg2, prox2) = tokio::join!(
                     mihomo_get_json::<serde_json::Value>(&endpoint, "/configs"),
-                    mihomo_get_json::<MihomoProxiesResp>(&endpoint, "/proxies"),
+                    mihomo_get_json::<WatchProxies>(&endpoint, "/proxies"),
                 );
                 match (cfg2, prox2) {
                     (Ok(cfg), Ok(prox)) => (cfg, prox),
@@ -909,7 +1000,6 @@ impl LocalTopologyWatcher {
                 }
             }
         };
-        // These fields include DNS/TUN configuration, not transient request errors.
         let config_key = serde_json::to_string(&cfg).ok()?;
         let cfg: MihomoConfigs = serde_json::from_value(cfg).ok()?;
         if self.rules_due(&config_key) {
@@ -918,14 +1008,48 @@ impl LocalTopologyWatcher {
             self.update_rules(rules);
         }
         self.configs_fingerprint = Some(config_key.clone());
-        Some(topology_fingerprint(
+        let (prox, dialers) = prox.split();
+        let mut fp = topology_fingerprint(
             cfg,
-            prox,
+            &prox,
             &config_key,
             self.discovery.as_ref().and_then(|d| d.mihomo_pid),
             self.rules_fingerprint,
-        ))
+        );
+        fp.watch_table = self.rules.as_ref().map(|rules| {
+            Arc::new(WatchRouteTable {
+                rules: Arc::clone(rules),
+                proxies: prox.proxies,
+                dialers,
+            })
+        });
+        Some(fp)
     }
+}
+
+fn discovery_identity_gap(old: &ClashDiscovery, current: &ClashDiscovery) -> bool {
+    old.endpoint == current.endpoint
+        && old.multiple_instances_detected == current.multiple_instances_detected
+        && current
+            .mihomo_uid
+            .is_none_or(|uid| Some(uid) == old.mihomo_uid)
+        && current
+            .mihomo_pid
+            .is_none_or(|pid| Some(pid) == old.mihomo_pid)
+        && current
+            .mihomo_exe_path
+            .as_ref()
+            .is_none_or(|path| Some(path) == old.mihomo_exe_path.as_ref())
+        && ((old.mihomo_pid.is_some() && current.mihomo_pid.is_none())
+            || (old.mihomo_exe_path.is_some() && current.mihomo_exe_path.is_none())
+            || (old.mihomo_uid.is_some() && current.mihomo_uid.is_none()))
+}
+
+async fn bounded_topology_sample(
+    sample: impl std::future::Future<Output = Option<LocalTopologyFingerprint>>,
+    budget: Duration,
+) -> Option<LocalTopologyFingerprint> {
+    tokio::time::timeout(budget, sample).await.ok().flatten()
 }
 
 pub fn hash_rules(rules: &[MihomoRuleEntry]) -> u64 {
@@ -942,7 +1066,7 @@ pub fn hash_rules(rules: &[MihomoRuleEntry]) -> u64 {
 
 fn topology_fingerprint(
     cfg: MihomoConfigs,
-    prox: MihomoProxiesResp,
+    prox: impl std::borrow::Borrow<MihomoProxiesResp>,
     config_key: &str,
     mihomo_pid: Option<u32>,
     rules_fingerprint: u64,
@@ -951,6 +1075,7 @@ fn topology_fingerprint(
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     config_key.hash(&mut hasher);
     let mut pairs: Vec<_> = prox
+        .borrow()
         .proxies
         .values()
         .filter(|p| p.all.is_some())
@@ -964,6 +1089,7 @@ fn topology_fingerprint(
         group_choices: pairs,
         tun_device: (cfg.tun.enable && !cfg.tun.device.is_empty()).then_some(cfg.tun.device),
         rules_fingerprint,
+        watch_table: None,
     }
 }
 
@@ -1094,5 +1220,68 @@ mod v050_dns_tests {
             ),
             Some(0)
         );
+    }
+}
+
+#[cfg(test)]
+mod topology_sampling_regression_tests {
+    use super::*;
+
+    #[test]
+    fn dialer_metadata_survives_proxy_decoding_and_rule_read_failure_disables_prediction() {
+        let wire: WatchProxies = serde_json::from_value(serde_json::json!({"proxies":{
+            "A":{"name":"A","type":"fixture","dialer-proxy":"relay"},
+            "B":{"name":"B","type":"fixture","dialerProxy":"relay"},
+            "Group":{"name":"Group","type":"Selector","now":"A","all":["A","B"]}
+        }}))
+        .unwrap();
+        let (proxies, dialers) = wire.split();
+        assert_eq!(proxies.proxies["Group"].now.as_deref(), Some("A"));
+        assert_eq!(dialers.into_iter().collect::<Vec<_>>(), ["A", "B"]);
+        let mut watcher = LocalTopologyWatcher::new();
+        watcher.update_rules(Ok(MihomoRulesResp { rules: vec![] }));
+        let hash = watcher.rules_fingerprint;
+        assert!(watcher.rules.is_some());
+        watcher.update_rules(Err(anyhow!("fixture")));
+        assert!(watcher.rules.is_none());
+        assert_eq!(watcher.rules_fingerprint, hash);
+    }
+
+    #[tokio::test]
+    async fn stalled_topology_sample_has_a_total_deadline() {
+        let sampled = tokio::time::timeout(
+            Duration::from_secs(1),
+            bounded_topology_sample(std::future::pending(), Duration::from_millis(10)),
+        )
+        .await
+        .unwrap();
+        assert!(sampled.is_none());
+    }
+
+    #[test]
+    fn rediscovery_retains_last_readonly_identity() {
+        let discovery = ClashDiscovery {
+            endpoint: ClashEndpoint::LoopbackHttp {
+                addr: (std::net::Ipv4Addr::LOCALHOST, 9097).into(),
+                secret: None,
+            },
+            mihomo_exe_path: Some("synthetic-mihomo".into()),
+            mihomo_pid: Some(1),
+            mihomo_uid: None,
+            service_mode_root: false,
+            multiple_instances_detected: false,
+        };
+        let mut watcher = LocalTopologyWatcher::new();
+        let mut fallback = discovery.clone();
+        fallback.mihomo_pid = None;
+        fallback.mihomo_exe_path = None;
+        assert!(discovery_identity_gap(&discovery, &fallback));
+        fallback.mihomo_pid = Some(2);
+        assert!(!discovery_identity_gap(&discovery, &fallback));
+        watcher.discovery = Some(discovery.clone());
+        watcher.discovered_at = Some(Instant::now());
+        watcher.request_rediscovery();
+        assert_eq!(watcher.discovery().unwrap().endpoint, discovery.endpoint);
+        assert!(watcher.discovered_at.is_none());
     }
 }

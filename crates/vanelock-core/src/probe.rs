@@ -40,30 +40,21 @@ fn is_direct_chain(chain: &[String]) -> bool {
 fn snapshot_has_global_direct(snap: &ClashRuntimeSnapshot) -> bool {
     snap.configs.mode.eq_ignore_ascii_case("direct")
         || (snap.configs.mode.eq_ignore_ascii_case("global")
-            && is_direct_chain(&resolve_proxy_chain("GLOBAL", &snap.proxies, 64)))
+            && is_direct_chain(&resolve_proxy_chain("GLOBAL", &snap.proxies).chain))
 }
 fn global_proxy_confirmed(snap: &ClashRuntimeSnapshot) -> bool {
     if !snap.configs.mode.eq_ignore_ascii_case("global") {
         return true;
     }
-    let chain = resolve_proxy_chain("GLOBAL", &snap.proxies, 0);
-    !is_direct_chain(&chain)
-        && chain
-            .first()
-            .and_then(|name| snap.proxies.get(name))
-            .is_some_and(|leaf| {
-                leaf.now.is_none()
-                    && leaf.all.is_none()
-                    && !matches!(
-                        leaf.proxy_type.to_ascii_lowercase().as_str(),
-                        "direct" | "reject" | "pass" | "selector"
-                    )
-            })
+    let route = resolve_proxy_chain("GLOBAL", &snap.proxies);
+    route.complete && !is_direct_chain(&route.chain)
 }
 fn target_has_known_direct(target: &WatchTarget, snap: &ClashRuntimeSnapshot) -> bool {
     snapshot_has_global_direct(snap)
         || snap.connections.iter().any(|conn| {
-            connection_matches_dedicated_domain(target, conn) && is_direct_chain(&conn.chains)
+            !is_internal_probe_connection(conn)
+                && connection_matches_dedicated_domain(target, conn)
+                && is_direct_chain(&conn.chains)
         })
         || find_matching_app_connections(target, &snap.connections)
             .iter()
@@ -1489,6 +1480,11 @@ async fn evaluate_target_with_confirmation(
         None
     };
 
+    let mut sampled_at = probe_obs
+        .as_ref()
+        .and_then(|probe| probe.payload.as_ref())
+        .map(|payload| payload.sampled_at)
+        .unwrap_or_else(Utc::now);
     let mut classified = classify_target_evidence(
         &app_conns,
         static_infer.as_ref(),
@@ -1496,7 +1492,13 @@ async fn evaluate_target_with_confirmation(
         conns_ok,
         rules_ok,
     );
-    classified.direct_detected |= target_direct;
+    classified.direct_detected |= snapshot_has_global_direct(snap)
+        || std::iter::once(&target.domain)
+            .chain(&target.related_domains)
+            .any(|domain| {
+                infer_watch_route(domain, &snap.configs.mode, &snap.rules, &snap.proxies)
+                    .is_some_and(|chain| is_direct_chain(&chain))
+            });
     let mut connection_evidence = target_connection_evidence(target, &snap.connections);
     let mut ip_confirmation = IpConfirmation::NotNeeded;
     if let Some(base) = baseline.filter(|base| needs_ip_confirmation(base, &classified)) {
@@ -1523,6 +1525,11 @@ async fn evaluate_target_with_confirmation(
                     let pre = fresh.connections.iter().map(|c| c.id.clone()).collect();
                     let second_probe =
                         probe_cf_trace_with_chain(url, &fresh.discovery.endpoint, &pre).await;
+                    sampled_at = second_probe
+                        .payload
+                        .as_ref()
+                        .map(|payload| payload.sampled_at)
+                        .unwrap_or_else(Utc::now);
                     connection_evidence = target_connection_evidence(target, &fresh.connections);
                     let live = find_matching_app_connections(target, &fresh.connections);
                     let static_route = fresh
@@ -1620,7 +1627,7 @@ async fn evaluate_target_with_confirmation(
     };
 
     let baseline_chain_intact =
-        baseline.is_some_and(|base| baseline_chain_still_intact(base, snap));
+        baseline.is_some_and(|base| baseline_chain_still_intact(base, target, snap));
     let obs = TargetObservation {
         target_id: target.id.clone(),
         evidence,
@@ -1647,7 +1654,7 @@ async fn evaluate_target_with_confirmation(
         risk_verdict: risk.as_ref().map(|r| r.verdict_code),
         supported_region,
         reachable: allow_external_probes.then_some(reachable),
-        sampled_at: Utc::now(),
+        sampled_at,
     };
 
     let c8 = CheckItem {
@@ -1695,7 +1702,10 @@ async fn evaluate_target_with_confirmation(
         proxy_chain.join(" → ")
     };
     let leaf_node = proxy_chain.first().map(String::as_str);
-    let direct_hit = direct_detected || c12_status == CheckStatus::Fail;
+    // Unknown dedicated-domain DIRECT sockets still prevent unsafe locking. They are
+    // diagnostic risk only, and must not become attributed application drift evidence.
+    let unowned_direct_risk = target_direct && !direct_detected && c12_status != CheckStatus::Fail;
+    let direct_hit = direct_detected || c12_status == CheckStatus::Fail || unowned_direct_risk;
     let c9_status = if direct_hit || supported_region == Some(false) {
         issues.push(SanitizedIssue {
             check_number: 9,
@@ -1732,7 +1742,9 @@ async fn evaluate_target_with_confirmation(
         },
         status: c9_status,
         blocking: direct_hit,
-        badge: if direct_hit {
+        badge: if unowned_direct_risk {
+            "归属待核实".to_string()
+        } else if direct_hit {
             "命中直连!".to_string()
         } else if let Some(m) = &obs.masked_ip {
             format!("{m} {}", obs.subnet_tag).trim().to_string()
@@ -1744,6 +1756,9 @@ async fn evaluate_target_with_confirmation(
             evidence.label().to_string()
         },
         detail: match evidence {
+            _ if unowned_direct_risk => {
+                "专属域连接存在直连风险，但尚未确认属于目标应用；已暂停外部探测并暂缓锁定，等待归属核实。".into()
+            }
             _ if direct_hit => {
                 "发现直连风险，已停止外部探测。请检查该目标及其关联域的实际路由。".into()
             }
@@ -2319,7 +2334,11 @@ fn is_antigravity_actionable_host(target: &WatchTarget, host: &str) -> bool {
         || domain_matches(host, "aicode.googleapis.com")
 }
 
-fn baseline_chain_still_intact(base: &TargetBaseline, snap: &ClashRuntimeSnapshot) -> bool {
+fn baseline_chain_still_intact(
+    base: &TargetBaseline,
+    target: &WatchTarget,
+    snap: &ClashRuntimeSnapshot,
+) -> bool {
     if snap.rules_error.is_some()
         || snap.connections_error.is_some()
         || snap.configs.mode.eq_ignore_ascii_case("direct")
@@ -2330,12 +2349,23 @@ fn baseline_chain_still_intact(base: &TargetBaseline, snap: &ClashRuntimeSnapsho
     let Some(expected_leaf) = base.proxy_chain.first().filter(|s| !s.trim().is_empty()) else {
         return false;
     };
+    let Some(current_route) = infer_watch_route(
+        &target.domain,
+        &snap.configs.mode,
+        &snap.rules,
+        &snap.proxies,
+    ) else {
+        return false;
+    };
+    if current_route.first() != Some(expected_leaf) || is_direct_chain(&current_route) {
+        return false;
+    }
     if base.proxy_chain.len() >= 2 {
         base.proxy_chain[1..].iter().all(|group| {
-            let resolved = resolve_proxy_chain(group, &snap.proxies, 8);
-            !resolved.is_empty()
-                && !is_direct_chain(&resolved)
-                && resolved.first() == Some(expected_leaf)
+            let resolved = resolve_proxy_chain(group, &snap.proxies);
+            resolved.complete
+                && !is_direct_chain(&resolved.chain)
+                && resolved.chain.first() == Some(expected_leaf)
         })
     } else {
         snap.proxies.contains_key(expected_leaf)
@@ -2353,28 +2383,12 @@ pub fn target_connection_evidence(
         .into_iter()
         .map(|conn| conn as *const MihomoConnection as usize)
         .collect();
-    let self_exe = std::env::current_exe().ok();
-    let self_name = self_exe
-        .as_ref()
-        .and_then(|p| p.file_name())
-        .and_then(|p| p.to_str())
-        .unwrap_or("");
-    let self_path = self_exe
-        .as_ref()
-        .map(|p| p.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default();
     let has_process_identity =
         !target.app_bundle_names.is_empty() || !target.process_patterns.is_empty();
     conns
         .iter()
         .filter(|conn| {
-            if conn.chains.is_empty()
-                || (!self_name.is_empty()
-                    && normalized_process(&conn.metadata.process).eq_ignore_ascii_case(self_name))
-                || normalized_process(&conn.metadata.process).eq_ignore_ascii_case("vanelock")
-                || (!self_path.is_empty()
-                    && conn.metadata.process_path.to_ascii_lowercase() == self_path)
-            {
+            if conn.chains.is_empty() || is_internal_probe_connection(conn) {
                 return false;
             }
             if connection_matches_dedicated_domain(target, conn) {
@@ -2404,40 +2418,50 @@ pub fn target_connection_evidence(
         .collect()
 }
 
-/// Read-only attribution for shared domains. An unidentified socket can
-/// warn, but never authorize a close or establish application recovery.
+/// Shared-domain sockets require target attribution; dedicated unknown sockets remain
+/// diagnostic evidence only. Custom targets retain their domain-based semantics.
 pub(crate) fn watch_connection_evidence(
     target: &WatchTarget,
     conns: &[MihomoConnection],
 ) -> Vec<TargetConnectionEvidence> {
-    let mut items = target_connection_evidence(target, conns);
-    if target
-        .related_domains
-        .iter()
-        .any(|d| is_broad_shared_domain(d))
-    {
-        for conn in conns.iter().filter(|c| {
-            !c.chains.is_empty()
-                && c.metadata.process.trim().is_empty()
-                && c.metadata.process_path.trim().is_empty()
-                && connection_matches_domain(target, c)
-                && !connection_matches_dedicated_domain(target, c)
-        }) {
-            items.push(TargetConnectionEvidence {
-                id: conn.id.clone(),
-                proxy_chain: conn.chains.clone(),
-                attributed: false,
-                actionable: false,
-                process: String::new(),
-                host: if conn.metadata.host.is_empty() {
-                    conn.metadata.sniff_host.clone()
-                } else {
-                    conn.metadata.host.clone()
-                },
-            });
-        }
+    target_connection_evidence(target, conns)
+}
+
+/// Both probe paths exclude our probes and the controller's own health checks.
+fn is_internal_probe_connection(conn: &MihomoConnection) -> bool {
+    if conn.metadata.inbound_type.eq_ignore_ascii_case("inner") {
+        return true;
     }
-    items
+    let internal_name = |name: &str| {
+        matches!(
+            normalized_process(name).to_ascii_lowercase().as_str(),
+            "vanelock"
+                | "mihomo"
+                | "verge-mihomo"
+                | "verge-mihomo-alpha"
+                | "clash"
+                | "clash-meta"
+                | "clash_meta"
+        )
+    };
+    let executable = normalized_process(&conn.metadata.process_path);
+    if internal_name(&conn.metadata.process) || internal_name(executable) {
+        return true;
+    }
+    static OWN: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    OWN.get_or_init(|| std::env::current_exe().ok())
+        .as_ref()
+        .is_some_and(|own| {
+            own.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|name| {
+                    normalized_process(name)
+                        .eq_ignore_ascii_case(normalized_process(&conn.metadata.process))
+                })
+                || own
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&conn.metadata.process_path)
+        })
 }
 
 /// Destructive actions require a known executable in an official installation layout.
@@ -2539,20 +2563,45 @@ pub fn classify_ip_confirmation(
     first: &TargetEvidenceClassification,
     second: &TargetEvidenceClassification,
 ) -> IpConfirmation {
-    if second.evidence != EvidenceGrade::A
+    let (Some(base_ip), Some(first_ip), Some(second_ip)) = (
+        base.raw_ip
+            .as_deref()
+            .and_then(|ip| ip.parse::<IpAddr>().ok()),
+        first
+            .raw_ip
+            .as_deref()
+            .and_then(|ip| ip.parse::<IpAddr>().ok()),
+        second
+            .raw_ip
+            .as_deref()
+            .and_then(|ip| ip.parse::<IpAddr>().ok()),
+    ) else {
+        return IpConfirmation::Inconclusive;
+    };
+    if base.evidence != EvidenceGrade::A
+        || first.evidence != EvidenceGrade::A
+        || second.evidence != EvidenceGrade::A
+        || first.direct_detected
         || second.direct_detected
+        || base.proxy_chain.first().is_none()
+        || first.proxy_chain.first() != base.proxy_chain.first()
         || second.proxy_chain.first() != base.proxy_chain.first()
-        || second.raw_ip.is_none()
     {
         return IpConfirmation::Inconclusive;
     }
-    if second.raw_ip == base.raw_ip {
+    if second_ip == base_ip {
         return IpConfirmation::NotNeeded;
     }
-    if first.raw_ip == second.raw_ip {
+    if first_ip == base_ip {
+        return IpConfirmation::Inconclusive;
+    }
+    if first_ip == second_ip {
         IpConfirmation::Confirmed
     } else {
-        IpConfirmation::Unstable
+        IpConfirmation::Unstable {
+            first: first_ip,
+            second: second_ip,
+        }
     }
 }
 
@@ -2582,7 +2631,8 @@ pub fn scoped_topology_matches(
             }
             if previous.configs.mode.eq_ignore_ascii_case("global") {
                 groups.extend(
-                    resolve_proxy_chain("GLOBAL", &previous.proxies, 0)
+                    resolve_proxy_chain("GLOBAL", &previous.proxies)
+                        .chain
                         .into_iter()
                         .skip(1),
                 );
@@ -2601,22 +2651,6 @@ pub fn find_matching_app_connections<'a>(
     conns: &'a [MihomoConnection],
 ) -> Vec<&'a MihomoConnection> {
     let dom_lower = target.domain.to_ascii_lowercase();
-    let self_exe = std::env::current_exe().ok();
-    let self_name = self_exe
-        .as_ref()
-        .and_then(|p| p.file_name())
-        .and_then(|n| n.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let self_path = self_exe
-        .as_ref()
-        .map(|p| p.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default();
-
-    let is_self_proc = |c: &MihomoConnection| -> bool {
-        (!self_path.is_empty() && c.metadata.process_path.to_ascii_lowercase() == self_path)
-            || (!self_name.is_empty() && c.metadata.process.to_ascii_lowercase() == self_name)
-    };
     let is_primary_domain = |c: &MihomoConnection| -> bool {
         let candidates = [&c.metadata.host, &c.metadata.sniff_host];
         candidates.iter().any(|h| {
@@ -2646,7 +2680,7 @@ pub fn find_matching_app_connections<'a>(
             .iter()
             .filter(|c| {
                 !c.chains.is_empty()
-                    && !is_self_proc(c)
+                    && !is_internal_probe_connection(c)
                     && is_target_process(target, c)
                     && (is_primary_domain(c) || is_related_domain(c))
             })
@@ -2655,7 +2689,9 @@ pub fn find_matching_app_connections<'a>(
         // Custom domain-only targets match non-VaneLock connections to the target domain.
         conns
             .iter()
-            .filter(|c| !c.chains.is_empty() && !is_self_proc(c) && is_primary_domain(c))
+            .filter(|c| {
+                !c.chains.is_empty() && !is_internal_probe_connection(c) && is_primary_domain(c)
+            })
             .collect()
     }
 }
@@ -2741,17 +2777,45 @@ fn infer_domain_rule(
     domain: &str,
     snap: &ClashRuntimeSnapshot,
 ) -> Option<(String, Vec<String>, bool)> {
-    if snap.configs.mode.eq_ignore_ascii_case("direct") {
+    infer_rule_route(domain, &snap.configs.mode, &snap.rules, &snap.proxies)
+}
+
+/// A prediction is evidence only when every rule decision and proxy hop is known.
+pub(crate) fn infer_watch_route(
+    domain: &str,
+    mode: &str,
+    rules: &[MihomoRuleEntry],
+    proxies: &std::collections::HashMap<String, crate::clash::MihomoProxyEntry>,
+) -> Option<Vec<String>> {
+    infer_rule_route(domain, mode, rules, proxies)
+        .filter(|(_, chain, uncertain)| !uncertain && !chain.is_empty())
+        .map(|(_, chain, _)| chain)
+}
+
+fn infer_rule_route(
+    domain: &str,
+    mode: &str,
+    rules: &[MihomoRuleEntry],
+    proxies: &std::collections::HashMap<String, crate::clash::MihomoProxyEntry>,
+) -> Option<(String, Vec<String>, bool)> {
+    let resolve = |name: &str| {
+        let route = resolve_proxy_chain(name, proxies);
+        (route.chain, !route.complete)
+    };
+    if mode.eq_ignore_ascii_case("direct") {
         return Some(("Mode:DIRECT".to_string(), vec!["DIRECT".to_string()], false));
     }
-    if snap.configs.mode.eq_ignore_ascii_case("global") {
-        let chain = resolve_proxy_chain("GLOBAL", &snap.proxies, 8);
-        return Some(("Mode:GLOBAL".to_string(), chain, false));
+    if mode.eq_ignore_ascii_case("global") {
+        let (chain, uncertain) = resolve("GLOBAL");
+        return Some(("Mode:GLOBAL".to_string(), chain, uncertain));
     }
-    let dom_l = domain.to_ascii_lowercase();
-    let mut preceding_opaque_proxies: Vec<String> = Vec::new();
-    for r in &snap.rules {
-        let payload_l = r.payload.to_ascii_lowercase();
+    if !mode.eq_ignore_ascii_case("rule") {
+        return None;
+    }
+    let dom_l = domain.trim_end_matches('.').to_ascii_lowercase();
+    let mut preceding_opaque = false;
+    for r in rules {
+        let payload_l = r.payload.trim_end_matches('.').to_ascii_lowercase();
         let matched = match r.rule_type.as_str() {
             "Domain" => payload_l == dom_l,
             "DomainSuffix" => dom_l == payload_l || dom_l.ends_with(&format!(".{payload_l}")),
@@ -2776,51 +2840,71 @@ fn infer_domain_rule(
                 ip_cidr_contains(&r.payload, domain)
             }
             "IPCIDR" | "IPCIDR6" if local_or_host_cidr(&r.payload) => false,
-            // EVERY other unparsed/process/ruleset/geo rule (INCLUDING those pointing to DIRECT!)
-            // MUST be recorded for divergence check!
             _ => {
-                preceding_opaque_proxies.push(r.proxy.clone());
+                preceding_opaque = true;
                 false
             }
         };
         if matched {
-            let chain = resolve_proxy_chain(&r.proxy, &snap.proxies, 8);
-            // If ANY earlier opaque rule (including DIRECT!) routes to a DIFFERENT chain -> diverges = true!
-            let diverges = preceding_opaque_proxies
-                .iter()
-                .any(|p| resolve_proxy_chain(p, &snap.proxies, 8) != chain);
-            return Some((format!("{}:{}", r.rule_type, r.payload), chain, diverges));
+            let (chain, unresolved) = resolve(&r.proxy);
+            return Some((
+                format!("{}:{}", r.rule_type, r.payload),
+                chain,
+                preceding_opaque || unresolved,
+            ));
         }
     }
     None
 }
 
+struct ProxyRoute {
+    // Partial chains remain useful in diagnostics, never as a predicted exit.
+    chain: Vec<String>,
+    complete: bool,
+}
+
 fn resolve_proxy_chain(
     start: &str,
     proxies: &std::collections::HashMap<String, crate::clash::MihomoProxyEntry>,
-    _max_depth: usize,
-) -> Vec<String> {
-    let mut chain = vec![start.to_string()];
-    let mut cur = start.to_string();
-    for _ in 0..=proxies.len() {
-        let Some(entry) = proxies.get(&cur) else {
-            break;
+) -> ProxyRoute {
+    let mut chain = Vec::new();
+    let mut visited = HashSet::new();
+    let mut current = start;
+    let complete = loop {
+        if current.trim().is_empty() || !visited.insert(current) {
+            break false;
+        }
+        chain.push(current.to_string());
+        if current.eq_ignore_ascii_case("DIRECT") {
+            break true;
+        }
+        let Some(entry) = proxies.get(current) else {
+            break false;
         };
-        if entry.proxy_type.eq_ignore_ascii_case("direct") && !cur.eq_ignore_ascii_case("DIRECT") {
+        let kind = entry.proxy_type.to_ascii_lowercase();
+        if matches!(
+            kind.as_str(),
+            "relay" | "loadbalance" | "load-balance" | "reject" | "reject-drop" | "pass" | ""
+        ) {
+            break false;
+        }
+        if kind == "direct" {
             chain.push("DIRECT".into());
-            break;
+            break true;
         }
-        let Some(next) = &entry.now else {
-            break;
-        };
-        if next.is_empty() || chain.contains(next) {
-            break;
+        match entry.now.as_deref() {
+            Some(next) => current = next,
+            None => {
+                break entry.all.is_none()
+                    && !matches!(
+                        kind.as_str(),
+                        "selector" | "urltest" | "url-test" | "fallback"
+                    )
+            }
         }
-        chain.push(next.clone());
-        cur = next.clone();
-    }
+    };
     chain.reverse();
-    chain
+    ProxyRoute { chain, complete }
 }
 
 fn check_related_domains_consistency(
@@ -2937,6 +3021,7 @@ pub struct ProbeRoutingObservation {
 
 #[derive(Debug, Clone)]
 pub struct TraceBodyPayload {
+    pub sampled_at: chrono::DateTime<Utc>,
     pub ip: String,
     pub loc: Option<String>,
     pub colo: Option<String>,
@@ -3339,6 +3424,7 @@ async fn probe_cf_trace_attempt(
                 }
                 if let Some(ip) = ip {
                     payload = Some(TraceBodyPayload {
+                        sampled_at: Utc::now(),
                         ip,
                         loc,
                         colo,
@@ -3482,6 +3568,16 @@ mod tests {
                 proxy_type: "Selector".to_string(),
                 now: Some("Res-Node-US".to_string()),
                 all: Some(vec!["Res-Node-US".to_string()]),
+                alive: Some(true),
+            },
+        );
+        proxies.insert(
+            "Res-Node-US".into(),
+            MihomoProxyEntry {
+                name: "Res-Node-US".into(),
+                proxy_type: "Shadowsocks".into(),
+                now: None,
+                all: None,
                 alive: Some(true),
             },
         );
@@ -3951,6 +4047,7 @@ mod tests {
         trace.routing = routing(HashSet::new());
         for echo in [false, true] {
             trace.payload = echo.then(|| TraceBodyPayload {
+                sampled_at: Utc::now(),
                 ip: "8.8.8.8".into(),
                 loc: None,
                 colo: None,
@@ -4280,6 +4377,118 @@ mod tests {
     }
 
     #[test]
+    fn v063_attribution_excludes_shared_unknown_and_internal_probes() {
+        let targets = default_targets();
+        let target = &targets[2];
+        for host in [
+            "oauth2.googleapis.com",
+            "aicode.googleapis.com",
+            "googleapis.com",
+        ] {
+            let unknown = live_connection("unknown", host, "", "DIRECT");
+            assert!(watch_connection_evidence(target, &[unknown.clone()]).is_empty());
+            assert!(target_connection_evidence(target, &[unknown]).is_empty());
+        }
+        let dedicated = live_connection("dedicated", &target.domain, "", "exit-b");
+        let evidence = watch_connection_evidence(target, &[dedicated]);
+        assert_eq!(evidence.len(), 1);
+        assert!(!evidence[0].attributed);
+        let mut custom = target.clone();
+        custom.custom = true;
+        custom.app_bundle_names.clear();
+        custom.process_patterns.clear();
+        custom.domain = "service.example".into();
+        for process in [
+            "mihomo",
+            "mihomo.exe",
+            "verge-mihomo",
+            "verge-mihomo-alpha.exe",
+            "clash-meta",
+            "vanelock",
+            "VaneLock.exe",
+        ] {
+            let conn = live_connection("internal", &custom.domain, process, "DIRECT");
+            assert!(watch_connection_evidence(&custom, &[conn.clone()]).is_empty());
+            assert!(find_matching_app_connections(&custom, &[conn]).is_empty());
+        }
+        let inner: MihomoConnection = serde_json::from_value(serde_json::json!({
+            "id":"internal", "metadata":{"type":"Inner","host":custom.domain}, "chains":["DIRECT"]
+        }))
+        .unwrap();
+        assert!(watch_connection_evidence(&custom, std::slice::from_ref(&inner)).is_empty());
+        assert!(find_matching_app_connections(&custom, &[inner]).is_empty());
+        let ordinary = live_connection("ordinary", &custom.domain, "browser", "exit-b");
+        assert!(watch_connection_evidence(&custom, &[ordinary])[0].attributed);
+    }
+
+    #[tokio::test]
+    async fn v063_unknown_dedicated_direct_suppresses_probe_without_confirming_application_drift() {
+        let target = &default_targets()[0];
+        let mut snap = dummy_snap(vec![]);
+        snap.connections
+            .push(live_connection("unknown", &target.domain, "", "DIRECT"));
+        assert!(target_has_known_direct(target, &snap));
+        let (_, obs, checks, _) =
+            evaluate_target(target, "test".into(), &snap, &IpRiskProfiler::new(), false).await;
+        assert!(!obs.direct_detected);
+        assert!(checks
+            .iter()
+            .any(|check| check.number == 9 && check.blocking && check.status == CheckStatus::Fail));
+        assert_eq!(obs.live_connections.len(), 1);
+        assert!(!obs.live_connections[0].attributed);
+    }
+
+    #[test]
+    fn v063_watch_route_requires_complete_unambiguous_chain() {
+        let mut snap = dummy_snap(vec![rule(
+            "DomainSuffix",
+            "service.example",
+            "Res-Exit-Group",
+        )]);
+        let infer = |snap: &ClashRuntimeSnapshot| {
+            infer_watch_route("service.example", "rule", &snap.rules, &snap.proxies)
+        };
+        snap.proxies.remove("Res-Node-US");
+        assert!(
+            infer(&snap).is_none(),
+            "missing leaf is not a resolved route"
+        );
+        snap.proxies.insert(
+            "Res-Node-US".into(),
+            MihomoProxyEntry {
+                name: "Res-Node-US".into(),
+                proxy_type: "Shadowsocks".into(),
+                now: None,
+                all: None,
+                alive: Some(true),
+            },
+        );
+        assert_eq!(
+            infer(&snap),
+            Some(vec!["Res-Node-US".into(), "Res-Exit-Group".into()])
+        );
+        snap.rules
+            .insert(0, rule("ProcessName", "worker", "Res-Exit-Group"));
+        assert!(
+            infer(&snap).is_none(),
+            "even same-route opaque rules remain unverified"
+        );
+        snap.rules.remove(0);
+        snap.proxies.get_mut("Res-Node-US").unwrap().now = Some("Res-Exit-Group".into());
+        assert!(infer(&snap).is_none(), "cycle");
+        snap.proxies.get_mut("Res-Node-US").unwrap().now = None;
+        snap.proxies.get_mut("Res-Exit-Group").unwrap().proxy_type = "Relay".into();
+        assert!(infer(&snap).is_none(), "relay");
+        assert_eq!(
+            infer_watch_route("service.example", "direct", &[], &HashMap::new()),
+            Some(vec!["DIRECT".into()])
+        );
+        assert!(
+            infer_watch_route("service.example", "unknown", &snap.rules, &snap.proxies).is_none()
+        );
+    }
+
+    #[test]
     fn v030_ip_confirmation_requires_two_independent_consistent_samples() {
         let base = TargetBaseline {
             target_id: "claude".into(),
@@ -4302,7 +4511,10 @@ mod tests {
         second.raw_ip = Some("198.51.100.3".into());
         assert_eq!(
             classify_ip_confirmation(&base, &first, &second),
-            IpConfirmation::Unstable
+            IpConfirmation::Unstable {
+                first: "198.51.100.2".parse().unwrap(),
+                second: "198.51.100.3".parse().unwrap()
+            }
         );
         second.raw_ip = base.raw_ip.clone();
         assert_eq!(
@@ -4314,6 +4526,20 @@ mod tests {
             classify_ip_confirmation(&base, &first, &second),
             IpConfirmation::Inconclusive
         );
+        second.evidence = EvidenceGrade::A;
+        for malformed in ["", "invalid", "198.51.100.999"] {
+            second.raw_ip = Some(malformed.into());
+            assert_eq!(
+                classify_ip_confirmation(&base, &first, &second),
+                IpConfirmation::Inconclusive
+            );
+            second.raw_ip = Some("198.51.100.3".into());
+            first.raw_ip = Some(malformed.into());
+            assert_eq!(
+                classify_ip_confirmation(&base, &first, &second),
+                IpConfirmation::Inconclusive
+            );
+        }
         first.proxy_chain = vec!["exit-b".into()];
         assert!(!needs_ip_confirmation(&base, &first));
     }
@@ -4358,6 +4584,7 @@ mod tests {
             TraceProbeObservation {
                 routing: ProbeRoutingObservation::default(),
                 payload: Some(TraceBodyPayload {
+                    sampled_at: Utc::now(),
                     ip: "198.51.100.2".into(),
                     loc: None,
                     colo: None,

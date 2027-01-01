@@ -180,6 +180,10 @@ struct Live {
     #[serde(skip)]
     last_bad: Option<i64>,
     #[serde(skip)]
+    last_anomaly: Option<i64>,
+    #[serde(skip)]
+    last_business: Option<i64>,
+    #[serde(skip)]
     stable: Option<i64>,
     #[serde(skip)]
     config: Option<i64>,
@@ -192,6 +196,7 @@ impl Live {
     fn reset(&mut self) {
         self.last_sample = None;
         self.last_bad = None;
+        self.last_business = None;
         self.config = None;
         self.stable = None;
         self.ip_samples = 0;
@@ -250,6 +255,8 @@ pub(crate) struct History {
     pub(crate) rechecking: bool,
     pub(crate) restore_error: bool,
     failed_since: Option<i64>,
+    failed_last: Option<i64>,
+    failed_samples: u32,
     last_error: bool,
     unread_count: usize,
 }
@@ -269,7 +276,6 @@ pub(crate) struct Hit {
     pub key: u64,
     pub actual: String,
     pub detail: String,
-    pub ambiguous: bool,
     pub direct: bool,
 }
 #[derive(Default)]
@@ -284,6 +290,7 @@ pub(crate) struct Sample {
     pub predicted: Option<String>,
     pub uncertain: bool,
     pub ip_bad: Option<String>,
+    pub ip_unstable: Option<(String, String)>,
     pub ip_ok: bool,
     pub ip_unknown: bool,
 }
@@ -371,7 +378,7 @@ impl History {
     pub fn start(&mut self, session: &ProtectionSession, targets: &[WatchTarget]) {
         self.meta.session = Some(SavedSession::capture(session, targets));
         self.rechecking = false;
-        self.failed_since = None;
+        self.reset_failures();
         self.save(now());
     }
 
@@ -379,7 +386,7 @@ impl History {
         if self.meta.session.take().is_none() {
             return;
         }
-        self.failed_since = None;
+        self.reset_failures();
         self.rechecking = false;
         for (_, id) in std::mem::take(&mut self.meta.open) {
             let row = self.rows.get_mut(&id).unwrap();
@@ -398,6 +405,7 @@ impl History {
         self.changed(now());
     }
     pub fn gap(&mut self) {
+        self.reset_failures();
         for id in self.meta.open.values() {
             let row = self.rows.get_mut(id).unwrap();
             row.live.as_mut().unwrap().reset();
@@ -689,20 +697,31 @@ impl History {
         (n.count > 0 || n.unavailable).then_some(n)
     }
 
+    fn reset_failures(&mut self) {
+        self.failed_since = None;
+        self.failed_last = None;
+        self.failed_samples = 0;
+    }
+
     pub fn unavailable(&mut self, at: i64) {
-        let since = *self.failed_since.get_or_insert(at);
-        if at < since || !self.meta.open.contains_key(HEALTH) && at - since > 30_000 {
+        if self
+            .failed_last
+            .is_none_or(|last| !(0..=GAP).contains(&(at - last)))
+        {
             self.failed_since = Some(at);
-            return;
+            self.failed_samples = 0;
         }
-        if at - since >= 15_000 {
+        self.failed_last = Some(at);
+        self.failed_samples = self.failed_samples.saturating_add(1);
+        let since = *self.failed_since.get_or_insert(at);
+        if self.failed_samples >= 5 && at - since >= 15_000 {
             let mut s = Sample::new(HEALTH, "Clash 状态", "Clash 接口正常");
             s.predicted = Some("接口持续失联".into());
             self.observe(s, at);
         }
     }
     pub fn readable(&mut self, at: i64) {
-        self.failed_since = None;
+        self.reset_failures();
         if self.meta.open.contains_key(HEALTH) {
             self.observe(Sample::new(HEALTH, "Clash 状态", "Clash 接口正常"), at);
         }
@@ -768,61 +787,103 @@ impl History {
         status
     }
 
-    /// A scan can finish after a newer live hit. Keep previously unseen severe
-    /// evidence, but never rewind the live route or the recovery clock.
-    pub fn prior_evidence(&mut self, s: Sample, at: i64) {
+    /// Merge a completed scan without replaying its older route prediction or
+    /// connection list over newer live observations. IP samples and confirmed
+    /// direct connections remain independent evidence even when the API failed.
+    pub fn merge_independent(&mut self, mut s: Sample, at: i64) {
+        s.predicted = None;
+        s.business_ok = false;
+        s.normal_keys.clear();
+        s.bad.retain(|hit| hit.direct);
+        let anomaly = !s.bad.is_empty() || s.ip_bad.is_some() || s.ip_unstable.is_some();
         let Some(id) = self.meta.open.get(&s.target).cloned() else {
+            if anomaly {
+                self.observe(s, at);
+            }
             return;
         };
         let row = self.rows.get_mut(&id).unwrap();
         let live = row.live.as_mut().unwrap();
-        let direct = s.bad.iter().any(|v| v.direct && !v.ambiguous) && !live.direct_seen;
-        let ip = s.ip_bad.is_some() && !live.ip;
-        if !direct && !ip {
+        let newer = live.last_sample.is_some_and(|last| last > at);
+        let business_current = live
+            .current
+            .as_ref()
+            .is_some_and(|item| matches!(item.kind, DriftKind::Direct | DriftKind::Node));
+        if !anomaly {
+            // Judge an IP result against abnormal evidence, not healthy polls
+            // that arrived while the scan was finishing its auxiliary checks.
+            if live.last_anomaly.is_some_and(|last| last > at) {
+                return;
+            }
+            if business_current {
+                if s.ip_unknown {
+                    live.ip_samples = 0;
+                } else if live.ip && s.ip_ok {
+                    live.ip_samples = live.ip_samples.saturating_add(1);
+                }
+            } else if s.ip_ok || s.ip_unknown {
+                // Reuse only the already-observed latest normal business sample.
+                // The IP result does not manufacture a new business connection.
+                let observed_at = live.last_sample.unwrap_or(at).max(at);
+                s.business_ok = live.last_business == Some(observed_at);
+                self.normal(&s, observed_at);
+            }
             return;
         }
-        live.ip |= ip;
-        live.business |= direct;
+        if !newer && !business_current {
+            self.observe(s, at);
+            return;
+        }
+        let direct = !s.bad.is_empty();
+        let upgrade = direct && !live.direct_seen;
         live.direct_seen |= direct;
+        live.last_anomaly = Some(live.last_anomaly.unwrap_or(at).max(at));
+        live.business |= direct;
+        live.ip |= s.ip_bad.is_some() || s.ip_unstable.is_some();
         live.stable = None;
         live.ip_samples = 0;
         if let Some(r) = &mut row.record {
-            if direct && r.ignored_at.is_none() {
+            if upgrade && r.ignored_at.is_none() {
                 r.read_at = None;
             }
             r.direct |= direct;
-            r.observations += 1;
             live.seen.extend(s.bad.iter().map(|hit| hit.key));
             r.connection_count = live.seen.len();
-            let index = r
-                .segments
-                .partition_point(|segment| segment.at < at)
-                .min(r.segments.len().saturating_sub(1));
-            let actual = if direct {
-                "DIRECT".to_owned()
-            } else {
-                s.ip_bad.unwrap()
-            };
-            if index == 0 {
-                r.started_at = r.started_at.min(at);
-                r.actual_first = actual.clone();
+            let mut independent = Vec::new();
+            if direct {
+                independent.push(("DIRECT".to_owned(), "业务直连"));
             }
-            r.segments.insert(
-                index,
-                Segment {
-                    at: at.min(r.last_seen_at),
-                    actual,
-                    evidence: if direct {
-                        "业务直连"
-                    } else {
-                        "探针 IP 偏离"
-                    }
-                    .into(),
-                    detail: "完整体检捕获，随后已有更新的连接观测".into(),
-                },
-            );
+            if let Some(value) = s.ip_bad {
+                independent.push((value, "探针 IP 偏离"));
+            }
+            if let Some((first, second)) = s.ip_unstable {
+                independent.push((format!("{first} → {second}"), "出口 IP 不稳定"));
+            }
+            for (actual, evidence) in independent {
+                if r.segments.iter().any(|segment| {
+                    segment.at == at && segment.actual == actual && segment.evidence == evidence
+                }) {
+                    continue;
+                }
+                let index = r.segments.partition_point(|segment| segment.at <= at);
+                if at < r.started_at {
+                    r.started_at = at;
+                    r.actual_first = actual.clone();
+                }
+                r.segments.insert(
+                    index,
+                    Segment {
+                        at,
+                        actual,
+                        evidence: evidence.into(),
+                        detail: "完整体检独立证据，保留更新的实时连接观测".into(),
+                    },
+                );
+                r.observations += 1;
+            }
+            r.last_seen_at = r.last_seen_at.max(at);
         }
-        if direct {
+        if upgrade {
             self.queue(&id, &s.target, true, now());
         }
         self.dirty.insert(id);
@@ -830,15 +891,19 @@ impl History {
     }
 
     pub fn observe(&mut self, mut s: Sample, at: i64) {
+        if s.uncertain {
+            s.predicted = None;
+        }
         // Collapse concurrent sockets into one deterministic sample, retaining
         // their distinct exits and attribution without counting sockets as polls.
         s.bad.sort_by(|a, b| {
             (!a.direct, &a.actual, &a.detail).cmp(&(!b.direct, &b.actual, &b.detail))
         });
-        let direct = s.bad.iter().any(|hit| hit.direct && !hit.ambiguous);
+        let direct = s.bad.iter().any(|hit| hit.direct);
         let health = s.target == HEALTH;
         let business = !s.bad.is_empty();
-        let ip = s.ip_bad.is_some();
+        let unstable = s.ip_unstable.is_some();
+        let ip = s.ip_bad.is_some() || unstable;
         let deviates = business || ip || s.predicted.is_some();
         if !deviates {
             self.normal(&s, at);
@@ -853,6 +918,10 @@ impl History {
         if let Some(value) = &s.ip_bad {
             exits.insert(value.clone());
         }
+        if let Some((first, second)) = &s.ip_unstable {
+            exits.insert(format!("{first} → {second}"));
+            details.insert(format!("出口 IP 不稳定：{first} → {second}"));
+        }
         if !business && !ip {
             exits.insert(s.predicted.clone().unwrap());
         }
@@ -861,21 +930,23 @@ impl History {
             "监测能力失效"
         } else if direct {
             "业务直连"
-        } else if s.bad.iter().all(|hit| hit.ambiguous) && business {
-            "相关域名连接偏离"
         } else if business {
             "业务连接偏离"
+        } else if unstable {
+            "出口 IP 不稳定"
         } else if ip {
             "探针 IP 偏离"
         } else {
             "预计路由变化"
         };
-        let mut reason = if health {
+        let reason = if health {
             "连续超过 15 秒无法读取 Clash 连接列表，暂时无法核验出口".to_owned()
         } else if business && s.selection_confirmed && s.predicted.is_none() {
             format!("节点已切回，仍有 {} 条旧连接走其他出口", s.bad.len())
         } else if business {
             format!("{} · {evidence}", s.name)
+        } else if unstable {
+            "出口 IP 不稳定，两次独立探针样本不同，业务连接的实际 IP 未知".into()
         } else if ip {
             "两次独立探针确认 IP 偏离，业务连接的实际 IP 未知".into()
         } else if s.business_ok {
@@ -883,9 +954,6 @@ impl History {
         } else {
             "预计出口已变，暂未有业务连接".into()
         };
-        if s.bad.iter().any(|v| v.ambiguous) {
-            reason.push_str("。目标相关域名出现异常连接，所属应用未完全确认");
-        }
         let detail = if details.is_empty() {
             reason.clone()
         } else {
@@ -980,6 +1048,8 @@ impl History {
             }
         }
         live.last_bad = Some(at);
+        live.last_anomaly = Some(live.last_anomaly.unwrap_or(at).max(at));
+        live.last_business = None;
         live.current = Some(DriftItem {
             process: String::new(),
             host: String::new(),
@@ -991,6 +1061,8 @@ impl History {
             observations: row.record.as_ref().map_or(0, |r| r.observations),
             kind: if direct {
                 DriftKind::Direct
+            } else if unstable && !business {
+                DriftKind::UnstableIp
             } else if ip && !business {
                 DriftKind::ProbeIp
             } else {
@@ -1052,9 +1124,18 @@ impl History {
                 || s.normal_keys
                     .iter()
                     .any(|key| !live.prior_normal.contains(key)));
-        let idle = live.business && !fresh_business;
-        let stable = if idle {
-            live.stable = None;
+        if fresh_business {
+            live.last_business = Some(at);
+        }
+        let idle = live.business
+            && !fresh_business
+            && live.last_business.is_none_or(|last| at - last >= STABLE);
+        let stable = if live.business && !fresh_business {
+            // Empty connection lists are valid observations between short requests.
+            // Keep the clean window, but require fresh business to confirm recovery.
+            if live.last_business.is_some_and(|last| at - last >= STABLE) {
+                live.stable = None;
+            }
             false
         } else {
             at - *live.stable.get_or_insert(at) >= STABLE
@@ -1112,7 +1193,6 @@ mod tests {
                 key: 1,
                 actual: leaf.into(),
                 detail: "test".into(),
-                ambiguous: false,
                 direct: leaf == "DIRECT",
             });
         }
@@ -1316,5 +1396,192 @@ mod tests {
         h.finish_notice(true);
         assert!(h.take_notice(3000).is_none());
         assert_eq!(h.take_notice(3001).unwrap().count, 1);
+    }
+    #[test]
+    fn watch_wake_and_sparse_failures_do_not_count_as_continuous_loss() {
+        let mut h = History::default();
+        h.unavailable(0);
+        h.gap();
+        assert!(!h.failed());
+        h.unavailable(20_000);
+        assert!(h.list().is_empty());
+        h.unavailable(36_000);
+        assert!(h.list().is_empty());
+        for at in 37..=51 {
+            h.unavailable(at * 1000);
+        }
+        assert_eq!(h.list().len(), 1);
+    }
+
+    #[test]
+    fn watch_uncertain_prediction_never_creates_a_drift() {
+        let mut h = History::default();
+        let mut s = Sample::new("t", "Target", "A");
+        s.predicted = Some("B".into());
+        s.uncertain = true;
+        h.observe(s, 0);
+        assert!(h.list().is_empty());
+    }
+
+    #[test]
+    fn watch_short_normal_requests_recover_across_idle_polls() {
+        let mut h = History::default();
+        sample(&mut h, 0, "t", "B");
+        for second in 1..=31 {
+            let mut s = Sample::new("t", "Target", "A");
+            s.business_ok = second % 5 == 1;
+            if s.business_ok {
+                s.normal_keys.push(second as u64);
+            }
+            h.observe(s, second * 1000);
+            if second < 31 {
+                assert_eq!(h.list()[0].state, State::Recovering);
+            }
+        }
+        assert_eq!(h.list()[0].state, State::Recovered);
+    }
+
+    #[test]
+    fn watch_prior_independent_ip_does_not_need_an_existing_event() {
+        let mut h = History::default();
+        let mut s = Sample::new("t", "Target", "A");
+        s.ip_bad = Some("masked-sample".into());
+        h.merge_independent(s, 0);
+        assert_eq!(h.list().len(), 1);
+        assert_eq!(h.list()[0].evidence, "探针 IP 偏离");
+    }
+
+    #[test]
+    fn watch_unstable_ip_keeps_both_samples_then_upgrades_on_confirmation() {
+        let mut h = History::default();
+        let mut s = Sample::new("t", "Target", "A");
+        s.ip_unstable = Some(("masked-first".into(), "masked-second".into()));
+        h.observe(s, 0);
+        assert_eq!(
+            h.drifts().first().map(|d| d.kind),
+            Some(DriftKind::UnstableIp)
+        );
+        let r = &h.list()[0];
+        assert!(r.actual_latest.contains("masked-first"));
+        assert!(r.actual_latest.contains("masked-second"));
+        assert_eq!(r.evidence, "出口 IP 不稳定");
+        let mut s = Sample::new("t", "Target", "A");
+        s.ip_bad = Some("masked-confirmed".into());
+        h.merge_independent(s, 1000);
+        assert_eq!(h.list().len(), 1);
+        assert_eq!(h.drifts()[0].kind, DriftKind::ProbeIp);
+        assert_eq!(h.list()[0].evidence, "探针 IP 偏离");
+        assert_eq!(h.list()[0].segments.len(), 2);
+    }
+
+    #[test]
+    fn watch_independent_scan_cannot_clear_newer_live_anomaly() {
+        let mut h = History::default();
+        sample(&mut h, 2000, "t", "B");
+        let mut s = Sample::new("t", "Target", "A");
+        s.ip_bad = Some("masked-first".into());
+        h.merge_independent(s, 1000);
+        assert_eq!(h.drifts()[0].actual_display, "B");
+        assert!(h.list()[0]
+            .segments
+            .iter()
+            .any(|segment| segment.actual == "masked-first"));
+        let mut s = Sample::new("t", "Target", "A");
+        s.ip_bad = Some("masked-second".into());
+        h.merge_independent(s, 1500);
+        assert!(h.list()[0]
+            .segments
+            .iter()
+            .any(|segment| segment.actual == "masked-second"));
+        let mut normal = Sample::new("t", "Target", "A");
+        normal.business_ok = true;
+        normal.ip_ok = true;
+        h.merge_independent(normal, 1000);
+        assert_eq!(h.drifts()[0].actual_display, "B");
+        let id = &h.meta.open["t"];
+        assert_eq!(h.rows[id].live.as_ref().unwrap().ip_samples, 0);
+    }
+
+    #[test]
+    fn watch_independent_normal_ip_accepts_recovery_after_live_socket_ends() {
+        let mut h = History::default();
+        let mut s = Sample::new("t", "Target", "A");
+        s.ip_bad = Some("masked-sample".into());
+        h.observe(s, 0);
+        sample(&mut h, 1000, "t", "B");
+        for at in 2..=34 {
+            sample(&mut h, at * 1000, "t", "A");
+            if at == 2 || at == 34 {
+                let mut normal = Sample::new("t", "Target", "A");
+                normal.ip_ok = true;
+                h.merge_independent(normal, at * 1000);
+            }
+        }
+        assert_eq!(h.list()[0].state, State::Recovered);
+    }
+
+    #[test]
+    fn watch_idle_after_one_normal_request_cannot_confirm_recovery() {
+        let mut h = History::default();
+        sample(&mut h, 0, "t", "B");
+        sample(&mut h, 1000, "t", "A");
+        for at in 2..=60 {
+            sample(&mut h, at * 1000, "t", "");
+        }
+        assert_eq!(h.list()[0].state, State::IdleUnconfirmed);
+        assert!(!h.meta.open.is_empty());
+        sample(&mut h, 61_000, "t", "A");
+        assert_eq!(h.list()[0].state, State::Recovering);
+    }
+
+    #[test]
+    fn watch_uncertainty_does_not_hide_independent_ip_or_direct_evidence() {
+        let mut h = History::default();
+        let mut s = Sample::new("t", "Target", "A");
+        s.uncertain = true;
+        s.predicted = Some("untrusted".into());
+        s.ip_bad = Some("masked-sample".into());
+        s.bad.push(Hit {
+            key: 1,
+            actual: "DIRECT".into(),
+            detail: "test".into(),
+            direct: true,
+        });
+        h.merge_independent(s, 0);
+        assert!(h.list()[0].direct);
+        assert!(h.list()[0].actual_latest.contains("masked-sample"));
+        assert!(!h.list()[0].actual_latest.contains("untrusted"));
+    }
+    #[test]
+    fn watch_independent_ip_normal_survives_newer_healthy_connection_polls() {
+        let mut h = History::default();
+        let mut bad = Sample::new("t", "Target", "A");
+        bad.ip_bad = Some("masked-sample".into());
+        h.observe(bad, 0);
+        for second in 1..=35 {
+            sample(&mut h, second * 1000, "t", "A");
+            if second == 3 || second == 35 {
+                let mut normal = Sample::new("t", "Target", "A");
+                normal.ip_ok = true;
+                h.merge_independent(normal, (second - 1) * 1000);
+            }
+        }
+        assert_eq!(h.list()[0].state, State::Recovered);
+    }
+
+    #[test]
+    fn watch_old_normal_ip_cannot_clear_a_later_recurrence() {
+        let mut h = History::default();
+        let mut bad = Sample::new("t", "Target", "A");
+        bad.ip_bad = Some("masked-sample".into());
+        h.observe(bad, 0);
+        sample(&mut h, 1000, "t", "A");
+        sample(&mut h, 4000, "t", "B");
+        let mut normal = Sample::new("t", "Target", "A");
+        normal.ip_ok = true;
+        h.merge_independent(normal, 2000);
+        assert_eq!(h.drifts()[0].actual_display, "B");
+        let id = &h.meta.open["t"];
+        assert_eq!(h.rows[id].live.as_ref().unwrap().ip_samples, 0);
     }
 }

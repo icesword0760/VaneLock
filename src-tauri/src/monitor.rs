@@ -9,7 +9,7 @@ use vanelock_core::clash::{
     close_mihomo_connection_by_id, fetch_connections_only, matches_live_topology,
     revalidate_controller_instance, ClashDiscovery, LocalTopologyFingerprint, LocalTopologyWatcher,
 };
-use vanelock_core::models::{DriftItem, DriftKind, ProbeEpoch};
+use vanelock_core::models::{DriftItem, DriftKind, ProbeEpoch, ProbeState};
 use vanelock_core::sys_audit::{run_network_audit, AuditTriState, NetworkAuditSnapshot};
 
 const REVERIFY: Duration = Duration::from_secs(45);
@@ -148,10 +148,26 @@ impl LocalKey {
 
     fn relevant(&self, watched_groups: Option<&[String]>) -> Self {
         let mut key = self.clone();
+        // Full rule evidence is for prediction. Availability and per-node
+        // health are not configuration changes that can invalidate a scan.
+        if let Some(clash) = &mut key.clash {
+            clash.watch_table = None;
+        }
         if let (Some(clash), Some(groups)) = (&mut key.clash, watched_groups) {
             clash.retain_groups(groups);
         }
         key
+    }
+
+    fn confirmed_change_from(&self, old: &Self, groups: Option<&[String]>) -> bool {
+        let mut current = self.relevant(groups);
+        let previous = old.relevant(groups);
+        // Missing control-plane data is an observation gap, not proof that
+        // configuration changed. System route changes remain authoritative.
+        if current.clash.is_none() || previous.clash.is_none() {
+            current.clash = previous.clash.clone();
+        }
+        current != previous
     }
 
     fn safe_route(&self) -> bool {
@@ -168,6 +184,32 @@ impl LocalKey {
 
 fn cadence(locked: bool) -> Duration {
     Duration::from_secs(if locked { 2 } else { 10 })
+}
+
+fn controller_identity_changed(old: &ClashDiscovery, current: &ClashDiscovery) -> bool {
+    old.endpoint != current.endpoint
+        || old.mihomo_pid != current.mihomo_pid
+        || old.mihomo_exe_path != current.mihomo_exe_path
+        || old.mihomo_uid != current.mihomo_uid
+        || old.multiple_instances_detected != current.multiple_instances_detected
+}
+
+fn scan_abandoned(slot: &ScanHandle, probe: ProbeState) -> bool {
+    probe == ProbeState::Scanning
+        && slot
+            .as_ref()
+            .is_none_or(|handle| handle.inner().is_finished())
+}
+
+fn scan_due(
+    probe: ProbeState,
+    observing: bool,
+    recheck: bool,
+    locked: bool,
+    expired: bool,
+    periodic: bool,
+) -> bool {
+    probe != ProbeState::Scanning && !observing && (recheck || (locked && (expired || periodic)))
 }
 
 pub(super) fn spawn_local_clash_watcher(
@@ -256,6 +298,7 @@ pub(super) fn spawn_local_clash_watcher(
     tauri::async_runtime::spawn(async move {
         let mut local = LocalTopologyWatcher::new();
         let mut last_key: Option<LocalKey> = None;
+        let mut last_controller: Option<ClashDiscovery> = None;
         let mut last_sample = None;
         let mut last_wall = SystemTime::now();
         let mut last_scan = Instant::now();
@@ -268,18 +311,28 @@ pub(super) fn spawn_local_clash_watcher(
                 .elapsed()
                 .map_or(true, |elapsed| elapsed >= Duration::from_secs(10));
             last_wall = SystemTime::now();
-            let locked = {
+            if woke {
+                // End the previous observation interval before potentially slow
+                // discovery/audits; sleep is never continuous controller failure.
+                let mut slot = handle_slot.lock().await;
+                let mut eng = engine.lock().await;
+                abort_active_scan(&mut slot);
+                eng.bump_network_generation();
+                emit_snapshot(&app, &eng.snapshot());
+                local.request_rediscovery();
+            }
+            let (locked, rediscover) = {
                 let mut eng = engine.lock().await;
                 if eng.check_report_expiry() {
                     emit_snapshot(&app, &eng.snapshot());
                 }
-                eng.is_locked()
+                (eng.is_locked(), eng.watch_recheck_requested())
             };
+            if rediscover {
+                local.request_rediscovery();
+            }
             if woke || last_sample.is_none_or(|at: Instant| at.elapsed() >= cadence(locked)) {
                 last_sample = Some(Instant::now());
-                if woke {
-                    local = LocalTopologyWatcher::new();
-                }
                 let (clash, sys) = tokio::join!(
                     local.sample(),
                     tokio::task::spawn_blocking(run_network_audit)
@@ -297,10 +350,15 @@ pub(super) fn spawn_local_clash_watcher(
                     (eng.probe_state() == vanelock_core::models::ProbeState::Scanning)
                         .then_some(&[][..])
                 });
-                let changed = woke
-                    || last_key
-                        .as_ref()
-                        .is_some_and(|old| old.relevant(scope) != key.relevant(scope));
+                let identity_changed = last_controller
+                    .as_ref()
+                    .zip(local.discovery())
+                    .is_some_and(|(old, current)| controller_identity_changed(old, current));
+                let changed = !woke
+                    && (identity_changed
+                        || last_key
+                            .as_ref()
+                            .is_some_and(|old| key.confirmed_change_from(old, scope)));
                 if changed {
                     abort_active_scan(&mut slot);
                     eng.bump_network_generation();
@@ -308,29 +366,62 @@ pub(super) fn spawn_local_clash_watcher(
                     let _ = refresh_tx.try_send(());
                 }
                 let revision = eng.revision();
+                // Both locks are already held. Even if the coordinator itself
+                // was cancelled, it cannot leave the engine stuck in Scanning.
+                if scan_abandoned(&slot, eng.probe_state()) {
+                    if let Some(epoch) = eng.active_scan_epoch().cloned() {
+                        eng.abort_scan(&epoch);
+                    }
+                }
                 eng.observe_watch_topology(key.clash.as_ref());
                 if revision != eng.revision() {
                     emit_snapshot(&app, &eng.snapshot());
                 }
-                topology_tx.send_replace(local.discovery().cloned().map(|d| (key.clone(), d)));
-                last_key = Some(key);
+                // Keep a readable identity even while config/proxy sampling is
+                // incomplete; key.clash=None explicitly prevents active actions.
+                let controller = local
+                    .discovery()
+                    .cloned()
+                    .or_else(|| eng.watch_controller());
+                if let Some(controller) = controller {
+                    last_controller = Some(controller.clone());
+                    topology_tx.send_replace(Some((key.clone(), controller)));
+                }
+                let mut remembered = key;
+                if remembered.clash.is_none() {
+                    remembered.clash = last_key.as_ref().and_then(|old| old.clash.clone());
+                }
+                last_key = Some(remembered);
             }
-            let due = {
+            let (due, background) = {
                 let eng = engine.lock().await;
-                eng.recheck_due()
-                    || (eng.is_locked()
-                        && ((!eng.is_report_stale() && last_scan.elapsed() >= REVERIFY)
-                            || (eng.is_report_expired() && !eng.observing_topology())))
+                let recheck = eng.recheck_due();
+                let expired = eng.is_report_expired();
+                let periodic = !eng.is_report_stale() && last_scan.elapsed() >= REVERIFY;
+                (
+                    scan_due(
+                        eng.probe_state(),
+                        eng.observing_topology(),
+                        recheck,
+                        eng.is_locked(),
+                        expired,
+                        periodic,
+                    ),
+                    periodic && !recheck && !expired,
+                )
             };
             if due {
-                last_scan = Instant::now();
-                spawn_coordinated_scan(
+                let (_, started) = spawn_coordinated_scan_kind(
                     app.clone(),
                     engine.clone(),
                     profiler.clone(),
                     handle_slot.clone(),
+                    background,
                 )
                 .await;
+                if started {
+                    last_scan = Instant::now();
+                }
             }
         }
     });
@@ -423,15 +514,13 @@ fn spawn_connection_watcher(
                 continue;
             };
             let sample = topology.borrow().clone();
-            let Some((key, controller)) = sample.filter(|(key, _)| key.clash.is_some()) else {
-                let mut eng = engine.lock().await;
-                let revision = eng.revision();
-                if eng.observation_epoch().as_ref() == Some(&epoch) {
-                    eng.watch_unavailable();
-                }
-                if revision != eng.revision() {
-                    emit_snapshot(&app, &eng.snapshot());
-                }
+            let (key, controller) = match sample {
+                Some((key, controller)) => (Some(key), Some(controller)),
+                None => (None, engine.lock().await.watch_controller()),
+            };
+            // No trusted identity is a discovery gap, never an interface-read
+            // failure. The topology loop schedules rediscovery independently.
+            let Some(controller) = controller else {
                 continue;
             };
             let connections = fetch_connections_only(&controller.endpoint).await;
@@ -450,6 +539,7 @@ fn spawn_connection_watcher(
             if before != eng.revision() {
                 emit_snapshot(&app, &eng.snapshot());
             }
+            let Some(key) = key else { continue };
             if candidates.is_empty()
                 || !key.safe_route()
                 || eng.observing_topology()
@@ -567,6 +657,73 @@ mod tests {
     use super::*;
     use vanelock_core::models::{EvidenceGrade, ProtectionSession, TargetBaseline};
 
+    #[test]
+    fn identity_changes_include_endpoint_and_executable_not_only_pid() {
+        let old = ClashDiscovery {
+            endpoint: vanelock_core::clash::ClashEndpoint::LoopbackHttp {
+                addr: (std::net::Ipv4Addr::LOCALHOST, 9097).into(),
+                secret: None,
+            },
+            mihomo_exe_path: Some("synthetic-mihomo".into()),
+            mihomo_pid: Some(1),
+            mihomo_uid: None,
+            service_mode_root: false,
+            multiple_instances_detected: false,
+        };
+        assert!(!controller_identity_changed(&old, &old));
+        let mut current = old.clone();
+        current.mihomo_exe_path = Some("synthetic-mihomo-new".into());
+        assert!(controller_identity_changed(&old, &current));
+        current = old.clone();
+        current.endpoint = vanelock_core::clash::ClashEndpoint::LoopbackHttp {
+            addr: (std::net::Ipv4Addr::LOCALHOST, 9098).into(),
+            secret: None,
+        };
+        assert!(controller_identity_changed(&old, &current));
+    }
+
+    #[tokio::test]
+    async fn aborted_coordinator_no_longer_owns_a_scan() {
+        let slot = Some(tauri::async_runtime::JoinHandle::Tokio(tokio::spawn(
+            std::future::pending::<()>(),
+        )));
+        assert!(!scan_abandoned(&slot, ProbeState::Scanning));
+        slot.as_ref().unwrap().abort();
+        tokio::task::yield_now().await;
+        assert!(scan_abandoned(&slot, ProbeState::Scanning));
+        assert!(!scan_abandoned(&slot, ProbeState::Completed));
+        assert!(scan_abandoned(&None, ProbeState::Scanning));
+    }
+
+    #[test]
+    fn overdue_scan_never_reschedules_an_inflight_scan() {
+        assert!(!scan_due(
+            ProbeState::Scanning,
+            false,
+            true,
+            true,
+            true,
+            true
+        ));
+        assert!(!scan_due(ProbeState::Idle, true, true, true, true, true));
+        assert!(scan_due(ProbeState::Idle, false, false, true, true, false));
+    }
+
+    #[test]
+    fn missing_topology_is_not_a_change_and_disables_actions() {
+        let old = key();
+        let mut missing = old.clone();
+        missing.clash = None;
+        assert!(!missing.confirmed_change_from(&old, None));
+        assert!(!missing.safe_route());
+        assert!(!old.confirmed_change_from(&missing, None));
+        missing.route = Some("utun5".into());
+        assert!(missing.confirmed_change_from(&old, None));
+        let mut restarted = old.clone();
+        restarted.clash.as_mut().unwrap().mihomo_pid = Some(2);
+        assert!(restarted.confirmed_change_from(&old, None));
+    }
+
     fn session(id: &str) -> ProtectionSession {
         let base = TargetBaseline {
             target_id: "claude".into(),
@@ -601,6 +758,7 @@ mod tests {
                 ],
                 tun_device: Some("utun4".into()),
                 rules_fingerprint: 1,
+                watch_table: None,
             }),
             proxy: AuditTriState::Pass,
             proxy_detail: String::new(),

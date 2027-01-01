@@ -371,7 +371,10 @@ pub enum IpConfirmation {
     #[default]
     NotNeeded,
     Confirmed,
-    Unstable,
+    Unstable {
+        first: IpAddr,
+        second: IpAddr,
+    },
     Inconclusive,
 }
 
@@ -649,6 +652,8 @@ fn default_true() -> bool {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSnapshot {
+    #[serde(default)]
+    pub background_scan: bool,
     #[serde(default)]
     pub watch_rechecking: bool,
     #[serde(default)]

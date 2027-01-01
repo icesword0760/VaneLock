@@ -477,6 +477,29 @@ async fn spawn_coordinated_scan(
     profiler: Arc<IpRiskProfiler>,
     handle_slot: Arc<Mutex<ScanHandle>>,
 ) -> AppSnapshot {
+    spawn_coordinated_scan_kind(app, engine, profiler, handle_slot, false)
+        .await
+        .0
+}
+
+async fn bounded_scan_result<T: Send + 'static>(
+    mut worker: tokio::task::JoinSet<T>,
+    budget: Duration,
+) -> Option<T> {
+    tokio::time::timeout(budget, worker.join_next())
+        .await
+        .ok()
+        .flatten()
+        .and_then(Result::ok)
+}
+
+async fn spawn_coordinated_scan_kind(
+    app: AppHandle,
+    engine: Arc<Mutex<GuardEngine>>,
+    profiler: Arc<IpRiskProfiler>,
+    handle_slot: Arc<Mutex<ScanHandle>>,
+    background: bool,
+) -> (AppSnapshot, bool) {
     let mut slot = handle_slot.lock().await;
     let (epoch, initial_snap) = {
         let mut eng = engine.lock().await;
@@ -484,10 +507,13 @@ async fn spawn_coordinated_scan(
         if eng.probe_state() == vanelock_core::models::ProbeState::Scanning
             || eng.observing_topology()
         {
-            return eng.snapshot();
+            return (eng.snapshot(), false);
         }
         abort_active_scan(&mut slot);
         let epoch = eng.begin_scan();
+        if background {
+            eng.mark_background_scan();
+        }
         (epoch, eng.snapshot())
     };
     emit_snapshot(&app, &initial_snap);
@@ -505,19 +531,29 @@ async fn spawn_coordinated_scan(
     );
     *slot = Some(tauri::async_runtime::spawn(async move {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let scan = run_full_scan_with_confirmation(
-            epoch.clone(),
-            &targets,
-            &guarded_browsers,
-            profiler,
-            armed,
-            &baselines,
-            tx,
-        );
-        tokio::pin!(scan);
-        let report = loop {
+        // JoinSet owns the worker: cancellation of this coordinator also drops
+        // every nested probe. A panic or deadline still clears Scanning below.
+        let mut worker = tokio::task::JoinSet::new();
+        let worker_epoch = epoch.clone();
+        worker.spawn(async move {
+            let report = run_full_scan_with_confirmation(
+                worker_epoch,
+                &targets,
+                &guarded_browsers,
+                profiler,
+                armed,
+                &baselines,
+                tx,
+            )
+            .await;
+            let procs = scan_target_processes(&targets);
+            (report, procs)
+        });
+        let completion = bounded_scan_result(worker, Duration::from_secs(180));
+        tokio::pin!(completion);
+        let result = loop {
             tokio::select! {
-                result = &mut scan => break result,
+                result = &mut completion => break result,
                 Some(id) = rx.recv() => {
                     let mut eng = engine.lock().await;
                     if eng.mark_confirming(&epoch, id) {
@@ -526,12 +562,15 @@ async fn spawn_coordinated_scan(
                 }
             }
         };
-        let procs = scan_target_processes(&targets);
         let mut eng = engine.lock().await;
-        eng.apply_scan_report(report, procs);
+        if let Some((report, procs)) = result {
+            eng.apply_scan_report(report, procs);
+        } else {
+            eng.abort_scan(&epoch);
+        }
         emit_snapshot(&app, &eng.snapshot());
     }));
-    initial_snap
+    (initial_snap, true)
 }
 
 #[tauri::command]
@@ -1865,4 +1904,114 @@ mod watch_tests {
             assert_eq!(shapes.len(), 3);
         }
     }
+}
+
+#[cfg(test)]
+mod scan_coordinator_regression_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn aborted_or_panicking_scan_returns_for_engine_cleanup() {
+        let mut worker = tokio::task::JoinSet::<()>::new();
+        worker.spawn(async { panic!("synthetic scan failure") });
+        assert!(bounded_scan_result(worker, Duration::from_secs(1))
+            .await
+            .is_none());
+        let mut worker = tokio::task::JoinSet::<()>::new();
+        worker.spawn(std::future::pending());
+        worker.abort_all();
+        assert!(bounded_scan_result(worker, Duration::from_secs(1))
+            .await
+            .is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn timed_out_scan_drops_its_worker() {
+        struct Dropped(std::sync::Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for Dropped {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let dropped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let marker = Dropped(dropped.clone());
+        let mut worker = tokio::task::JoinSet::<()>::new();
+        worker.spawn(async move {
+            let _marker = marker;
+            std::future::pending::<()>().await;
+        });
+        assert!(bounded_scan_result(worker, Duration::from_secs(1))
+            .await
+            .is_none());
+        tokio::task::yield_now().await;
+        assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
+    }
+}
+
+// Exercise the actual TSX with the same Node/TypeScript dependencies used by
+// the desktop build. The test renders offline, without starting a Tauri app.
+#[test]
+fn watch_ui_history_and_background_scan_presentations() {
+    let script = r###"
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const ts = require("typescript");
+const React = require("react");
+const { renderToStaticMarkup } = require("react-dom/server");
+// Inject fixtures only at React's state initializers. Effects and Tauri IPC never run.
+require.extensions[".tsx"] = (mod, file) => {
+    const source = fs.readFileSync(file, "utf8")
+        .replace("useState<AppSnapshot | null>(null)", "useState(globalThis.fixture)")
+        .replace('useState<ActiveTab>("home")', 'useState(globalThis.tab)')
+        .replace("useState<HistoryRecord[] | null>(null)", "useState(globalThis.rows.map(historyDisplayRecord))");
+    mod._compile(ts.transpile(source, { jsx: ts.JsxEmit.ReactJSX, module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 }), file);
+};
+const App = require("./src/App.tsx").default;
+const base = {
+    os:"macos", firewallArmingSupported:false, firewallState:"disabled", firewallSeverity:"neutral",
+    serviceMode:{state:"not_installed"}, firewallPrefs:{companyDns:""}, watchStatus:"normal", probeState:"scanning",
+    sessionState:"locked_green", networkState:"healthy", backgroundScan:true, unreadCount:1,
+    session:{level:"standard",targetIds:["fixture"],baselines:{fixture:{evidence:"b",proxyChain:["A"]}}},
+    targets:[{id:"fixture",name:"示例应用",shortName:"示例应用",policy:"route_only",enabled:true}],
+    confirmingTargets:[], drifted:[], degradedTargets:[], runningProcesses:[],
+    lastReport:{epoch:{probeId:1},clashUp:true,sharedChecks:[],perTargetChecks:{},totalIssues:0,
+        observations:{fixture:{evidence:"b",proxyChain:["A"],ispSummary:"示例",sampledAt:new Date().toISOString()}}},
+};
+function render(snapshot, records) {
+    globalThis.fixture = {...base,...snapshot};
+    globalThis.tab = records ? "history" : "home";
+    globalThis.rows = records ?? [];
+    return renderToStaticMarkup(React.createElement(App));
+}
+const record = {id:"a", targetId:"fixture", targetNameSnapshot:"示例应用", expectedSnapshot:"A", actualFirst:"B", actualLatest:"B",
+    evidence:"业务连接偏离", reason:"示例应用 · 业务连接偏离", startedAt:0, endedAt:null, observedMs:2000, observations:3,
+    connectionCount:1, ignoredAt:null, readAt:null, segments:[{at:0,actual:"B",evidence:"业务连接偏离",detail:"foo、 · bar"}]};
+const states = {active:"异常仍在观测中",recovering:"异常已暂停，正在确认恢复",idle_unconfirmed:"异常连接已结束，等待新流量验证",interrupted:"监测已中断，恢复未确认",recovered:"确认恢复"};
+const rows = Object.keys(states).map((state,i)=>({...record,id:String(i),state,endedAt:i>=3?5000:null,observedMs:i===4?0:2000}));
+const legacy = {...record,id:"old",state:"interrupted",targetId:"__controller",targetNameSnapshot:"监测能力",
+    evidence:"监测能力失效",actualFirst:"无法核验出口",actualLatest:"无法核验出口",reason:"无法核验出口"};
+const history = render({},[...rows,legacy]);
+for (const label of Object.values(states)) assert(history.includes(label), label);
+for (const text of ["Clash 状态","出口待复核","累计观测异常 2 秒","命中 3 次","foo · bar"]) assert(history.includes(text),text);
+for (const text of ["瞬时命中","进行中","已持续","监测能力","无法核验出口","、 ·"]) assert(!history.includes(text),text);
+const green = render({});
+const yellow = render({sessionState:"locked_with_warnings"});
+const red = render({sessionState:"tripped_drift",watchStatus:"active"});
+const manual = render({backgroundScan:false});
+assert(green.includes("dial-locked") && !green.includes("dial-scanning") && green.includes("后台复检中"));
+assert(yellow.includes("dial-locked-warn") && red.includes("dial-tripped"));
+assert(manual.includes("dial-scanning"));
+const changed = "检测到 Clash 实例变化，正在重新确认";
+assert(render({watchStatus:"unavailable",watchMessage:changed,sessionState:"evidence_insufficient"}).includes(changed));
+const source = fs.readFileSync("src/App.tsx","utf8");
+const gate = source.indexOf("if (!snap) {\n    return (");
+assert(gate > 0);
+assert(!/\buse[A-Z]\w*\s*(<[^>]*>)?\s*\(/.test(source.slice(gate)));
+"###;
+    let status = std::process::Command::new("node")
+        .current_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(".."))
+        .args(["-e", script])
+        .status()
+        .expect("Node is needed for the React presentation tests");
+    assert!(status.success());
 }
