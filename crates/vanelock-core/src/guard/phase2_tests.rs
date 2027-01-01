@@ -1535,7 +1535,7 @@ fn watch_restart_preserves_raw_baselines_identity_and_frozen_records() {
     assert!(eng.history_list().is_empty());
     eng.checkpoint_history().unwrap().flush().unwrap();
     drop(eng);
-    std::fs::remove_dir_all(dir).unwrap();
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -1548,7 +1548,7 @@ fn watch_corruption_never_adopts_current_exit() {
     scan(&mut eng, "C");
     assert!(eng.lock(false, None).is_err());
     assert_eq!(std::fs::read(&path).unwrap(), b"broken");
-    std::fs::remove_file(path).unwrap();
+    let _ = std::fs::remove_file(path);
 }
 
 #[test]
@@ -1718,7 +1718,7 @@ fn watch_pending_notice_survives_restart_but_is_cancelled_if_no_longer_applicabl
         assert!(restarted.history.take_notice(now() + 5000).is_none());
         restarted.checkpoint_history().unwrap().flush().unwrap();
         drop(restarted);
-        std::fs::remove_file(path).unwrap();
+        let _ = std::fs::remove_file(path);
     }
 }
 
@@ -1803,7 +1803,7 @@ fn watch_sqlite_failure_alert_recovers_without_replacing_session() {
     drop(db);
     drop(store);
     drop(eng);
-    std::fs::remove_file(path).unwrap();
+    let _ = std::fs::remove_file(path);
 }
 
 #[test]
@@ -1832,5 +1832,5 @@ fn watch_notification_awaits_permission_and_rechecks_inflight_batch_on_restart()
     assert!(third.history.take_notice(now() + 70000).is_none());
     third.checkpoint_history().unwrap().flush().unwrap();
     drop(third);
-    std::fs::remove_file(path).unwrap();
+    let _ = std::fs::remove_file(path);
 }

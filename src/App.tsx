@@ -218,10 +218,6 @@ function WatchPreferences({ snap, acceptSnapshot, showToast }: SnapshotActions &
           {[7, 30, 90].map(days => <option key={days} value={days}>{days} 天</option>)}
         </select>
       </div>
-      <div className="trow">
-        <strong>Clash 控制器</strong>
-        <span className="watch-controller">{snap.controllerAddress ?? "尚未探测到"} · 自动探测</span>
-      </div>
     </section>
   );
 }
@@ -2186,18 +2182,6 @@ export default function App() {
               </div>
             )}
 
-            {watchOnly && (
-              <div className="watch-links">
-                <button className="btn-link" onClick={() => setShowResultsDetail(true)}>
-                  <Icon name="clipboard" size={13} />
-                  <span>查看检测明细{totalIssues > 0 ? " (" + totalIssues + ")" : ""}</span>
-                </button>
-                <button className="btn-link" onClick={() => setActiveTab("drills")}>
-                  <Icon name="lifebuoy" size={13} />4 段断网排查
-                </button>
-              </div>
-            )}
-
             {showBlameCard && (
               <div className={`blame-card ${quickBlame.isFault ? "is-fault" : "is-cleared"}`}>
                 <div className="blame-header">
@@ -2389,13 +2373,11 @@ export default function App() {
                   <span>{snap.staleRecords && !hasResidualFirewall ? "清除旧版保护记录" : "关闭残留防火墙"}</span>
                 </button>
               )}
-              {!watchOnly && (
-                <button className="btn-link" onClick={() => setShowResultsDetail(true)}>
-                  <Icon name="clipboard" size={13} />
-                  <span>查看检测明细{totalIssues > 0 ? ` (${totalIssues})` : ""}</span>
-                  <Icon name="arrowRight" size={12} />
-                </button>
-              )}
+              <button className="btn-link" onClick={() => setShowResultsDetail(true)}>
+                <Icon name="clipboard" size={13} />
+                <span>查看检测明细{totalIssues > 0 ? ` (${totalIssues})` : ""}</span>
+                <Icon name="arrowRight" size={12} />
+              </button>
             </div>
           </div>
         )}
@@ -2899,16 +2881,18 @@ export default function App() {
             {watchOnly && <WatchPreferences snap={snap} acceptSnapshot={acceptSnapshot} showToast={showToast} />}
 
             <div className="sec-hd">
-              <span>{snap.firewallArmingSupported ? "1. 守卫目标（全关 = 纯防裸连监控）" : "1. 守卫目标（全关 = 仅盯 TUN 接管状态）"}</span>
+              <span>{watchOnly ? "1. 守卫目标" : "1. 守卫目标（全关 = 纯防裸连监控）"}</span>
               {!isLocked && (
                 <button className="btn" onClick={() => setAddingCustom((v) => !v)}>
                   {addingCustom ? "取消" : "+ 自定义目标"}
                 </button>
               )}
             </div>
-            <div className="policy-legend">
-              检测标准可按目标自由切换：<strong>严格住宅</strong>（本土宽带 ASN + 非机房/代理）｜<strong>干净非机房</strong>（非机房且无代理风险标记）｜<strong>地区合规</strong>（支持区 + 0 直连不漂移）｜<strong>纯路由</strong>（不回显 IP，只盯代理链）。
-            </div>
+            {!watchOnly && (
+              <div className="policy-legend">
+                检测标准可按目标自由切换：<strong>严格住宅</strong>（本土宽带 ASN + 非机房/代理）｜<strong>干净非机房</strong>（非机房且无代理风险标记）｜<strong>地区合规</strong>（支持区 + 0 直连不漂移）｜<strong>纯路由</strong>（不回显 IP，只盯代理链）。
+              </div>
+            )}
 
             {addingCustom && !isLocked && (
               <div className="sec-box sec-box-muted">
@@ -2929,14 +2913,16 @@ export default function App() {
                     placeholder="纯域名（如 api.stripe.com）"
                   />
                 </div>
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-                  <select
-                    className="select-field"
-                    value={customPolicy}
-                    onChange={(e) => setCustomPolicy(e.target.value as TargetPolicy)}
-                  >
-                    <option value="route_only">纯路由：仅核验代理链，不测 IP</option>
-                  </select>
+                <div style={{ display: "flex", justifyContent: watchOnly ? "flex-end" : "space-between", alignItems: "center", gap: 8 }}>
+                  {!watchOnly && (
+                    <select
+                      className="select-field"
+                      value={customPolicy}
+                      onChange={(e) => setCustomPolicy(e.target.value as TargetPolicy)}
+                    >
+                      <option value="route_only">纯路由：仅核验代理链，不测 IP</option>
+                    </select>
+                  )}
                   <button className="btn btn-green" onClick={handleAddCustom}>
                     保存并启用
                   </button>
@@ -2973,23 +2959,25 @@ export default function App() {
                         ) : null}
                       </div>
                       <div className="trow-sub" style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 6, marginTop: 4 }}>
-                        {t.traceUrl ? (
-                          <select
-                            className="select-field select-compact"
-                            disabled={isLocked}
-                            aria-label={`${t.name} 检测标准`}
-                            value={t.policy}
-                            onChange={(e) => void handleSetTargetPolicy(t.id, e.target.value as TargetPolicy)}
-                          >
-                            <option value="strict_residential">严格住宅</option>
-                            <option value="clean_non_hosting">干净非机房</option>
-                            <option value="stable_region">地区合规</option>
-                            <option value="route_only">纯路由</option>
-                          </select>
-                        ) : (
-                          <span>纯路由守卫（不测 IP）</span>
+                        {!watchOnly && (
+                          t.traceUrl ? (
+                            <select
+                              className="select-field select-compact"
+                              disabled={isLocked}
+                              aria-label={`${t.name} 检测标准`}
+                              value={t.policy}
+                              onChange={(e) => void handleSetTargetPolicy(t.id, e.target.value as TargetPolicy)}
+                            >
+                              <option value="strict_residential">严格住宅</option>
+                              <option value="clean_non_hosting">干净非机房</option>
+                              <option value="stable_region">地区合规</option>
+                              <option value="route_only">纯路由</option>
+                            </select>
+                          ) : (
+                            <span>纯路由守卫（不测 IP）</span>
+                          )
                         )}
-                        <span>· {t.domain}</span>
+                        <span>{watchOnly ? t.domain : `· ${t.domain}`}</span>
                         {t.custom && !isLocked && (
                           <button
                             className="btn-link btn-link-danger"
@@ -3011,52 +2999,56 @@ export default function App() {
               })}
             </div>
 
-            <div className="sec-hd">2. 浏览器 WebRTC / DoH 防漏守卫（运行中自动检；勾选常驻守卫）</div>
-            <div className="sec-box">
-              {!report || (report.browsers ?? []).length === 0 ? (
-                <div className="trow-sub" style={{ padding: "6px 0" }}>
-                  本次未获得浏览器清单；不能据此确认没有运行中的浏览器或防漏已通过。
-                </div>
-              ) : (
-                (report.browsers ?? []).map((b) => {
-                  const isGuarded = (snap.guardedBrowsers ?? []).includes(b.id);
-                  return (
-                    <div key={b.id} className="trow">
-                      <div style={{ flex: 1 }}>
-                        <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 5 }}>
-                          <strong>{b.name}</strong>
-                          {reportOutdated && <span className="tag tag-pending">旧结果</span>}
-                          {b.runningUnknown ? <span className="tag tag-warn">运行状态未知</span> : b.running ? <span className="tag tag-info">运行中</span> : <span className="tag tag-pending">未运行</span>}
-                          {!b.readable ? (
-                            <span className="tag tag-pending">{b.id === "safari" ? "只读参考" : b.policyReadState === "permission_denied" ? "权限受限" : "策略读取不完整"}</span>
-                          ) : b.hardened && !b.runningUnknown && !reportOutdated ? (
-                            <span className="tag tag-pass">已加固</span>
+            {!watchOnly && (
+              <>
+                <div className="sec-hd">2. 浏览器 WebRTC / DoH 防漏守卫（运行中自动检；勾选常驻守卫）</div>
+                <div className="sec-box">
+                  {!report || (report.browsers ?? []).length === 0 ? (
+                    <div className="trow-sub" style={{ padding: "6px 0" }}>
+                      本次未获得浏览器清单；不能据此确认没有运行中的浏览器或防漏已通过。
+                    </div>
+                  ) : (
+                    (report.browsers ?? []).map((b) => {
+                      const isGuarded = (snap.guardedBrowsers ?? []).includes(b.id);
+                      return (
+                        <div key={b.id} className="trow">
+                          <div style={{ flex: 1 }}>
+                            <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 5 }}>
+                              <strong>{b.name}</strong>
+                              {reportOutdated && <span className="tag tag-pending">旧结果</span>}
+                              {b.runningUnknown ? <span className="tag tag-warn">运行状态未知</span> : b.running ? <span className="tag tag-info">运行中</span> : <span className="tag tag-pending">未运行</span>}
+                              {!b.readable ? (
+                                <span className="tag tag-pending">{b.id === "safari" ? "只读参考" : b.policyReadState === "permission_denied" ? "权限受限" : "策略读取不完整"}</span>
+                              ) : b.hardened && !b.runningUnknown && !reportOutdated ? (
+                                <span className="tag tag-pass">已加固</span>
+                              ) : (
+                                <span className="tag tag-warn">{reportOutdated ? "当前状态待复核" : b.runningUnknown ? "证据不足" : "缺防漏策略"}</span>
+                              )}
+                            </div>
+                            <div className="trow-sub">{b.note}</div>
+                          </div>
+                          {b.id !== "safari" && b.id !== "unknown" ? (
+                            <button
+                              className={`sw ${isGuarded ? "on" : ""}`}
+                              disabled={isLocked}
+                              aria-label={`常驻守卫 ${b.name}`}
+                              onClick={() => handleToggleBrowser(b.id)}
+                            />
                           ) : (
-                            <span className="tag tag-warn">{reportOutdated ? "当前状态待复核" : b.runningUnknown ? "证据不足" : "缺防漏策略"}</span>
+                            <span className="trow-sub" style={{ marginTop: 0 }}>不可读</span>
                           )}
                         </div>
-                        <div className="trow-sub">{b.note}</div>
-                      </div>
-                      {b.id !== "safari" && b.id !== "unknown" ? (
-                        <button
-                          className={`sw ${isGuarded ? "on" : ""}`}
-                          disabled={isLocked}
-                          aria-label={`常驻守卫 ${b.name}`}
-                          onClick={() => handleToggleBrowser(b.id)}
-                        />
-                      ) : (
-                        <span className="trow-sub" style={{ marginTop: 0 }}>不可读</span>
-                      )}
-                    </div>
-                  );
-                })
-              )}
-            </div>
+                      );
+                    })
+                  )}
+                </div>
+              </>
+            )}
 
             {showFirewallSettings && (
               <>
                 <div className="sec-hd">
-                  {snap.firewallArmingSupported ? "3. 底层防裸连防火墙（硬核锁定时生效）" : "3. 旧版防裸连清理（清完后自动隐藏）"}
+                  {snap.firewallArmingSupported ? "3. 底层防裸连防火墙（硬核锁定时生效）" : "2. 旧版防裸连清理（清完后自动隐藏）"}
                 </div>
                 <section className="sec-box drill-card service-mode-card" ref={serviceCardRef} tabIndex={-1} aria-label="防裸连授权模式（服务模式）">
                   <div className="drill-row service-mode-heading">
@@ -3195,7 +3187,7 @@ export default function App() {
               </>
             )}
 
-            <div className="sec-hd">{showFirewallSettings ? "4. 关于、更新与开源项目" : "3. 关于、更新与开源项目"}</div>
+            <div className="sec-hd">{watchOnly ? (showFirewallSettings ? "3. 关于、更新与开源项目" : "2. 关于、更新与开源项目") : (showFirewallSettings ? "4. 关于、更新与开源项目" : "3. 关于、更新与开源项目")}</div>
             <div className="sec-box drill-card">
               <div className="drill-row">
                 <div>
