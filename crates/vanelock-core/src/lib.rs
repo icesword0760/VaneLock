@@ -17,3 +17,5 @@ pub mod service;
 mod service_macos;
 #[cfg(windows)]
 mod service_windows;
+pub mod watch_store;
+pub mod history;

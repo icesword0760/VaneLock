@@ -110,6 +110,7 @@ impl GuardEngine {
         self.handled_ids.clear();
         self.live_incidents.clear();
         self.connection_evidence_failed = false;
+        self.start_history();
         self.recompute_session_state();
         self.bump_snapshot();
         Ok(())

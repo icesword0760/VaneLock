@@ -359,6 +359,8 @@ pub struct SanitizedIssue {
 pub struct TargetConnectionEvidence {
     pub id: String,
     pub proxy_chain: Vec<String>,
+    /// Read-only app attribution is independent of permission to disconnect.
+    pub attributed: bool,
     pub actionable: bool,
     pub process: String,
     pub host: String,
@@ -647,6 +649,24 @@ fn default_true() -> bool {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSnapshot {
+    #[serde(default)]
+    pub watch_rechecking: bool,
+    #[serde(default)]
+    pub watch_status: String,
+    #[serde(default)]
+    pub watch_message: Option<String>,
+    #[serde(default)]
+    pub controller_address: Option<String>,
+    #[serde(default)]
+    pub history_revision: u64,
+    #[serde(default)]
+    pub unread_count: usize,
+    #[serde(default)]
+    pub history_error: Option<String>,
+    #[serde(default = "default_true")]
+    pub notifications_enabled: bool,
+    #[serde(default)]
+    pub retention_days: u32,
     #[serde(default)]
     pub pure_ip_route_unconfirmed: bool,
     #[serde(default)]

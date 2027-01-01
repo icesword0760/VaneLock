@@ -178,6 +178,63 @@ pub(super) fn spawn_local_clash_watcher(
 ) {
     // Slow topology samples and the unlocked 10-second cadence must not defer
     // the next kernel check. Network changes still trigger an extra observation.
+    // Restored sessions must run even if the webview never loads.
+    let initial_app = app.clone();
+    let initial_engine = engine.clone();
+    let initial_profiler = profiler.clone();
+    let initial_slot = handle_slot.clone();
+    tauri::async_runtime::spawn(async move {
+        let restored = {
+            let eng = initial_engine.lock().await;
+            if !eng.watch_only() {
+                return;
+            }
+            eng.is_locked()
+        };
+        if restored {
+            spawn_coordinated_scan(
+                initial_app.clone(),
+                initial_engine.clone(),
+                initial_profiler,
+                initial_slot,
+            )
+            .await;
+        }
+        // The fixed batch deadline is independent of /connections latency.
+        let delivery = Arc::new(Mutex::new(()));
+        let mut timer = tokio::time::interval(Duration::from_millis(100));
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            timer.tick().await;
+            let permit = delivery.clone().try_lock_owned().ok();
+            let (notice, store, snap) = {
+                let mut eng = initial_engine.lock().await;
+                let revision = eng.revision();
+                let notice =
+                    eng.history_tick(permit.is_some() && !notification::permission_pending());
+                let store = notice.as_ref().and_then(|_| eng.checkpoint_history());
+                (
+                    notice,
+                    store,
+                    (revision != eng.revision()).then(|| eng.snapshot()),
+                )
+            };
+            if let Some(snap) = snap {
+                emit_snapshot(&initial_app, &snap);
+            }
+            if let (Some(n), Some(permit)) = (notice, permit) {
+                let engine = initial_engine.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _permit = permit;
+                    if let Some(store) = store {
+                        let _ = tokio::task::spawn_blocking(move || store.flush()).await;
+                    }
+                    let ok = notification::notify_watch(&n).await.is_ok();
+                    engine.lock().await.finish_notice(ok);
+                });
+            }
+        }
+    });
     let fw_app = app.clone();
     let (refresh_tx, mut refresh_rx) = tokio::sync::mpsc::channel::<()>(1);
     let (topology_tx, topology_rx) = tokio::sync::watch::channel(None);
@@ -250,6 +307,11 @@ pub(super) fn spawn_local_clash_watcher(
                     emit_snapshot(&app, &eng.snapshot());
                     let _ = refresh_tx.try_send(());
                 }
+                let revision = eng.revision();
+                eng.observe_watch_topology(key.clash.as_ref());
+                if revision != eng.revision() {
+                    emit_snapshot(&app, &eng.snapshot());
+                }
                 topology_tx.send_replace(local.discovery().cloned().map(|d| (key.clone(), d)));
                 last_key = Some(key);
             }
@@ -315,7 +377,8 @@ pub(super) async fn refresh_driver(app: &AppHandle, state: &AppState) {
         // already cleanly disabled, avoid spawning periodic pfctl checks in the background.
         let skip = !snap.firewall_arming_supported
             && snap.firewall_state == vanelock_core::models::FirewallState::Disabled
-            && snap.service_mode.state == vanelock_core::service_protocol::ServiceState::NotInstalled
+            && snap.service_mode.state
+                == vanelock_core::service_protocol::ServiceState::NotInstalled
             && !eng.is_locked();
         (eng.driver_handle(), skip)
     };
@@ -360,7 +423,15 @@ fn spawn_connection_watcher(
                 continue;
             };
             let sample = topology.borrow().clone();
-            let Some((key, controller)) = sample else {
+            let Some((key, controller)) = sample.filter(|(key, _)| key.clash.is_some()) else {
+                let mut eng = engine.lock().await;
+                let revision = eng.revision();
+                if eng.observation_epoch().as_ref() == Some(&epoch) {
+                    eng.watch_unavailable();
+                }
+                if revision != eng.revision() {
+                    emit_snapshot(&app, &eng.snapshot());
+                }
                 continue;
             };
             let connections = fetch_connections_only(&controller.endpoint).await;
@@ -452,9 +523,11 @@ async fn respond(
         };
         let accepted = {
             let mut eng = engine.lock().await;
-            if !eng.authorize_close(&candidate, &controller, &fresh) {
+            let Some(request) = eng.dispatch_close(&candidate, &controller, &fresh, |id| {
+                close_mihomo_connection_by_id(&controller.endpoint, id)
+            }) else {
                 continue;
-            }
+            };
             state.events.target_action(
                 EventCode::ActionStarted,
                 ReasonCode::CloseConnections,
@@ -462,9 +535,7 @@ async fn respond(
             );
             // firewall_io serializes the send with unlock. Do not block connection collection.
             drop(eng);
-            close_mihomo_connection_by_id(&controller.endpoint, &candidate.id)
-                .await
-                .is_ok()
+            request.await.is_ok()
         };
         // A 204 alone proves nothing. Bad status, changed controller or unreadable list
         // all count as unknown, never as a successful close.

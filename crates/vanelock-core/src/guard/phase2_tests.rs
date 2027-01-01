@@ -677,6 +677,7 @@ fn v031_conflict_lock_block_reason_names_offending_process_host_and_node() {
         .push(crate::models::TargetConnectionEvidence {
             id: "chrome-tab".into(),
             proxy_chain: vec!["exit-other".into(), "Other-Group".into()],
+            attributed: false,
             actionable: false,
             process: "Google Chrome Helper".into(),
             host: "claude.ai".into(),
@@ -1003,6 +1004,7 @@ fn no_trace_prefs_normalize_and_noop_settings_keep_scan() {
         &["antigravity".into()],
         &BTreeMap::new(),
         &[(
+            String::new(),
             "Custom".into(),
             "example.org".into(),
             TargetPolicy::StrictResidential,
@@ -1282,34 +1284,6 @@ fn stale_disk_records_are_visible_without_claiming_kernel_protection() {
 
 #[test]
 fn paused_arming_driver_defaults_to_standard_migrates_prefs_and_keeps_cleanup() {
-    struct PausedDriver(Arc<MockDriver>);
-    impl FirewallDriver for PausedDriver {
-        fn supports_arming(&self) -> bool {
-            false
-        }
-        fn driver_name(&self) -> &'static str {
-            self.0.driver_name()
-        }
-        fn inspect_status(&self) -> FirewallState {
-            self.0.inspect_status()
-        }
-        fn arm(&self, _cfg: &FirewallArmConfig) -> Result<FirewallState> {
-            anyhow::bail!("macOS PF paused")
-        }
-        fn hard_block(&self, _prefs: &FirewallPrefs) -> Result<FirewallState> {
-            anyhow::bail!("macOS PF paused")
-        }
-        fn disarm(&self) -> Result<FirewallState> {
-            self.0.disarm()
-        }
-        fn verify_kernel_rules(&self) -> Result<String> {
-            self.0.verify_kernel_rules()
-        }
-        fn offline_rescue_commands(&self) -> Vec<String> {
-            self.0.offline_rescue_commands()
-        }
-    }
-
     let inner = Arc::new(MockDriver::default());
     let mut eng = GuardEngine::with_driver(Arc::new(PausedDriver(inner.clone())));
     assert_eq!(eng.lock_level(), LockLevel::Standard);
@@ -1333,7 +1307,8 @@ fn paused_arming_driver_defaults_to_standard_migrates_prefs_and_keeps_cleanup() 
     assert!(eng.manage_service(true).is_err());
 
     // Standard lock works cleanly without touching PF, and disarm/cleanup stays available.
-    eng.set_target_policy("claude", TargetPolicy::RouteOnly).unwrap();
+    eng.set_target_policy("claude", TargetPolicy::RouteOnly)
+        .unwrap();
     scan(&mut eng, "A");
     eng.lock(false, None).unwrap();
     assert_eq!(eng.session_state(), SessionState::LockedGreen);
@@ -1366,4 +1341,496 @@ fn in_flight_close_attempt_is_not_dropped_by_concurrent_poll() {
     let snap = eng.snapshot();
     assert_eq!(snap.last_drift_incidents[0].action.requested, 1);
     assert_eq!(snap.last_drift_incidents[0].action.closed, 1);
+}
+
+struct PausedDriver(Arc<MockDriver>);
+impl FirewallDriver for PausedDriver {
+    fn supports_arming(&self) -> bool {
+        false
+    }
+    fn driver_name(&self) -> &'static str {
+        self.0.driver_name()
+    }
+    fn inspect_status(&self) -> FirewallState {
+        self.0.inspect_status()
+    }
+    fn arm(&self, _cfg: &FirewallArmConfig) -> Result<FirewallState> {
+        anyhow::bail!("macOS PF paused")
+    }
+    fn hard_block(&self, _prefs: &FirewallPrefs) -> Result<FirewallState> {
+        anyhow::bail!("macOS PF paused")
+    }
+    fn disarm(&self) -> Result<FirewallState> {
+        self.0.disarm()
+    }
+    fn verify_kernel_rules(&self) -> Result<String> {
+        self.0.verify_kernel_rules()
+    }
+    fn offline_rescue_commands(&self) -> Vec<String> {
+        self.0.offline_rescue_commands()
+    }
+}
+
+fn watch_engine() -> GuardEngine {
+    let mut eng = GuardEngine::with_driver(Arc::new(PausedDriver(Arc::default())));
+    only_claude(&mut eng);
+    scan(&mut eng, "A");
+    eng
+}
+
+#[test]
+fn watch_stop_rejects_old_report_and_pre_stop_scan() {
+    let mut eng = watch_engine();
+    eng.lock(false, None).unwrap();
+    let old = eng.begin_scan();
+    eng.unlock().unwrap();
+    assert!(!eng.apply_scan_report(
+        make_report(
+            old,
+            true,
+            true,
+            0,
+            0,
+            vec![make_obs("claude", EvidenceGrade::B, None, &["A"])]
+        ),
+        Ok(vec![])
+    ));
+    assert!(eng.lock(false, None).is_err());
+    scan(&mut eng, "B");
+    eng.lock(false, None).unwrap();
+    assert_eq!(
+        eng.session().unwrap().baselines["claude"].proxy_chain,
+        ["B"]
+    );
+}
+
+#[test]
+fn t34_watch_direct_makes_zero_delete_requests() {
+    let c = controller();
+    let conns = [connection("live", "Claude", "DIRECT")];
+    let mut requests = Vec::new();
+    let mut eng = watch_engine();
+    eng.lock(false, None).unwrap();
+    let candidates = eng.observe_connections(&c, &conns);
+    for candidate in &candidates {
+        eng.dispatch_close(candidate, &c, &conns, |id| {
+            requests.push(format!("DELETE /connections/{id}"))
+        });
+    }
+    assert!(requests.is_empty());
+    assert!(candidates.is_empty());
+    assert_eq!(
+        eng.snapshot().drifted[0].kind,
+        crate::models::DriftKind::Direct
+    );
+    assert!(!eng.session().unwrap().manual_recovery_required);
+    // Same session, valid candidate, capability revoked before dispatch.
+    let mut capable = locked_controller(LockLevel::Standard);
+    let candidate = capable.observe_connections(&c, &conns).remove(0);
+    let driver = capable.driver.clone();
+    capable.driver = Arc::new(PausedDriver(Arc::default()));
+    capable.dispatch_close(&candidate, &c, &conns, |id| {
+        requests.push(format!("DELETE /connections/{id}"))
+    });
+    assert!(requests.is_empty());
+    capable.driver = driver;
+    capable.dispatch_close(&candidate, &c, &conns, |id| {
+        requests.push(format!("DELETE /connections/{id}"))
+    });
+    assert_eq!(requests, ["DELETE /connections/live"]);
+}
+
+#[test]
+fn watch_restart_preserves_raw_baselines_identity_and_frozen_records() {
+    let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
+    let path = dir.join("monitor.db");
+    let fresh = || {
+        let mut e = watch_engine();
+        e.set_target_policy("claude", TargetPolicy::StrictResidential)
+            .unwrap();
+        e.open_history(&path);
+        e
+    };
+    let mut eng = fresh();
+    let epoch = eng.begin_scan();
+    eng.apply_scan_report(
+        make_report(
+            epoch,
+            true,
+            true,
+            0,
+            0,
+            vec![make_obs(
+                "claude",
+                EvidenceGrade::A,
+                Some("192.0.2.10"),
+                &["A", "Group"],
+            )],
+        ),
+        Ok(vec![]),
+    );
+    let mut draft = eng.clone();
+    draft.lock(false, None).unwrap();
+    eng.complete_lock(draft).unwrap();
+    let id = eng.session().unwrap().session_id.clone();
+    eng.observe_connections(&controller(), &[connection("one", "Claude", "B")]);
+    let event_id = eng.history_list()[0].id.clone();
+    let at = now();
+    assert!(eng.history.take_notice(at + 2000).is_some());
+    eng.finish_notice(true);
+    // An uncommitted operation must not stop the live session on disk.
+    eng.clone().unlock().unwrap();
+    eng.checkpoint_history().unwrap().flush().unwrap();
+    drop(eng);
+    let mut eng = fresh();
+    assert!(eng.snapshot().watch_rechecking && eng.recheck_due());
+    let session = eng.session().unwrap();
+    assert_eq!(session.session_id, id);
+    assert_eq!(session.locked_rules_fingerprint, Some(1));
+    assert_eq!(session.locked_mode.as_deref(), Some("rule"));
+    let b = &session.baselines["claude"];
+    assert_eq!(b.raw_ip.as_deref(), Some("192.0.2.10"));
+    assert_eq!(b.proxy_chain, ["A", "Group"]);
+    assert_eq!(b.evidence, EvidenceGrade::A);
+    assert!(!serde_json::to_string(&eng.snapshot())
+        .unwrap()
+        .contains("192.0.2.10"));
+    assert_eq!(
+        eng.history_list()[0].state,
+        crate::history::State::Interrupted
+    );
+    scan(&mut eng, "B");
+    assert_eq!(eng.snapshot().watch_status, "active");
+    assert_eq!(eng.history_list()[0].id, event_id);
+    assert!(eng.history.take_notice(at + 5000).is_none());
+    assert!(eng.toggle_target("claude").is_err());
+    eng.set_monitor_preferences(false, 7).unwrap();
+    eng.unlock().unwrap();
+    eng.checkpoint_history().unwrap().flush().unwrap();
+    drop(eng);
+    let mut eng = fresh();
+    assert!(!eng.is_locked());
+    assert_eq!(eng.snapshot().retention_days, 7);
+    assert!(!eng.snapshot().notifications_enabled);
+    assert_eq!(
+        eng.history_list()[0].state,
+        crate::history::State::Interrupted
+    );
+    let old = serde_json::to_value(eng.history_list()).unwrap();
+    assert!(old[0]["expectedSnapshot"]
+        .as_str()
+        .unwrap()
+        .starts_with("A"));
+    assert_eq!(old[0]["hasGap"], true);
+    eng.set_target_policy("claude", TargetPolicy::RouteOnly)
+        .unwrap();
+    scan(&mut eng, "C");
+    eng.lock(false, None).unwrap();
+    assert_eq!(serde_json::to_value(eng.history_list()).unwrap(), old);
+    eng.history_action("clear", None).unwrap();
+    assert_eq!(
+        eng.session().unwrap().baselines["claude"].proxy_chain,
+        ["C"]
+    );
+    assert!(eng.history_list().is_empty());
+    eng.checkpoint_history().unwrap().flush().unwrap();
+    drop(eng);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn watch_corruption_never_adopts_current_exit() {
+    let path = std::env::temp_dir().join(Uuid::new_v4().to_string());
+    std::fs::write(&path, b"broken").unwrap();
+    let mut eng = watch_engine();
+    eng.open_history(&path);
+    assert!(eng.snapshot().history_error.is_some());
+    scan(&mut eng, "C");
+    assert!(eng.lock(false, None).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), b"broken");
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn watch_mixed_traffic_and_old_scan_cannot_overwrite_direct() {
+    let mut eng = watch_engine();
+    eng.lock(false, None).unwrap();
+    let ep = eng.begin_scan();
+    let c = controller();
+    let conns = [
+        connection("ok", "Claude", "A"),
+        connection("bad", "Claude", "DIRECT"),
+    ];
+    eng.observe_connections(&c, &conns);
+    eng.apply_scan_report(
+        make_report(
+            ep,
+            true,
+            true,
+            0,
+            0,
+            vec![make_obs("claude", EvidenceGrade::B, None, &["A"])],
+        ),
+        Ok(vec![]),
+    );
+    assert_eq!(eng.snapshot().watch_status, "direct");
+    assert_eq!(eng.history_list().len(), 1);
+    let before = eng.snapshot().history_revision;
+    eng.history_action("read_all", None).unwrap();
+    for _ in 0..64 {
+        eng.observe_connections(&c, &conns);
+    }
+    let snap = eng.snapshot();
+    assert!(snap.history_revision > before);
+    assert_eq!(snap.unread_count, 0);
+    assert_eq!(snap.watch_status, "direct");
+    let r = serde_json::to_value(eng.history_list()).unwrap();
+    assert_eq!(r[0]["connectionCount"], 1);
+    assert_eq!(r[0]["observations"], 65);
+    eng.connection_read_failed(&eng.observation_epoch().unwrap());
+    assert_ne!(eng.snapshot().watch_status, "normal");
+    eng.observe_connections(&c, &[]);
+    assert_eq!(eng.snapshot().watch_status, "idle_unconfirmed");
+}
+
+#[test]
+fn watch_anticipated_route_and_sticky_connections_are_different() {
+    let mut eng = watch_engine();
+    eng.last_report
+        .as_mut()
+        .unwrap()
+        .observations
+        .get_mut("claude")
+        .unwrap()
+        .proxy_chain
+        .push("Group".into());
+    eng.lock(false, None).unwrap();
+    let mut fp = crate::clash::LocalTopologyFingerprint {
+        mihomo_pid: Some(42),
+        configs_fingerprint: 0,
+        mode: "rule".into(),
+        group_choices: vec![("Group".into(), "B".into())],
+        tun_device: Some("utun4".into()),
+        rules_fingerprint: 1,
+    };
+    eng.observe_watch_topology(Some(&fp));
+    eng.observe_connections(&controller(), &[]);
+    assert!(eng
+        .snapshot()
+        .watch_message
+        .unwrap()
+        .contains("预计出口已变"));
+    assert_eq!(
+        serde_json::to_value(eng.history_list()).unwrap()[0]["connectionCount"],
+        0
+    );
+    fp.group_choices[0].1 = "A".into();
+    eng.observe_watch_topology(Some(&fp));
+    eng.observe_connections(
+        &controller(),
+        &[
+            connection("old", "Claude", "B"),
+            connection("ok", "Claude", "A"),
+        ],
+    );
+    assert!(eng
+        .snapshot()
+        .watch_message
+        .unwrap()
+        .contains("仍有 1 条旧连接"));
+    assert_eq!(eng.history_list().len(), 1);
+}
+
+#[test]
+fn watch_shared_domain_attribution_is_explicit_and_not_actionable() {
+    let mut conn = connection("unknown", "", "DIRECT");
+    conn.metadata.host = "example.googleapis.com".into();
+    let target = default_targets()
+        .into_iter()
+        .find(|t| t.id == "antigravity")
+        .unwrap();
+    let evidence = crate::probe::watch_connection_evidence(&target, &[conn]);
+    assert_eq!(evidence.len(), 1);
+    assert!(!evidence[0].actionable);
+}
+
+#[test]
+fn watch_one_targets_missing_ip_does_not_block_another_targets_recovery() {
+    let mut eng = watch_engine();
+    eng.toggle_target("codex").unwrap();
+    let ep = eng.begin_scan();
+    eng.apply_scan_report(
+        make_report(
+            ep,
+            true,
+            true,
+            0,
+            0,
+            vec![
+                make_obs("claude", EvidenceGrade::B, None, &["A"]),
+                make_obs("codex", EvidenceGrade::A, Some("192.0.2.8"), &["A"]),
+            ],
+        ),
+        Ok(vec![]),
+    );
+    eng.lock(false, None).unwrap();
+    eng.observe_connections(&controller(), &[connection("bad", "Claude", "B")]);
+    let ep = eng.begin_scan();
+    eng.apply_scan_report(
+        make_report(
+            ep,
+            true,
+            true,
+            0,
+            0,
+            vec![
+                make_obs("claude", EvidenceGrade::B, None, &["B"]),
+                make_obs("codex", EvidenceGrade::B, None, &["A"]),
+            ],
+        ),
+        Ok(vec![]),
+    );
+    eng.observe_connections(&controller(), &[connection("ok", "Claude", "A")]);
+    assert_eq!(
+        eng.history_list()[0].state,
+        crate::history::State::Recovering
+    );
+}
+
+#[test]
+fn watch_pending_notice_survives_restart_but_is_cancelled_if_no_longer_applicable() {
+    for continued in [true, false] {
+        let path = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        let mut eng = watch_engine();
+        eng.open_history(&path);
+        eng.lock(false, None).unwrap();
+        eng.observe_connections(&controller(), &[connection("one", "Claude", "B")]);
+        eng.checkpoint_history().unwrap().flush().unwrap();
+        drop(eng);
+        let mut restarted = watch_engine();
+        restarted.open_history(&path);
+        assert!(restarted.history.take_notice(now() + 2000).is_none());
+        scan(&mut restarted, if continued { "B" } else { "A" });
+        assert_eq!(
+            restarted.history.take_notice(now() + 3000).is_some(),
+            continued
+        );
+        assert!(restarted.history.take_notice(now() + 5000).is_none());
+        restarted.checkpoint_history().unwrap().flush().unwrap();
+        drop(restarted);
+        std::fs::remove_file(path).unwrap();
+    }
+}
+
+#[test]
+fn watch_older_scan_can_add_direct_but_must_preserve_latest_live_route() {
+    let mut eng = watch_engine();
+    eng.lock(false, None).unwrap();
+    let ep = eng.begin_scan();
+    eng.observe_connections(&controller(), &[connection("other", "Claude", "B")]);
+    eng.apply_scan_report(
+        make_report(
+            ep,
+            true,
+            true,
+            0,
+            0,
+            vec![make_obs("claude", EvidenceGrade::B, None, &["DIRECT"])],
+        ),
+        Ok(vec![]),
+    );
+    assert_eq!(eng.snapshot().drifted[0].actual_display, "B");
+    let r = serde_json::to_value(eng.history_list()).unwrap();
+    assert_eq!(r[0]["direct"], true);
+    assert_eq!(r[0]["actualLatest"], "B");
+    assert!(eng.history.take_notice(now() + 2000).unwrap().direct);
+}
+
+#[test]
+fn watch_preexisting_normal_socket_is_not_new_business() {
+    let mut eng = watch_engine();
+    eng.lock(false, None).unwrap();
+    let c = controller();
+    let old = connection("old", "Claude", "A");
+    eng.observe_connections(&c, &[old.clone(), connection("bad", "Claude", "B")]);
+    eng.observe_connections(&c, &[old]);
+    assert_eq!(eng.snapshot().watch_status, "idle_unconfirmed");
+    eng.observe_connections(&c, &[connection("fresh", "Claude", "A")]);
+    assert_eq!(eng.snapshot().watch_status, "recovering");
+}
+
+#[test]
+fn watch_unattributed_direct_does_not_consume_confirmed_upgrade() {
+    let mut eng = watch_engine();
+    eng.lock(false, None).unwrap();
+    eng.observe_connections(&controller(), &[connection("uncertain", "", "DIRECT")]);
+    assert_eq!(eng.snapshot().watch_status, "active");
+    assert!(!eng.history.take_notice(now() + 2000).unwrap().direct);
+    eng.observe_connections(
+        &controller(),
+        &[connection("confirmed", "Claude", "DIRECT")],
+    );
+    assert_eq!(eng.snapshot().watch_status, "direct");
+    assert!(eng.history.take_notice(now() + 3000).unwrap().direct);
+}
+
+#[test]
+fn watch_sqlite_failure_alert_recovers_without_replacing_session() {
+    use rusqlite::Connection;
+    let path = std::env::temp_dir().join(Uuid::new_v4().to_string());
+    let mut eng = watch_engine();
+    eng.open_history(&path);
+    eng.lock(false, None).unwrap();
+    let sid = eng.session().unwrap().session_id.clone();
+    let store = eng.checkpoint_history().unwrap();
+    store.flush().unwrap();
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER no_disk BEFORE INSERT ON events BEGIN SELECT RAISE(ABORT,'full'); END;",
+    )
+    .unwrap();
+    eng.observe_connections(&controller(), &[connection("one", "Claude", "B")]);
+    assert!(store.flush().is_err());
+    eng.history_tick(false);
+    let snap = eng.snapshot();
+    assert!(snap.history_error.unwrap().contains("监测仍在运行"));
+    assert_eq!(snap.session.unwrap().session_id, sid);
+    assert_eq!(snap.watch_status, "active");
+    db.execute_batch("DROP TRIGGER no_disk").unwrap();
+    store.flush().unwrap();
+    assert!(eng.snapshot().history_error.is_none());
+    assert_eq!(eng.history_list().len(), 1);
+    drop(db);
+    drop(store);
+    drop(eng);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn watch_notification_awaits_permission_and_rechecks_inflight_batch_on_restart() {
+    let path = std::env::temp_dir().join(Uuid::new_v4().to_string());
+    let mut eng = watch_engine();
+    eng.open_history(&path);
+    eng.lock(false, None).unwrap();
+    eng.observe_connections(&controller(), &[connection("one", "Claude", "B")]);
+    assert!(eng.history_tick(false).is_none());
+    let first = eng.history.take_notice(now() + 2000).unwrap();
+    eng.checkpoint_history().unwrap().flush().unwrap();
+    drop(eng);
+    let mut second = watch_engine();
+    second.open_history(&path);
+    assert!(second.history.take_notice(now() + 3000).is_none());
+    scan(&mut second, "B");
+    let retried = second.history.take_notice(now() + 4000).unwrap();
+    assert_eq!(retried.identifier, first.identifier);
+    second.finish_notice(true);
+    second.checkpoint_history().unwrap().flush().unwrap();
+    drop(second);
+    let mut third = watch_engine();
+    third.open_history(&path);
+    scan(&mut third, "B");
+    assert!(third.history.take_notice(now() + 70000).is_none());
+    third.checkpoint_history().unwrap().flush().unwrap();
+    drop(third);
+    std::fs::remove_file(path).unwrap();
 }

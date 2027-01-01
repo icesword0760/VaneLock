@@ -2395,12 +2395,49 @@ pub fn target_connection_evidence(
             TargetConnectionEvidence {
                 id: conn.id.clone(),
                 proxy_chain: conn.chains.clone(),
+                attributed: target.custom || is_target_process(target, conn),
                 actionable: actionable.contains(&(conn as *const MihomoConnection as usize)),
                 process: conn.metadata.process.clone(),
                 host,
             }
         })
         .collect()
+}
+
+/// Read-only attribution for shared domains. An unidentified socket can
+/// warn, but never authorize a close or establish application recovery.
+pub(crate) fn watch_connection_evidence(
+    target: &WatchTarget,
+    conns: &[MihomoConnection],
+) -> Vec<TargetConnectionEvidence> {
+    let mut items = target_connection_evidence(target, conns);
+    if target
+        .related_domains
+        .iter()
+        .any(|d| is_broad_shared_domain(d))
+    {
+        for conn in conns.iter().filter(|c| {
+            !c.chains.is_empty()
+                && c.metadata.process.trim().is_empty()
+                && c.metadata.process_path.trim().is_empty()
+                && connection_matches_domain(target, c)
+                && !connection_matches_dedicated_domain(target, c)
+        }) {
+            items.push(TargetConnectionEvidence {
+                id: conn.id.clone(),
+                proxy_chain: conn.chains.clone(),
+                attributed: false,
+                actionable: false,
+                process: String::new(),
+                host: if conn.metadata.host.is_empty() {
+                    conn.metadata.sniff_host.clone()
+                } else {
+                    conn.metadata.host.clone()
+                },
+            });
+        }
+    }
+    items
 }
 
 /// Destructive actions require a known executable in an official installation layout.

@@ -5,6 +5,7 @@ pub use drift::CloseCandidate;
 use std::time::{Duration, Instant};
 
 use crate::firewall::{FirewallArmConfig, FirewallDriver};
+use crate::history::{now, History, HistoryRecord, Notice};
 use crate::models::{
     default_targets, mask_ip, normalize_valid_domain, short_ip_fingerprint, AppSnapshot, DriftItem,
     EvidenceGrade, FirewallPrefs, FirewallState, LockLevel, NetworkState, ProbeEpoch, ProbeState,
@@ -34,6 +35,11 @@ pub struct PrefsStateBackup {
 
 #[derive(Clone)]
 pub struct GuardEngine {
+    history: History,
+    conn_failed_probe: Option<u64>,
+    watch_unverified: std::collections::BTreeSet<String>,
+    watch_routes: BTreeMap<String, String>,
+    last_topology: Option<crate::clash::LocalTopologyFingerprint>,
     driver: Arc<dyn FirewallDriver>,
     bound_tun_device: Option<String>,
     recorded_tun_device: Option<String>,
@@ -113,6 +119,11 @@ impl GuardEngine {
             LockLevel::Standard
         };
         Self {
+            history: History::default(),
+            conn_failed_probe: None,
+            watch_unverified: Default::default(),
+            watch_routes: BTreeMap::new(),
+            last_topology: None,
             os: os.to_string(),
             snapshot_revision: 1,
             firewall_state: initial.state,
@@ -155,12 +166,128 @@ impl GuardEngine {
         }
     }
 
+    pub fn firewall_verification_unavailable(&self) -> bool {
+        self.verification_unavailable
+    }
+
+    pub fn watch_only(&self) -> bool {
+        !self.driver.supports_arming()
+    }
+
+    pub fn open_history(&mut self, path: &std::path::Path) {
+        if !self.watch_only() {
+            return;
+        }
+        match History::open(path, &self.targets) {
+            Ok((history, session)) => {
+                self.history = history;
+                self.session = session;
+                if self.session.is_some() {
+                    self.session_state = SessionState::EvidenceInsufficient;
+                    self.report_stale = true;
+                    self.settle_until = Some(Instant::now());
+                }
+            }
+            Err(_) => self.history.restore_error = true,
+        }
+        self.bump_snapshot();
+    }
+
+    fn start_history(&mut self) {
+        if self.watch_only() {
+            self.history
+                .start(self.session.as_ref().unwrap(), &self.targets);
+        }
+    }
+
+    pub fn history_list(&self) -> Vec<HistoryRecord> {
+        self.history.list()
+    }
+    pub fn history_recap(&self, id: &str) -> Result<String> {
+        self.history.recap(id)
+    }
+    pub fn history_action(&mut self, action: &str, id: Option<&str>) -> Result<()> {
+        anyhow::ensure!(
+            self.watch_only() && !self.history.restore_error,
+            "监测记录不可用"
+        );
+        self.history.action(action, id, now())?;
+        self.bump_snapshot();
+        Ok(())
+    }
+    pub fn set_monitor_preferences(&mut self, enabled: bool, days: u32) -> Result<()> {
+        anyhow::ensure!(
+            self.watch_only() && !self.history.restore_error,
+            "监测记录不可用"
+        );
+        self.history.preferences(enabled, days)?;
+        self.bump_snapshot();
+        Ok(())
+    }
+    pub fn checkpoint_history(&mut self) -> Option<crate::watch_store::Store> {
+        self.history.checkpoint()
+    }
+    pub fn finish_notice(&mut self, success: bool) {
+        self.history.finish_notice(success);
+    }
+    pub fn history_tick(&mut self, delivery_ready: bool) -> Option<Notice> {
+        let at = now();
+        if self.history.tick(at) {
+            self.bump_snapshot();
+        }
+        if delivery_ready {
+            self.history.take_notice(at)
+        } else {
+            None
+        }
+    }
+
+    fn watch_status(&self) -> (&'static str, Option<String>) {
+        let (status, message) = self.history.status();
+        if matches!(status, "idle" | "rechecking") {
+            return (status, message);
+        }
+        if self.history.failed()
+            || self.report_stale
+            || self.is_report_expired()
+            || !self.confirming_targets.is_empty()
+            || !self.degraded_targets.is_empty() && status == "normal"
+        {
+            let note = if self.history.failed() {
+                "控制器或连接列表不可用，暂时无法核验出口"
+            } else if !self.confirming_targets.is_empty() {
+                "正在复核探针 IP"
+            } else {
+                "正在重新核验出口与网络状态"
+            };
+            if matches!(status, "active" | "direct") {
+                return (
+                    status,
+                    Some(format!("{}。{note}", message.unwrap_or_default())),
+                );
+            }
+            return ("unavailable", Some(note.into()));
+        }
+        (status, message)
+    }
+
+    fn watch_copy(&self, text: String) -> String {
+        if self.watch_only() {
+            text.replace("标准锁定", "监测")
+                .replace("再锁定", "再开始监测")
+                .replace("锁定为代理基线", "用作监测基准")
+                .replace("锁定", "开始监测")
+        } else {
+            text
+        }
+    }
+
     pub fn apply_persisted_prefs(
         &mut self,
         lock_level: LockLevel,
         enabled_preset_ids: &[String],
         preset_policies: &BTreeMap<String, TargetPolicy>,
-        custom_targets: &[(String, String, TargetPolicy, bool)],
+        custom_targets: &[(String, String, String, TargetPolicy, bool)],
         guarded_browsers: &[String],
         firewall_prefs: FirewallPrefs,
     ) {
@@ -187,7 +314,7 @@ impl GuardEngine {
             }
         }
         self.targets.retain(|t| !t.custom);
-        for (name, domain, _policy, enabled) in custom_targets {
+        for (id, name, domain, _policy, enabled) in custom_targets {
             if let Some(norm_domain) = normalize_valid_domain(domain) {
                 let clean_name = name.trim();
                 if clean_name.is_empty() {
@@ -195,7 +322,15 @@ impl GuardEngine {
                 }
                 let short_name: String = clean_name.chars().take(10).collect();
                 self.targets.push(WatchTarget {
-                    id: format!("custom_{}", Uuid::new_v4().simple()),
+                    id: if id
+                        .strip_prefix("custom_")
+                        .is_some_and(|s| Uuid::parse_str(s).is_ok())
+                        && !self.targets.iter().any(|t| t.id == *id)
+                    {
+                        id.clone()
+                    } else {
+                        format!("custom_{}", Uuid::new_v4().simple())
+                    },
                     name: clean_name.to_string(),
                     short_name,
                     domain: norm_domain,
@@ -382,6 +517,11 @@ impl GuardEngine {
     }
 
     pub fn connection_read_failed(&mut self, epoch: &ProbeEpoch) -> bool {
+        if self.watch_only() && self.observation_epoch().as_ref() == Some(epoch) {
+            let revision = self.revision();
+            self.watch_unavailable();
+            return self.revision() != revision;
+        }
         if self.observation_epoch().as_ref() != Some(epoch) || self.connection_evidence_failed {
             return false;
         }
@@ -446,6 +586,11 @@ impl GuardEngine {
     }
 
     pub fn bump_network_generation(&mut self) {
+        if self.watch_only() {
+            self.history.gap();
+            self.watch_routes.clear();
+            self.last_topology = None;
+        }
         self.network_generation += 1;
         self.network_state = NetworkState::Reconnecting;
         self.settle_until = Some(Instant::now() + Duration::from_secs(5));
@@ -524,6 +669,11 @@ impl GuardEngine {
             .retain(|_, seen| *seen >= report.epoch.probe_id);
         self.connection_evidence_failed = report.clash_up && !report.connections_readable;
         self.last_report = Some(report);
+        if self.watch_only() && self.is_locked() {
+            self.apply_watch_scan();
+            self.bump_snapshot();
+            return true;
+        }
         self.recompute_session_state();
         // A status refresh is not a new observation. Count only newly sampled events.
         let sampled: Vec<_> = self
@@ -544,7 +694,7 @@ impl GuardEngine {
         }
         if level == LockLevel::Hardcore && !self.driver.supports_arming() {
             return Err(anyhow!(
-                "macOS 系统级 PF 硬核防裸连已暂停（规避 macOS 内核 PF 死锁），请使用标准锁定（支持实时监控与自动掐断异常连接）"
+                "macOS 系统级 PF 硬核防裸连已暂停（规避 macOS 内核 PF 死锁），请使用持续监测（仅记录和提醒，不断开连接）"
             ));
         }
         if self.lock_level == level {
@@ -676,6 +826,9 @@ impl GuardEngine {
 
     /// Single source of truth for whether locking is currently allowed (shared by UI & `lock()`; Codex NEW-P1-02!).
     pub fn evaluate_lock_eligibility(&self) -> Result<BTreeMap<String, TargetBaseline>, String> {
+        if self.watch_only() && self.history.restore_error {
+            return Err("无法恢复原监测基准，请检查本地记录".into());
+        }
         if self.probe_state == ProbeState::Scanning || self.active_probe.is_some() {
             return Err("正在检测中，请等待检测完成后再锁定".to_string());
         }
@@ -851,6 +1004,7 @@ impl GuardEngine {
     pub fn lock(&mut self, allow_warnings: bool, expected_probe_id: Option<u64>) -> Result<()> {
         let baselines = self
             .evaluate_lock_eligibility()
+            .map_err(|s| self.watch_copy(s))
             .map_err(|msg| anyhow!(msg))?;
         let report = self.last_report.as_ref().unwrap();
         // Count a missing IP once. Also protect callers that built a report without its warning.
@@ -913,6 +1067,7 @@ impl GuardEngine {
         self.degraded_targets.clear();
         self.handled_ids.clear();
         self.live_incidents.clear();
+        self.start_history();
         self.recompute_session_state();
         self.bump_snapshot();
         Ok(())
@@ -1011,6 +1166,10 @@ impl GuardEngine {
     }
 
     fn reset_session(&mut self) {
+        self.history.stop();
+        self.watch_unverified.clear();
+        self.watch_routes.clear();
+        self.last_topology = None;
         self.session = None;
         self.connection_evidence_failed = false;
         self.handled_ids.clear();
@@ -1019,11 +1178,23 @@ impl GuardEngine {
         self.last_drift_incidents.clear();
         self.degraded_targets.clear();
         self.session_state = SessionState::Unlocked;
-        self.cancel_active_scan(false);
+        self.cancel_active_scan(!self.driver.supports_arming());
         self.bump_snapshot();
     }
 
     /// Full state snapshot/restore helper for atomic rollback if validation or disk persistence fails (Codex NEW-P1-07).
+    pub fn commit_saved_preferences(&mut self, draft: Self) {
+        if self.target_revision != draft.target_revision {
+            self.cancel_active_scan(true);
+        }
+        self.target_revision = draft.target_revision;
+        self.targets = draft.targets;
+        self.lock_level = draft.lock_level;
+        self.guarded_browsers = draft.guarded_browsers;
+        self.firewall_prefs = draft.firewall_prefs;
+        self.bump_snapshot();
+    }
+
     pub fn backup_prefs_state(&self) -> PrefsStateBackup {
         PrefsStateBackup {
             lock_level: self.lock_level,
@@ -1055,11 +1226,40 @@ impl GuardEngine {
         } else {
             match self.evaluate_lock_eligibility() {
                 Ok(_) => (true, None),
-                Err(reason) => (false, Some(reason)),
+                Err(reason) => (false, Some(self.watch_copy(reason))),
             }
         };
         let (firewall_label, firewall_detail, firewall_severity) = self.firewall_copy();
+        let (watch_status, watch_message) = self.watch_status();
+        let controller_address = self
+            .last_report
+            .as_ref()
+            .and_then(|r| r.controller.as_ref())
+            .map(|ctrl| match &ctrl.endpoint {
+                crate::clash::ClashEndpoint::LoopbackHttp { addr, .. } => addr.to_string(),
+                #[cfg(unix)]
+                crate::clash::ClashEndpoint::UnixSocket(_) => "本机 Unix Socket".into(),
+            });
+        let mut last_report = self.last_report.clone();
+        if let Some(report) = last_report.as_mut().filter(|_| self.watch_only()) {
+            for item in report
+                .shared_checks
+                .iter_mut()
+                .chain(report.per_target_checks.values_mut().flatten())
+            {
+                if item.detail.contains("自动掐断") {
+                    item.badge = "仅监测".into();
+                    item.detail = "macOS 持续监测出口变化，仅记录和提醒，不断开连接。".into();
+                } else if item.detail.contains("锁定") {
+                    item.detail = self.watch_copy(std::mem::take(&mut item.detail));
+                }
+            }
+        }
         AppSnapshot {
+            watch_status:watch_status.into(),watch_message,controller_address,
+            watch_rechecking:self.history.rechecking,history_revision:self.history.revision(),
+            unread_count:self.history.unread(),history_error:self.history.error(),
+            retention_days:self.history.retention(),notifications_enabled:self.history.enabled(),
             pure_ip_route_unconfirmed: !self.report_stale
                 && !self.is_report_expired()
                 && self.last_report.as_ref().is_some_and(|r| {
@@ -1084,7 +1284,7 @@ impl GuardEngine {
             phase_notice: if self.driver.supports_arming() {
                 "硬核锁定启用系统防火墙并自动掐断异常连接；标准锁定不改动系统防火墙，仍实时监控并自动掐断已确认偏离的连接。"
             } else {
-                "macOS 标准锁定：实时监控出口与代理链，发现偏离自动经 Clash 掐断异常连接并留档复核（不修改系统 PF 防火墙，避免内核死锁）。"
+                "macOS 持续监测出口与代理链。仅记录和提醒，不断开连接，不修改防火墙。"
             }
             .to_string(),
             firewall_state: self.firewall_state,
@@ -1106,7 +1306,7 @@ impl GuardEngine {
             degraded_targets: self.degraded_targets.clone(),
             running_processes: self.running_processes.clone(),
             process_scan_error: self.process_scan_error.clone(),
-            last_report: self.last_report.clone(),
+            last_report,
             network_generation: self.network_generation,
             target_revision: self.target_revision,
         }
@@ -1129,6 +1329,7 @@ mod tests {
                 vec![crate::models::TargetConnectionEvidence {
                     id: format!("test-{tid}"),
                     proxy_chain: chain.iter().map(|s| s.to_string()).collect(),
+                    attributed: true,
                     actionable: true,
                     process: tid.to_string(),
                     host: format!("{tid}.example"),

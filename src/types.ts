@@ -198,7 +198,49 @@ export interface ServiceModeStatus {
   detail: string | null;
 }
 
+export type WatchStatus = "idle" | "rechecking" | "normal" | "unavailable" | "active" | "direct" | "recovering" | "idle_unconfirmed";
+
+export interface HistoryRecord {
+  id: string;
+  targetId: string;
+  targetNameSnapshot: string;
+  expectedSnapshot: string;
+  actualFirst: string;
+  actualLatest: string;
+  segments: { at: number; actual: string; evidence: string; detail: string }[];
+  startedAt: number;
+  lastSeenAt: number;
+  endedAt: number | null;
+  observedMs: number;
+  connectionCount: number;
+  observations: number;
+  state: "active" | "recovering" | "idle_unconfirmed" | "recovered" | "interrupted";
+  reason: string;
+  readAt: number | null;
+  ignoredAt: number | null;
+  direct: boolean;
+  evidence: string;
+  configRestoredAt: number | null;
+  connectionsEndedAt: number | null;
+  hasGap: boolean;
+}
+
+export interface NotificationStatus {
+  authorization: "authorized" | "denied" | "not_determined" | "unavailable" | "provisional";
+  banners: boolean;
+  error: string | null;
+}
+
 export interface AppSnapshot {
+  controllerAddress: string | null;
+  watchRechecking: boolean;
+  watchStatus: WatchStatus;
+  watchMessage: string | null;
+  historyRevision: number;
+  unreadCount: number;
+  historyError: string | null;
+  notificationsEnabled: boolean;
+  retentionDays: number;
   pureIpRouteUnconfirmed: boolean;
   snapshotRevision: number;
   incidentRevision: number;

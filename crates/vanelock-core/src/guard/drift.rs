@@ -4,6 +4,7 @@ use super::*;
 use crate::clash::{
     is_valid_connection_id, same_controller_instance, ClashDiscovery, MihomoConnection,
 };
+use crate::history::{Hit, Sample};
 use crate::models::{DriftKind, IpConfirmation, TargetConnectionEvidence, TargetObservation};
 use crate::probe::{select_drifted_connections, target_connection_evidence};
 
@@ -188,7 +189,7 @@ impl GuardEngine {
         if items.is_empty() {
             return;
         }
-        sess.manual_recovery_required = true;
+        sess.manual_recovery_required = self.driver.supports_arming();
         for item in items {
             if let Some(existing) = self
                 .last_drift_incidents
@@ -218,6 +219,10 @@ impl GuardEngine {
     }
 
     pub(super) fn recompute_session_state(&mut self) {
+        if self.watch_only() && self.is_locked() {
+            self.sync_watch_state();
+            return;
+        }
         let (Some(sess), Some(report)) = (&self.session, &self.last_report) else {
             return;
         };
@@ -396,6 +401,10 @@ impl GuardEngine {
         controller: &ClashDiscovery,
         conns: &[MihomoConnection],
     ) -> Vec<CloseCandidate> {
+        if self.watch_only() {
+            self.observe_watch_connections(controller, conns);
+            return Vec::new();
+        }
         let (Some(sess), Some(report)) = (&self.session, &self.last_report) else {
             return vec![];
         };
@@ -410,7 +419,8 @@ impl GuardEngine {
         {
             return vec![];
         }
-        let can_close = !self.observing_topology()
+        let can_close = self.driver.supports_arming()
+            && !self.observing_topology()
             && (self.network_state == NetworkState::Healthy || resumed)
             && (!self.report_stale || resumed)
             && (sess.level == LockLevel::Standard || self.binding_matches(report));
@@ -485,6 +495,19 @@ impl GuardEngine {
         candidates
     }
 
+    /// Construct the DELETE future only after authorization. The caller awaits it
+    /// outside the engine lock while retaining the protection-operation permit.
+    pub fn dispatch_close<'a, T>(
+        &mut self,
+        candidate: &'a CloseCandidate,
+        controller: &ClashDiscovery,
+        fresh: &[MihomoConnection],
+        send: impl FnOnce(&'a str) -> T,
+    ) -> Option<T> {
+        self.authorize_close(candidate, controller, fresh)
+            .then(|| send(&candidate.id))
+    }
+
     /// Last gate immediately before sending a single DELETE. Call under the
     /// same lock as unlock/relock, after fetching a fresh local connection list.
     pub fn authorize_close(
@@ -493,6 +516,9 @@ impl GuardEngine {
         controller: &ClashDiscovery,
         fresh: &[MihomoConnection],
     ) -> bool {
+        if !self.driver.supports_arming() {
+            return false;
+        }
         let (Some(sess), Some(report)) = (&self.session, &self.last_report) else {
             return false;
         };
@@ -601,5 +627,337 @@ impl GuardEngine {
         }
         self.incident_revision += 1;
         self.bump_snapshot();
+    }
+}
+
+fn watch_sample(
+    target: &WatchTarget,
+    base: &TargetBaseline,
+    controller: &ClashDiscovery,
+    connections: &[TargetConnectionEvidence],
+) -> Sample {
+    use std::hash::{Hash, Hasher};
+    let expected = &base.proxy_chain[0];
+    let mut label = base.proxy_chain.join(" ← ");
+    if let Some(ip) = &base.raw_ip {
+        label.push_str(&format!(
+            " · {} ({})",
+            mask_ip(ip),
+            short_ip_fingerprint(ip)
+        ));
+    }
+    let mut sample = Sample::new(&target.id, &target.name, &label);
+    for conn in connections {
+        let Some(leaf) = conn.proxy_chain.first().filter(|s| !s.is_empty()) else {
+            sample.uncertain = true;
+            continue;
+        };
+        let direct = is_direct(&conn.proxy_chain);
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        (
+            controller.mihomo_pid,
+            controller.mihomo_uid,
+            &controller.mihomo_exe_path,
+            &conn.id,
+        )
+            .hash(&mut hash);
+        if !direct && leaf == expected {
+            if conn.attributed && !conn.id.is_empty() {
+                sample.business_ok = true;
+                sample.normal_keys.push(hash.finish());
+            }
+            continue;
+        }
+        let ambiguous = !conn.attributed;
+        let process = conn.process.rsplit(['/', '\\']).next().unwrap_or_default();
+        let detail = format!(
+            "{process} · {}{}",
+            conn.host,
+            if ambiguous {
+                "（所属应用未完全确认）"
+            } else {
+                ""
+            }
+        );
+        sample.bad.push(Hit {
+            key: hash.finish(),
+            actual: if direct {
+                "DIRECT".into()
+            } else {
+                leaf.clone()
+            },
+            detail,
+            ambiguous,
+            direct,
+        });
+    }
+    sample
+}
+
+impl GuardEngine {
+    pub(super) fn sync_watch_state(&mut self) {
+        self.drifted = self.history.drifts();
+        self.session_state = match self.watch_status().0 {
+            "active" | "direct" => SessionState::TrippedDrift,
+            "normal"
+                if self
+                    .session
+                    .as_ref()
+                    .is_some_and(|s| s.force_warn_count > 0)
+                    || self.last_report.as_ref().is_some_and(|r| r.warn_issues > 0) =>
+            {
+                SessionState::LockedWithWarnings
+            }
+            "normal" => SessionState::LockedGreen,
+            "idle" => SessionState::Unlocked,
+            _ if self.network_state == NetworkState::Offline => SessionState::TrippedDown,
+            _ => SessionState::EvidenceInsufficient,
+        };
+    }
+
+    pub fn watch_unavailable(&mut self) {
+        if !self.watch_only() || !self.is_locked() {
+            return;
+        }
+        let before = self.history.revision();
+        let first = !self.history.failed();
+        self.conn_failed_probe = self.active_probe.as_ref().map(|ep| ep.probe_id);
+        if first {
+            self.history.gap();
+        }
+        self.connection_evidence_failed = true;
+        self.history.unavailable(now());
+        if first || self.history.revision() != before {
+            self.sync_watch_state();
+            self.bump_snapshot();
+        }
+    }
+
+    // Only resolve groups that participate in a baseline. A missing group,
+    // cycle or unreadable rule set never counts as a positive match.
+    pub fn observe_watch_topology(&mut self, fp: Option<&crate::clash::LocalTopologyFingerprint>) {
+        if !self.watch_only() || !self.is_locked() {
+            return;
+        }
+        let Some(fp) = fp else {
+            self.watch_unavailable();
+            return;
+        };
+        if self.last_topology.as_ref() == Some(fp) {
+            return;
+        }
+        self.last_topology = Some(fp.clone());
+        let session = self.session.as_ref().unwrap();
+        let groups: BTreeMap<_, _> = fp
+            .group_choices
+            .iter()
+            .map(|(g, n)| (g.as_str(), n.as_str()))
+            .collect();
+        self.watch_routes.clear();
+        for (id, base) in &session.baselines {
+            let mut leaf = if fp.mode.eq_ignore_ascii_case("direct") {
+                "DIRECT"
+            } else if fp.mode.eq_ignore_ascii_case("global") {
+                "GLOBAL"
+            } else if let Some(group) = base.proxy_chain.get(1..).and_then(|groups| groups.last()) {
+                group.as_str()
+            } else {
+                continue;
+            };
+            let mut chain = std::collections::BTreeSet::new();
+            while let Some(next) = groups.get(leaf) {
+                if !chain.insert(leaf) {
+                    leaf = "";
+                    break;
+                }
+                leaf = next;
+            }
+            if !chain.is_empty() || leaf.eq_ignore_ascii_case("DIRECT") {
+                self.watch_routes.insert(id.clone(), leaf.to_owned());
+            } else {
+                self.watch_routes.insert(id.clone(), String::new());
+            }
+        }
+    }
+
+    pub(super) fn apply_watch_scan(&mut self) {
+        let at = now();
+        self.history.rechecking = false;
+        let session = self.session.as_ref().unwrap();
+        let report = self.last_report.as_ref().unwrap();
+        let Some(controller) = report.controller.as_ref().filter(|c| {
+            same_controller_instance(c, c)
+                && report.clash_up
+                && report.tun_verified
+                && report.connections_readable
+        }) else {
+            self.watch_unavailable();
+            return;
+        };
+        if self.conn_failed_probe == Some(report.epoch.probe_id) && self.history.failed() {
+            return;
+        }
+        self.history.readable(at);
+        self.connection_evidence_failed = false;
+        self.degraded_targets.clear();
+        self.watch_unverified.clear();
+        let intact = report.rules_fingerprint.is_some()
+            && report.rules_fingerprint == session.locked_rules_fingerprint
+            && report.clash_mode == session.locked_mode;
+        if report
+            .shared_checks
+            .iter()
+            .any(|c| c.blocking && c.status == crate::models::CheckStatus::Fail)
+        {
+            self.degraded_targets.push("系统接管状态异常".into());
+        }
+        for target in &self.targets {
+            let Some(base) = session.baselines.get(&target.id) else {
+                continue;
+            };
+            let Some(obs) = report.observations.get(&target.id) else {
+                self.degraded_targets.push(target.name.clone());
+                self.watch_unverified.insert(target.id.clone());
+                continue;
+            };
+            let mut s = watch_sample(target, base, controller, &obs.live_connections);
+            let expected = &base.proxy_chain[0];
+            let selected = self.watch_routes.get(&target.id);
+            let current = selected.filter(|v| !v.is_empty()).or_else(|| {
+                if obs.baseline_chain_intact {
+                    Some(expected)
+                } else if obs.live_connections.is_empty() {
+                    obs.proxy_chain.first()
+                } else {
+                    None
+                }
+            });
+            s.selection_confirmed = selected == Some(expected) || obs.baseline_chain_intact;
+            if let Some(leaf) = current.filter(|v| *v != expected) {
+                s.predicted = Some(leaf.clone());
+            }
+            s.uncertain |= !intact
+                || selected.is_some_and(|v| v.is_empty())
+                || (current.is_none() && !s.business_ok && s.bad.is_empty())
+                || (obs.direct_detected && s.bad.is_empty());
+            if base.evidence == EvidenceGrade::A {
+                if obs.evidence == EvidenceGrade::A
+                    && obs.proxy_chain.first() == Some(expected)
+                    && !obs.probe_chain_mismatch
+                {
+                    if let Some(ip) = &obs.raw_ip {
+                        if Some(ip) == base.raw_ip.as_ref() {
+                            s.ip_ok = true;
+                        } else if matches!(
+                            obs.ip_confirmation,
+                            IpConfirmation::Confirmed | IpConfirmation::Unstable
+                        ) {
+                            s.ip_bad =
+                                Some(format!("{} ({})", mask_ip(ip), short_ip_fingerprint(ip)));
+                        }
+                    }
+                }
+                s.ip_unknown = !s.ip_ok && s.ip_bad.is_none();
+            }
+            if s.uncertain || s.ip_unknown {
+                self.degraded_targets.push(target.name.clone());
+                self.watch_unverified.insert(target.id.clone());
+            }
+            s.uncertain |= report
+                .shared_checks
+                .iter()
+                .any(|c| c.blocking && c.status == crate::models::CheckStatus::Fail);
+            // Do not let old connection samples replace newer live evidence.
+            if self.live_incidents.contains_key(&target.id) {
+                self.history
+                    .prior_evidence(s, obs.sampled_at.timestamp_millis());
+                continue;
+            }
+            self.history.observe(s, at);
+        }
+        self.sync_watch_state();
+    }
+
+    fn observe_watch_connections(&mut self, c: &ClashDiscovery, conns: &[MihomoConnection]) {
+        let (Some(session), Some(report)) = (&self.session, &self.last_report) else {
+            return;
+        };
+        if !report
+            .controller
+            .as_ref()
+            .is_some_and(|old| same_controller_instance(old, c))
+        {
+            self.watch_unavailable();
+            return;
+        }
+        let at = now();
+        let before = (
+            self.history.revision(),
+            self.history.failed(),
+            self.session_state,
+        );
+        let valid = report.clash_up
+            && report.tun_verified
+            && !self.is_report_expired()
+            && self
+                .last_topology
+                .as_ref()
+                .is_none_or(|fp| fp.tun_device.is_some() && fp.mihomo_pid == c.mihomo_pid);
+        if valid {
+            self.history.readable(at);
+            self.connection_evidence_failed = false;
+        }
+        let intact = valid
+            && !self.report_stale
+            && !self.observing_topology()
+            && report.rules_fingerprint.is_some()
+            && report.rules_fingerprint == session.locked_rules_fingerprint
+            && report.clash_mode == session.locked_mode;
+        for target in &self.targets {
+            let Some(base) = session.baselines.get(&target.id) else {
+                continue;
+            };
+            let evidence = crate::probe::watch_connection_evidence(target, conns);
+            let mut s = watch_sample(target, base, c, &evidence);
+            let expected = &base.proxy_chain[0];
+            s.uncertain |= !intact
+                || self.confirming_targets.contains(&target.id)
+                || self.watch_unverified.contains(&target.id)
+                || report
+                    .shared_checks
+                    .iter()
+                    .any(|c| c.blocking && c.status == crate::models::CheckStatus::Fail);
+            if let Some(leaf) = self.watch_routes.get(&target.id) {
+                s.selection_confirmed = leaf == expected;
+                if leaf.is_empty() {
+                    s.uncertain = true;
+                } else if leaf != expected {
+                    s.predicted = Some(leaf.clone());
+                }
+            } else if let Some(obs) = report.observations.get(&target.id) {
+                s.selection_confirmed = obs.baseline_chain_intact && intact;
+                if obs.live_connections.is_empty() && !obs.baseline_chain_intact {
+                    s.predicted = obs.proxy_chain.first().filter(|v| *v != expected).cloned();
+                }
+            }
+            if !s.bad.is_empty() || s.predicted.is_some() {
+                let observed = self.active_probe.as_ref().unwrap_or(&report.epoch).probe_id;
+                self.live_incidents.insert(target.id.clone(), observed);
+            }
+            self.history.observe(s, at);
+        }
+        if !valid {
+            self.watch_unavailable();
+        }
+        self.sync_watch_state();
+        if before
+            != (
+                self.history.revision(),
+                self.history.failed(),
+                self.session_state,
+            )
+        {
+            self.bump_snapshot();
+        }
     }
 }

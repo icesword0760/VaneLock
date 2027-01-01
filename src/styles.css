@@ -1342,3 +1342,125 @@ button:focus-visible, input:focus-visible, select:focus-visible {
   line-height: 1.45;
   color: var(--text-secondary);
 }
+
+/* Watch-only views use the same compact spacing as the diagnostics and settings. */
+.watch-links {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  align-items: center;
+  gap: 6px;
+  margin-top: 14px;
+}
+.watch-links .btn-link { color: var(--text-secondary); }
+.watch-links .glyph { color: var(--accent-text); }
+.watch-links .btn-link + .btn-link { border-left: 1px solid var(--divider); padding-left: 14px; }
+.action-row:empty { display: none; }
+.watch-storage-error {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+  max-height: 20vh;
+  overflow: auto;
+  padding: 8px 18px;
+  background: var(--amber-soft);
+  border-bottom: 1px solid var(--amber-border);
+  color: var(--amber-text);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.watch-preferences { padding-block: 3px; }
+.watch-preferences .trow:first-child { border-bottom: none; padding-bottom: 2px; }
+.watch-notifications { padding-bottom: 10px; border-bottom: 1px solid var(--divider); }
+.watch-notifications .drill-actions { margin-top: 8px; gap: 6px; }
+.watch-notifications .btn { padding: 5px 8px; font-size: 11.5px; }
+.watch-controller { color: var(--text-secondary); font-size: 11.5px; overflow-wrap: anywhere; text-align: right; }
+.watch-error { color: var(--red-text); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; margin-top: 8px; }
+
+.history-badge {
+  position: absolute;
+  top: 2px;
+  left: calc(50% + 6px);
+  padding: 0 4px;
+  min-width: 15px;
+  border-radius: 10px;
+  background: var(--red);
+  color: white;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 15px;
+  font-variant-numeric: tabular-nums;
+}
+.history-panel { font-size: 12px; line-height: 1.5; }
+.history-panel .page-title-row { margin-bottom: 6px; }
+.history-panel .select-field { max-width: 58%; text-overflow: ellipsis; }
+.history-toolbar, .history-actions, .history-card header {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.history-toolbar { color: var(--muted); font-size: 11.5px; }
+.history-toolbar > span { margin-right: auto; }
+.history-panel .btn-link { padding: 5px 3px; color: var(--accent-text); }
+.history-panel .btn-link-danger { margin-left: 0; color: var(--red-text); }
+.history-panel .btn-link:disabled { color: var(--muted); opacity: .55; cursor: default; text-decoration: none; }
+.history-panel .sec-hd { margin-top: 14px; }
+.history-empty { text-align: center; padding: 20% 8px 12px; color: var(--muted); }
+.history-empty h2 { font-size: 14px; color: var(--text); margin: 10px 0 4px; }
+.history-card {
+  margin-bottom: 9px;
+  padding: 12px 13px 7px;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-secondary);
+}
+.history-card header > strong { flex: 1 1 80px; min-width: 0; font-size: 13px; color: var(--text); }
+.history-unread { width: 7px; height: 7px; border-radius: 50%; background: var(--red); }
+.history-route {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 15px minmax(0, 1fr);
+  align-items: center;
+  gap: 10px;
+  margin: 10px 0 8px;
+  padding: 8px 10px;
+  background: var(--bg);
+  border-radius: 7px;
+  color: var(--text);
+  font-weight: 600;
+}
+.history-route .glyph { color: var(--muted); }
+.history-route small { display: block; color: var(--muted); font-size: 10.5px; font-weight: 500; margin-bottom: 2px; }
+.history-card details { font-size: 11.5px; margin: 5px 0; }
+.history-card summary { padding-block: 5px; }
+.history-card details[open] > summary::after { transform: rotate(180deg); }
+.history-segment { display: flex; gap: 10px; margin: 8px 0; align-items: baseline; }
+.history-segment time { color: var(--muted); min-width: 56px; max-width: 76px; flex-shrink: 0; }
+.history-actions { padding-top: 3px; border-top: 1px solid var(--divider); }
+.history-actions .btn-link-danger { margin-left: auto; }
+.history-confirm { margin: 6px 0; background: var(--red-soft); color: var(--red-text); border-radius: 8px; padding: 10px; }
+.history-confirm p { margin-bottom: 8px; }
+.history-confirm button + button { margin-left: 8px; }
+.history-card textarea { width: 100%; height: 8em; margin: 6px 0; padding: 6px; resize: vertical; font: inherit; }
+
+.watch-only .dial-ip, .watch-only .dial-sub {
+  display: -webkit-box;
+  max-width: 100%;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+.watch-only .dial-btn + .watch-links { margin-top: 25px; }
+.watch-only .ai-chip, .watch-only .drift-action-card, .watch-only .trow .tag {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+.watch-only .trow > div, .watch-only .ai-chip-ip { min-width: 0; overflow-wrap: anywhere; }
+.watch-only .drift-action-card { width: 100%; }
+.watch-only .guide-card, .watch-only .toast { overflow-wrap: anywhere; }
+.watch-only .toast { max-width: calc(100% - 36px); width: max-content; white-space: normal; }
+.watch-only .update-popover { max-width: calc(100vw - 152px); max-height: calc(100vh - 72px); overflow: auto; }

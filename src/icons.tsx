@@ -10,6 +10,7 @@ export type IconName =
   | "shield"
   | "clipboard"
   | "target"
+  | "stop"
   | "monitor"
   | "alertTriangle"
   | "alertOctagon"
@@ -116,6 +117,8 @@ function renderPaths(name: IconName) {
           <circle cx="12" cy="12" r="1.5" fill="currentColor" stroke="none" />
         </>
       );
+    case "stop":
+      return <rect x="5" y="5" width="14" height="14" rx="2" fill="currentColor" stroke="none" />;
     case "monitor":
       return (
         <>
