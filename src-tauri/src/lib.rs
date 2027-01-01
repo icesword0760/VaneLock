@@ -2003,7 +2003,7 @@ assert(yellow.includes("dial-locked-warn") && red.includes("dial-tripped"));
 assert(manual.includes("dial-scanning"));
 const changed = "检测到 Clash 实例变化，正在重新确认";
 assert(render({watchStatus:"unavailable",watchMessage:changed,sessionState:"evidence_insufficient"}).includes(changed));
-const source = fs.readFileSync("src/App.tsx","utf8");
+const source = fs.readFileSync("src/App.tsx","utf8").replace(/\r\n/g, "\n");
 const gate = source.indexOf("if (!snap) {\n    return (");
 assert(gate > 0);
 assert(!/\buse[A-Z]\w*\s*(<[^>]*>)?\s*\(/.test(source.slice(gate)));
