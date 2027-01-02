@@ -1557,18 +1557,19 @@ async fn evaluate_target_with_confirmation(
             .any(|u| u.eq_ignore_ascii_case(cc))
     });
 
-    let (reachable, reach_status, reach_badge, reach_detail, reach_latency_ms) =
-        if allow_external_probes {
-            probe_target_reachability(&target.domain).await
-        } else {
-            (
-                false,
-                CheckStatus::Pending,
-                "已暂停".to_string(),
-                "发现直连风险或安全前提不满足，已停止外部探测".to_string(),
-                None,
-            )
-        };
+    let (reach_status, reach_badge, reach_detail) = if allow_external_probes {
+        (
+            CheckStatus::Info,
+            "按需排查".to_string(),
+            "为避免无浏览器指纹请求在住宅 IP 上触发质询盾或偶发超时误报，常态监测不自动抓取站点首页；如需测试站点连通性，请点「4 段断网排查」。".to_string(),
+        )
+    } else {
+        (
+            CheckStatus::Pending,
+            "已暂停".to_string(),
+            "发现直连风险或安全前提不满足，已停止外部探测".to_string(),
+        )
+    };
     let effective_latency_ms = latency_ms;
 
     let (c12_status, c12_badge, c12_detail) =
@@ -1621,7 +1622,7 @@ async fn evaluate_target_with_confirmation(
         latency_ms: effective_latency_ms,
         risk_verdict: risk.as_ref().map(|r| r.verdict_code),
         supported_region,
-        reachable: allow_external_probes.then_some(reachable),
+        reachable: None,
         sampled_at,
     };
 
@@ -1644,7 +1645,7 @@ async fn evaluate_target_with_confirmation(
                 }
             }),
         detail: format!(
-            "目标域 {} · 回显耗时 {}（包含失败等待）；入口探测 {} · {}",
+            "目标域 {} · 回显耗时 {}（包含失败等待）· {}",
             target.domain,
             probe_obs
                 .as_ref()
@@ -1656,9 +1657,6 @@ async fn evaluate_target_with_confirmation(
                     .collect::<Vec<_>>()
                     .join("；"))
                 .unwrap_or_else(|| "未执行".into()),
-            reach_latency_ms
-                .map(|ms| format!("{ms}ms"))
-                .unwrap_or_else(|| "未取得".into()),
             isp_summary
         ),
     };
@@ -1884,18 +1882,9 @@ async fn evaluate_target_with_confirmation(
         });
     }
 
-    if matches!(reach_status, CheckStatus::Fail | CheckStatus::Warn) {
-        issues.push(SanitizedIssue {
-            check_number: 11,
-            target_alias: Some(alias.clone()),
-            reason: DiagnosticReason::TargetUnreachableOrChallenged,
-            evidence: Some(evidence),
-            blocking: false,
-        });
-    }
     checks.push(CheckItem {
         number: 11,
-        title: format!("{} 目标入口可达性与质询检测", target.short_name),
+        title: format!("{} 站点首页连通性", target.short_name),
         status: reach_status,
         blocking: false,
         badge: reach_badge,
@@ -3439,6 +3428,7 @@ async fn probe_cf_trace_attempt(
     }
 }
 
+#[cfg(test)]
 fn http_reachability(status: u16) -> (bool, CheckStatus, String, String) {
     let problem = match status {
         200..=299 => {
@@ -3477,60 +3467,6 @@ fn http_reachability(status: u16) -> (bool, CheckStatus, String, String) {
         format!("{problem} ({status})"),
         format!("根路径返回 HTTP {status}，{problem}"),
     )
-}
-
-async fn probe_target_reachability(
-    domain: &str,
-) -> (bool, CheckStatus, String, String, Option<u64>) {
-    let client = match reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(5))
-        .build()
-    {
-        Ok(c) => c,
-        Err(e) => {
-            return (
-                false,
-                CheckStatus::Warn,
-                "探针异常".to_string(),
-                e.to_string(),
-                None,
-            )
-        }
-    };
-    let url = format!("https://{domain}");
-    let t0 = Instant::now();
-    match client.get(&url).send().await {
-        Ok(resp) => {
-            let ms = t0.elapsed().as_millis() as u64;
-            let status = resp.status().as_u16();
-            let cf_mitigated = resp
-                .headers()
-                .get("cf-mitigated")
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("");
-            if cf_mitigated.eq_ignore_ascii_case("challenge") {
-                (
-                    false,
-                    CheckStatus::Warn,
-                    "触发质询盾".to_string(),
-                    format!("HTTP {status} · 触发 Cloudflare 质询拦截"),
-                    Some(ms),
-                )
-            } else {
-                let (ok, state, badge, detail) = http_reachability(status);
-                (ok, state, badge, detail, Some(ms))
-            }
-        }
-        Err(e) => (
-            false,
-            CheckStatus::Warn,
-            "不可达".to_string(),
-            format!("{url} 请求失败: {e}"),
-            Some(t0.elapsed().as_millis() as u64),
-        ),
-    }
 }
 
 #[cfg(test)]
@@ -4117,6 +4053,24 @@ mod tests {
             assert!(!ok && status == CheckStatus::Warn);
             assert_eq!(badge, format!("{label} ({code})"));
         }
+    }
+
+    #[tokio::test]
+    async fn v071_check_11_is_readonly_info_without_homepage_warning() {
+        let mut target = default_targets().into_iter().find(|t| t.id == "antigravity").unwrap();
+        target.domain = "127.0.0.1".to_string();
+        let snap = dummy_snap(vec![MihomoRuleEntry {
+            rule_type: "Domain".to_string(),
+            payload: "127.0.0.1".to_string(),
+            proxy: "Res-Exit-Group".to_string(),
+        }]);
+        let (_, obs, checks, issues) =
+            evaluate_target(&target, "预设 Antigravity".into(), &snap, &IpRiskProfiler::new(), true).await;
+        assert_eq!(obs.reachable, None);
+        let c11 = checks.iter().find(|c| c.number == 11).expect("check 11 present");
+        assert_eq!(c11.status, CheckStatus::Info);
+        assert_eq!(c11.badge, "按需排查");
+        assert!(!issues.iter().any(|i| i.check_number == 11));
     }
 
     #[test]
