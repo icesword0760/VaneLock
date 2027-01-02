@@ -2003,6 +2003,26 @@ assert(yellow.includes("dial-locked-warn") && red.includes("dial-tripped"));
 assert(manual.includes("dial-scanning"));
 const changed = "检测到 Clash 实例变化，正在重新确认";
 assert(render({watchStatus:"unavailable",watchMessage:changed,sessionState:"evidence_insufficient"}).includes(changed));
+const partialIdle = render({
+    probeState:"completed",
+    watchStatus:"unavailable",
+    sessionState:"evidence_insufficient",
+    lastReport:{
+        epoch:{probeId:2}, clashUp:true, tunVerified:true, sharedChecks:[], perTargetChecks:{}, totalIssues:0,
+        observations:{fixture:{evidence:"c",proxyChain:["A"],reachable:true,probeMaskedIp:"198.51.*.*",ispSummary:"示例",sampledAt:new Date().toISOString()}},
+    },
+});
+assert(!partialIdle.includes("当前无响应或暂无可用回显"), "Healthy proxy with idle target must not show node-unresponsive blame card");
+const allDead = render({
+    probeState:"completed",
+    watchStatus:"unavailable",
+    sessionState:"evidence_insufficient",
+    lastReport:{
+        epoch:{probeId:3}, clashUp:true, tunVerified:true, sharedChecks:[], perTargetChecks:{}, totalIssues:1,
+        observations:{fixture:{evidence:"c",proxyChain:["A"],reachable:false,ispSummary:"示例",sampledAt:new Date().toISOString()}},
+    },
+});
+assert(allDead.includes("当前无响应或暂无可用回显"), "All unreachable targets must still show node-unresponsive blame card");
 const source = fs.readFileSync("src/App.tsx","utf8").replace(/\r\n/g, "\n");
 const gate = source.indexOf("if (!snap) {\n    return (");
 assert(gate > 0);

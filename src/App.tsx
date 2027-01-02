@@ -1672,7 +1672,7 @@ export default function App() {
     activeTargets.length > 0 &&
     activeTargets.every((t) => {
       const obs = report.observations[t.id];
-      return obs?.reachable === false || obs?.evidence === "c" || obs?.evidence === "u";
+      return obs?.reachable === false || (obs?.reachable !== true && !obs?.probeMaskedIp && (obs?.evidence === "c" || obs?.evidence === "u"));
     });
 
   const showBlameCard =
@@ -1682,7 +1682,9 @@ export default function App() {
       serviceUnavailable ||
       snap.firewallState === "recovery_failed" ||
       snap.sessionState === "tripped_down" ||
-      (snap.sessionState === "evidence_insufficient" && snap.networkState !== "reconnecting") ||
+      (snap.sessionState === "evidence_insufficient" &&
+        snap.networkState !== "reconnecting" &&
+        (!report || !report.clashUp || !report.tunVerified || allTargetsUnreachable)) ||
       (!!report && !report.clashUp) ||
       (isLocked && allTargetsUnreachable && snap.sessionState !== "locked_green" && snap.sessionState !== "locked_with_warnings"));
 

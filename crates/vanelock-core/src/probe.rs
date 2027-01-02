@@ -2813,7 +2813,8 @@ fn infer_rule_route(
         return None;
     }
     let dom_l = domain.trim_end_matches('.').to_ascii_lowercase();
-    let mut preceding_opaque = false;
+    let mut preceding_opaque_proxies: HashSet<&str> = HashSet::new();
+    let mut preceding_opaque_control = false;
     for r in rules {
         let payload_l = r.payload.trim_end_matches('.').to_ascii_lowercase();
         let matched = match r.rule_type.as_str() {
@@ -2841,16 +2842,31 @@ fn infer_rule_route(
             }
             "IPCIDR" | "IPCIDR6" if local_or_host_cidr(&r.payload) => false,
             _ => {
-                preceding_opaque = true;
+                if r.rule_type.eq_ignore_ascii_case("SubRules")
+                    || r.rule_type.eq_ignore_ascii_case("SubRule")
+                {
+                    preceding_opaque_control = true;
+                } else {
+                    preceding_opaque_proxies.insert(r.proxy.as_str());
+                }
                 false
             }
         };
         if matched {
             let (chain, unresolved) = resolve(&r.proxy);
+            // A preceding opaque rule (ProcessName, ProcessPathRegex, GeoSite, RuleSet, etc.)
+            // cannot divert traffic away from the matched domain rule when both resolve
+            // completely to the exact same proxy chain.
+            let opaque_diverges = preceding_opaque_control
+                || unresolved
+                || preceding_opaque_proxies.iter().any(|proxy| {
+                    let (prev_chain, prev_unresolved) = resolve(proxy);
+                    prev_unresolved || prev_chain != chain
+                });
             return Some((
                 format!("{}:{}", r.rule_type, r.payload),
                 chain,
-                preceding_opaque || unresolved,
+                opaque_diverges,
             ));
         }
     }
@@ -3655,6 +3671,97 @@ mod tests {
         assert!(
             !diverges_reject,
             "Anti-leak REJECT rules MUST NOT block Grade-A probe verification!"
+        );
+    }
+
+    #[test]
+    fn t15b_preceding_opaque_rules_to_same_proxy_chain_keep_idle_grade_a() {
+        let targets = default_targets();
+        let claude = targets.iter().find(|t| t.id == "claude").unwrap();
+        let mut snap = dummy_snap(vec![
+            MihomoRuleEntry {
+                rule_type: "ProcessName".to_string(),
+                payload: "agy".to_string(),
+                proxy: "Res-Exit-Group".to_string(),
+            },
+            MihomoRuleEntry {
+                rule_type: "ProcessPathRegex".to_string(),
+                payload: r"^/Applications/(ChatGPT|Claude|Antigravity)\.app/".to_string(),
+                proxy: "Res-Exit-Group".to_string(),
+            },
+            MihomoRuleEntry {
+                rule_type: "GeoSite".to_string(),
+                payload: "anthropic".to_string(),
+                proxy: "Res-Exit-Group".to_string(),
+            },
+            MihomoRuleEntry {
+                rule_type: "DomainSuffix".to_string(),
+                payload: "claude.ai".to_string(),
+                proxy: "Res-Exit-Group".to_string(),
+            },
+        ]);
+        let (_, chain, diverges) = infer_static_rule(claude, &snap).unwrap();
+        assert!(
+            !diverges,
+            "Preceding ProcessName/ProcessPathRegex/GeoSite pointing to the exact same resolved proxy chain must not flag divergence"
+        );
+        assert_eq!(chain, vec!["Res-Node-US".to_string(), "Res-Exit-Group".to_string()]);
+
+        // Idle target (zero app_conns) with matching trace probe must keep EvidenceGrade::A.
+        let probe_obs = TraceProbeObservation {
+            attempt_timings_ms: vec![120],
+            routing: ProbeRoutingObservation {
+                unanimous_chains: Some(chain.clone()),
+                unanimous_rule: Some("DomainSuffix:claude.ai".to_string()),
+                any_direct_observed: false,
+            },
+            payload: Some(TraceBodyPayload {
+                sampled_at: Utc::now(),
+                ip: "198.51.100.42".to_string(),
+                loc: Some("US".to_string()),
+                colo: Some("EWR".to_string()),
+                latency_ms: 120,
+            }),
+        };
+        let static_infer = infer_static_rule(claude, &snap);
+        let classified = classify_target_evidence(
+            &[],
+            static_infer.as_ref(),
+            Some(&probe_obs),
+            true,
+            true,
+        );
+        assert_eq!(classified.evidence, EvidenceGrade::A);
+        assert_eq!(classified.raw_ip.as_deref(), Some("198.51.100.42"));
+        assert!(!classified.probe_chain_mismatch);
+
+        // Preceding opaque rule to a DIFFERENT group (even if selecting the same leaf) or SubRules MUST stay divergent!
+        snap.proxies.insert(
+            "Other-Group".to_string(),
+            crate::clash::MihomoProxyEntry {
+                name: "Other-Group".to_string(),
+                proxy_type: "Selector".to_string(),
+                now: Some("Res-Leaf".to_string()),
+                all: Some(vec!["Res-Leaf".to_string()]),
+                alive: Some(true),
+            },
+        );
+        snap.rules[0].proxy = "Other-Group".to_string();
+        let (_, _, diff_group_diverges) = infer_static_rule(claude, &snap).unwrap();
+        assert!(
+            diff_group_diverges,
+            "Preceding opaque rule to a different proxy group MUST still flag divergence"
+        );
+
+        snap.rules[0] = MihomoRuleEntry {
+            rule_type: "SubRules".to_string(),
+            payload: "sub".to_string(),
+            proxy: "Res-Exit-Group".to_string(),
+        };
+        let (_, _, subrules_diverges) = infer_static_rule(claude, &snap).unwrap();
+        assert!(
+            subrules_diverges,
+            "Preceding SubRules MUST always flag divergence"
         );
     }
 
@@ -4469,9 +4576,15 @@ mod tests {
         );
         snap.rules
             .insert(0, rule("ProcessName", "worker", "Res-Exit-Group"));
+        assert_eq!(
+            infer(&snap),
+            Some(vec!["Res-Node-US".into(), "Res-Exit-Group".into()]),
+            "same-chain opaque rules cannot divert traffic to another exit"
+        );
+        snap.rules[0] = rule("ProcessName", "worker", "DIRECT");
         assert!(
             infer(&snap).is_none(),
-            "even same-route opaque rules remain unverified"
+            "different-route opaque rules remain unverified"
         );
         snap.rules.remove(0);
         snap.proxies.get_mut("Res-Node-US").unwrap().now = Some("Res-Exit-Group".into());
