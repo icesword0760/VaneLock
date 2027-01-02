@@ -11,8 +11,8 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
 use crate::clash::{
-    discover_clash, mihomo_get_json, mihomo_test_proxy_delay, ClashEndpoint,
-    MihomoConfigs, MihomoProxiesResp, MihomoProxyEntry, MihomoRulesResp,
+    discover_clash, mihomo_get_json, mihomo_test_proxy_delay, ClashEndpoint, MihomoConfigs,
+    MihomoProxiesResp, MihomoProxyEntry, MihomoRulesResp,
 };
 use crate::models::{AppSnapshot, FirewallState};
 use crate::service_protocol::ServiceState;
@@ -42,6 +42,7 @@ pub struct ConnectivityDiagnosis {
     pub action_hint: String,
     pub comparison_mode: String, // "separate_group" | "same_group_peer" | "single_node" | "skipped"
     pub target_node: Option<String>,
+    pub target_name: Option<String>,
     pub reference_node: Option<String>,
     pub segments: Vec<DiagnosisSegment>,
     pub checked_at: String,
@@ -101,45 +102,96 @@ fn resolve_leaf_chain(
 }
 
 /// Pick the primary target node to test from the latest snapshot / baselines.
+fn diagnostic_priority(snap: &AppSnapshot, id: &str) -> u8 {
+    let target_name = snap
+        .targets
+        .iter()
+        .find(|target| target.id == id)
+        .map(|target| target.name.as_str());
+    let failed_check = snap
+        .last_report
+        .as_ref()
+        .and_then(|report| report.per_target_checks.get(id))
+        .is_some_and(|checks| {
+            checks
+                .iter()
+                .any(|check| check.status == crate::models::CheckStatus::Fail)
+        });
+    let observed_issue = snap
+        .last_report
+        .as_ref()
+        .and_then(|report| report.observations.get(id))
+        .is_some_and(|observation| {
+            observation.reachable == Some(false)
+                || observation.direct_detected
+                || observation.probe_chain_mismatch
+        });
+    if snap.drifted.iter().any(|drift| drift.target_id == id)
+        || snap
+            .degraded_targets
+            .iter()
+            .any(|target| target == id || Some(target.as_str()) == target_name)
+        || snap.confirming_targets.iter().any(|target| target == id)
+        || observed_issue
+        || failed_check
+    {
+        0
+    } else {
+        1
+    }
+}
+
+fn diagnostic_targets(snap: &AppSnapshot) -> Vec<&crate::models::WatchTarget> {
+    let mut targets: Vec<_> = snap
+        .targets
+        .iter()
+        .filter(|target| target.enabled)
+        .collect();
+    targets.sort_by_key(|target| diagnostic_priority(snap, &target.id));
+    targets
+}
+
+fn observed_target_chain(observed: &[String]) -> (Vec<String>, Option<String>) {
+    match observed
+        .first()
+        .filter(|node| !is_builtin_or_non_proxy(node))
+    {
+        Some(first) => (observed.to_vec(), Some(first.clone())),
+        None => (Vec::new(), None),
+    }
+}
+
 fn resolve_primary_target_chain(
     snap: &AppSnapshot,
     proxies: &HashMap<String, MihomoProxyEntry>,
     rules: &[crate::clash::MihomoRuleEntry],
-) -> (Vec<String>, Option<String>) {
+) -> (Vec<String>, Option<String>, Option<String>) {
     // 1. Prefer a degraded/failing enabled target's observed or baseline proxy chain.
-    let enabled_ids: Vec<&str> = snap
-        .targets
-        .iter()
-        .filter(|t| t.enabled)
-        .map(|t| t.id.as_str())
-        .collect();
-
-    if let Some(report) = &snap.last_report {
-        for tid in &enabled_ids {
-            if let Some(obs) = report.observations.get(*tid) {
-                if let Some(first) = obs.proxy_chain.first() {
-                    if !is_builtin_or_non_proxy(first) {
-                        let (chain, leaf) = resolve_leaf_chain(proxies, first);
-                        if leaf.is_some() {
-                            return (chain, leaf);
-                        }
-                    }
-                }
+    for target in diagnostic_targets(snap) {
+        let observed = snap
+            .last_report
+            .as_ref()
+            .and_then(|report| report.observations.get(&target.id))
+            .map(|observation| observation.proxy_chain.as_slice());
+        let baseline = snap
+            .session
+            .as_ref()
+            .and_then(|session| session.baselines.get(&target.id))
+            .map(|baseline| baseline.proxy_chain.as_slice());
+        if observed
+            .and_then(|chain| chain.first())
+            .is_some_and(|node| is_builtin_or_non_proxy(node))
+        {
+            return (Vec::new(), None, Some(target.name.clone()));
+        }
+        for evidence in [observed, baseline].into_iter().flatten() {
+            let (chain, leaf) = observed_target_chain(evidence);
+            if leaf.is_some() {
+                return (chain, leaf, Some(target.name.clone()));
             }
         }
-    }
-    if let Some(sess) = &snap.session {
-        for tid in &enabled_ids {
-            if let Some(base) = sess.baselines.get(*tid) {
-                if let Some(first) = base.proxy_chain.first() {
-                    if !is_builtin_or_non_proxy(first) {
-                        let (chain, leaf) = resolve_leaf_chain(proxies, first);
-                        if leaf.is_some() {
-                            return (chain, leaf);
-                        }
-                    }
-                }
-            }
+        if diagnostic_priority(snap, &target.id) == 0 {
+            return (Vec::new(), None, Some(target.name.clone()));
         }
     }
 
@@ -149,7 +201,8 @@ fn resolve_primary_target_chain(
         .find(|r| r.rule_type.eq_ignore_ascii_case("Match"))
     {
         if !is_builtin_or_non_proxy(&match_rule.proxy) {
-            return resolve_leaf_chain(proxies, &match_rule.proxy);
+            let (chain, leaf) = resolve_leaf_chain(proxies, &match_rule.proxy);
+            return (chain, leaf, None);
         }
     }
 
@@ -157,12 +210,13 @@ fn resolve_primary_target_chain(
     if let Some(global) = proxies.get("GLOBAL") {
         if let Some(now) = &global.now {
             if !is_builtin_or_non_proxy(now) {
-                return resolve_leaf_chain(proxies, now);
+                let (chain, leaf) = resolve_leaf_chain(proxies, now);
+                return (chain, leaf, None);
             }
         }
     }
 
-    (Vec::new(), None)
+    (Vec::new(), None, None)
 }
 
 /// Adaptively select a read-only comparison node that works for:
@@ -258,6 +312,9 @@ fn pick_reference_candidate(
 struct DiagnosisInputs {
     firewall_state: FirewallState,
     service_state: ServiceState,
+    verification_unavailable: bool,
+    firewall_verified: bool,
+    watch_only: bool,
     rebind_required: bool,
     bound_tun: Option<String>,
     clash_up: bool,
@@ -280,7 +337,9 @@ fn assemble_diagnosis(inp: DiagnosisInputs) -> ConnectivityDiagnosis {
         inp.service_state,
         ServiceState::Offline | ServiceState::VersionMismatch
     );
-    let fw_unverified = service_unavailable
+    let fw_unverified = inp.verification_unavailable
+        || service_unavailable
+        || (inp.firewall_state == FirewallState::ArmedVerified && !inp.firewall_verified)
         || matches!(
             inp.firewall_state,
             FirewallState::ResidualArmed
@@ -288,7 +347,8 @@ fn assemble_diagnosis(inp: DiagnosisInputs) -> ConnectivityDiagnosis {
                 | FirewallState::Recovering
                 | FirewallState::RecoveryFailed
         );
-    let fw_verified_armed = inp.firewall_state == FirewallState::ArmedVerified && !service_unavailable;
+    let fw_verified_armed =
+        inp.firewall_state == FirewallState::ArmedVerified && !service_unavailable;
     let target_label = inp
         .target_node
         .clone()
@@ -296,7 +356,9 @@ fn assemble_diagnosis(inp: DiagnosisInputs) -> ConnectivityDiagnosis {
 
     // Case 1: Hard-blocked emergency kill-switch (distinguish verified HardBlocked vs unverified ResidualHardBlocked/offline).
     if hard_blocked {
-        let verified_hard = inp.firewall_state == FirewallState::HardBlocked && !service_unavailable;
+        let verified_hard = inp.firewall_state == FirewallState::HardBlocked
+            && !service_unavailable
+            && !inp.verification_unavailable;
         return ConnectivityDiagnosis {
             firewall_blocking: true,
             firewall_verdict: if verified_hard {
@@ -317,6 +379,7 @@ fn assemble_diagnosis(inp: DiagnosisInputs) -> ConnectivityDiagnosis {
             action_hint: "确认敏感客户端已退出或需要恢复联网时，点击下方「关闭防火墙」清理规则；如管理员撤防也无响应，请保存工作并重启电脑。".into(),
             comparison_mode: "skipped".into(),
             target_node: inp.target_node,
+            target_name: None,
             reference_node: None,
             segments: vec![
                 DiagnosisSegment {
@@ -369,7 +432,7 @@ fn assemble_diagnosis(inp: DiagnosisInputs) -> ConnectivityDiagnosis {
     }
 
     // Case 2: Firewall is still bound to an old TUN interface after Clash recreated TUN.
-    if inp.rebind_required {
+    if inp.rebind_required && !fw_unverified {
         let live_tun = inp.tun_device.as_deref().unwrap_or("新网卡");
         let old_tun = inp.bound_tun.as_deref().unwrap_or("旧网卡");
         return ConnectivityDiagnosis {
@@ -382,6 +445,7 @@ fn assemble_diagnosis(inp: DiagnosisInputs) -> ConnectivityDiagnosis {
             action_hint: "无需卸载软件，点击下方「重新绑定当前 TUN」即可 2 秒恢复联网。".into(),
             comparison_mode: "skipped".into(),
             target_node: inp.target_node,
+            target_name: None,
             reference_node: None,
             segments: vec![
                 DiagnosisSegment {
@@ -424,7 +488,15 @@ fn assemble_diagnosis(inp: DiagnosisInputs) -> ConnectivityDiagnosis {
     // Case 2.5: Firewall verification is unavailable / service offline / unverified residual rules.
     // Never claim "firewall verified OK" or "not VaneLock's fault" when kernel state is unknown!
     if fw_unverified {
-        let (fw_badge, headline, subline) = if service_unavailable {
+        let (fw_badge, headline, subline) = if inp.verification_unavailable
+            || (inp.firewall_state == FirewallState::ArmedVerified && !inp.firewall_verified)
+        {
+            (
+                "未能确认",
+                "未能确认旧版防火墙规则是否影响联网",
+                "未能确认系统防火墙的真实状态，不能排除旧版残留规则影响联网。仅监测不断网模式不会启用新的拦截规则。",
+            )
+        } else if service_unavailable {
             (
                 if inp.service_state == ServiceState::VersionMismatch {
                     "服务版本不匹配"
@@ -455,6 +527,7 @@ fn assemble_diagnosis(inp: DiagnosisInputs) -> ConnectivityDiagnosis {
             action_hint: "请先暂停敏感业务，点击「清除防火墙」清理残留规则；如果管理员撤防也长时间无响应，请保存工作并重启电脑。".into(),
             comparison_mode: "skipped".into(),
             target_node: inp.target_node,
+            target_name: None,
             reference_node: None,
             segments: vec![
                 DiagnosisSegment {
@@ -509,7 +582,11 @@ fn assemble_diagnosis(inp: DiagnosisInputs) -> ConnectivityDiagnosis {
             short_title: "防火墙".into(),
             badge: "未开启".into(),
             tone: "ok".into(),
-            detail: "系统防裸连防火墙未开启，未对本机网络做任何系统级拦截。".into(),
+            detail: if inp.watch_only {
+                "仅监测不断网：未启用防火墙拦截，也未发现旧版拦截规则。".into()
+            } else {
+                "系统防裸连防火墙未开启，未对本机网络做任何系统级拦截。".into()
+            },
         }
     } else {
         let tun_txt = inp.bound_tun.as_deref().unwrap_or("当前 TUN");
@@ -530,7 +607,7 @@ fn assemble_diagnosis(inp: DiagnosisInputs) -> ConnectivityDiagnosis {
         let clash_detail = if !inp.clash_up {
             "无法连接本地 Clash / Mihomo 控制接口，Clash 可能已退出或未启动。".to_string()
         } else {
-            "Clash 已运行，但 TUN 虚拟网卡未开启或默认路由未指向 TUN。".to_string()
+            "Clash 已运行，但未能确认 TUN 接管、系统代理关闭、IPv6 路由和代理模式均满足安全测速条件。".to_string()
         };
         let (headline, subline, hint) = if fw_verified_armed {
             (
@@ -547,7 +624,7 @@ fn assemble_diagnosis(inp: DiagnosisInputs) -> ConnectivityDiagnosis {
                 if !inp.clash_up {
                     "Clash 未运行，代理通道不可用".into()
                 } else {
-                    "Clash 虚拟网卡（TUN）未开启".into()
+                    "Clash 路由接管未能确认".into()
                 },
                 clash_detail.clone(),
                 "请打开 Clash Verge 并确认开启 TUN 模式后重测。".into(),
@@ -561,6 +638,7 @@ fn assemble_diagnosis(inp: DiagnosisInputs) -> ConnectivityDiagnosis {
             action_hint: hint,
             comparison_mode: "skipped".into(),
             target_node: inp.target_node,
+            target_name: None,
             reference_node: None,
             segments: vec![
                 fw_seg,
@@ -568,8 +646,16 @@ fn assemble_diagnosis(inp: DiagnosisInputs) -> ConnectivityDiagnosis {
                     id: "clash".into(),
                     title: "2. Clash 与虚拟网卡".into(),
                     short_title: "Clash 网卡".into(),
-                    badge: if !inp.clash_up { "已离线".into() } else { "TUN 未开启".into() },
-                    tone: "err".into(),
+                    badge: if !inp.clash_up {
+                        "已离线".into()
+                    } else {
+                        "接管未能确认".into()
+                    },
+                    tone: if inp.clash_up {
+                        "warn".into()
+                    } else {
+                        "err".into()
+                    },
                     detail: clash_detail,
                 },
                 DiagnosisSegment {
@@ -578,7 +664,7 @@ fn assemble_diagnosis(inp: DiagnosisInputs) -> ConnectivityDiagnosis {
                     short_title: "对照通道".into(),
                     badge: "等待 Clash".into(),
                     tone: "warn".into(),
-                    detail: "Clash 恢复并开启 TUN 后可自动复测。".into(),
+                    detail: "确认 Clash 与 TUN 接管、安全测速条件后，请重新排查。".into(),
                 },
                 DiagnosisSegment {
                     id: "target".into(),
@@ -586,7 +672,7 @@ fn assemble_diagnosis(inp: DiagnosisInputs) -> ConnectivityDiagnosis {
                     short_title: "目标节点".into(),
                     badge: "等待 Clash".into(),
                     tone: "warn".into(),
-                    detail: "Clash 恢复并开启 TUN 后可自动复测。".into(),
+                    detail: "确认 Clash 与 TUN 接管、安全测速条件后，请重新排查。".into(),
                 },
             ],
             checked_at,
@@ -605,7 +691,10 @@ fn assemble_diagnosis(inp: DiagnosisInputs) -> ConnectivityDiagnosis {
     };
 
     // Build segment 3 (adaptive comparison) and segment 4 (target proxy node).
-    let (comparison_mode, ref_ok, ref_seg, ref_node_name) = match (&inp.reference, &inp.reference_delay) {
+    let (comparison_mode, ref_ok, ref_seg, ref_node_name) = match (
+        &inp.reference,
+        &inp.reference_delay,
+    ) {
         (Some(cand), Some(Ok(ms))) => {
             let title = if cand.mode == "separate_group" {
                 format!("3. 其他出口对照（{}）", cand.label)
@@ -701,7 +790,9 @@ fn assemble_diagnosis(inp: DiagnosisInputs) -> ConnectivityDiagnosis {
                 short_title: "目标节点".into(),
                 badge: "未定位节点".into(),
                 tone: "warn".into(),
-                detail: "暂未能从 Clash 规则中定位到具体的外部代理节点名称，请检查 Clash 节点配置。".into(),
+                detail:
+                    "暂未能从 Clash 规则中定位到具体的外部代理节点名称，请检查 Clash 节点配置。"
+                        .into(),
             },
         ),
     };
@@ -711,7 +802,13 @@ fn assemble_diagnosis(inp: DiagnosisInputs) -> ConnectivityDiagnosis {
     } else {
         "VaneLock 系统防裸连防火墙未开启（未拦截网络）"
     };
-    let (headline, subline, action_hint) = if !target_ok {
+    let (headline, subline, action_hint) = if inp.target_node.is_none() {
+        (
+            "未能确认当前目标的实际代理节点".into(),
+            format!("{fw_ok_desc}，但当前目标缺少可用的代理链证据，不能将断网归因给某个节点。"),
+            "请先在 Clash 检查当前目标的分流规则和节点，产生目标流量后重新检测与排查。".into(),
+        )
+    } else if !target_ok {
         match ref_ok {
             Some(true) => {
                 let ref_lbl = inp
@@ -731,7 +828,7 @@ fn assemble_diagnosis(inp: DiagnosisInputs) -> ConnectivityDiagnosis {
                 )
             }
             Some(false) => (
-                "不是 VaneLock 防火墙拦截：本机所有代理节点目前均无响应".into(),
+                "不是 VaneLock 防火墙拦截：目标与对照节点目前均无响应".into(),
                 format!("{fw_ok_desc}，但目标节点与对照节点经 Clash 测速均超时，可能是你的宽带/Wi-Fi 断网或机场/中转整体故障。"),
                 "请先确认电脑 Wi-Fi/宽带能否打开普通国内网页，再检查 Clash 订阅或服务器状态。".into(),
             ),
@@ -757,20 +854,42 @@ fn assemble_diagnosis(inp: DiagnosisInputs) -> ConnectivityDiagnosis {
         action_hint,
         comparison_mode,
         target_node: inp.target_node,
+        target_name: None,
         reference_node: ref_node_name,
         segments: vec![fw_seg, clash_seg, ref_seg, target_seg],
         checked_at,
     }
 }
 
+fn diagnosis_probes_allowed(proxy: AuditTriState, ipv6: AuditTriState, mode: &str) -> bool {
+    proxy == AuditTriState::Pass
+        && ipv6 == AuditTriState::Pass
+        && (mode.eq_ignore_ascii_case("rule") || mode.eq_ignore_ascii_case("global"))
+}
+
 /// Run a live, read-only 4-segment connectivity diagnosis.
-pub async fn run_connectivity_diagnosis(snap: &AppSnapshot) -> ConnectivityDiagnosis {
+pub async fn run_connectivity_diagnosis(
+    snap: &AppSnapshot,
+    verification_unavailable: bool,
+) -> ConnectivityDiagnosis {
+    let mut result = run_diagnosis(snap, verification_unavailable).await;
+    let (_, _, target_name) = resolve_primary_target_chain(snap, &HashMap::new(), &[]);
+    result.target_name = target_name;
+    result
+}
+
+async fn run_diagnosis(
+    snap: &AppSnapshot,
+    verification_unavailable: bool,
+) -> ConnectivityDiagnosis {
     let service_unavailable = matches!(
         snap.service_mode.state,
         ServiceState::Offline | ServiceState::VersionMismatch
     );
     // Fast path: if firewall is explicitly hard-blocked, unverified, service offline, or requires TUN rebind, report immediately.
-    if service_unavailable
+    if verification_unavailable
+        || (snap.firewall_state == FirewallState::ArmedVerified && !snap.session_verified)
+        || service_unavailable
         || matches!(
             snap.firewall_state,
             FirewallState::HardBlocked
@@ -788,18 +907,13 @@ pub async fn run_connectivity_diagnosis(snap: &AppSnapshot) -> ConnectivityDiagn
             .and_then(|s| s.route_1111_interface.clone())
             .or_else(|| snap.last_report.as_ref().and_then(|r| r.tun_device.clone()));
         let clash_up = snap.last_report.as_ref().is_some_and(|r| r.clash_up);
-        let target_node = snap
-            .last_report
-            .as_ref()
-            .and_then(|r| {
-                snap.targets
-                    .iter()
-                    .filter(|t| t.enabled)
-                    .find_map(|t| r.observations.get(&t.id)?.proxy_chain.last().cloned())
-            });
+        let (_, target_node, _) = resolve_primary_target_chain(snap, &HashMap::new(), &[]);
         return assemble_diagnosis(DiagnosisInputs {
             firewall_state: snap.firewall_state,
             service_state: snap.service_mode.state,
+            verification_unavailable,
+            firewall_verified: snap.session_verified,
+            watch_only: !snap.firewall_arming_supported,
             rebind_required: snap.rebind_required,
             bound_tun: snap.bound_tun_device.clone(),
             clash_up,
@@ -826,6 +940,9 @@ pub async fn run_connectivity_diagnosis(snap: &AppSnapshot) -> ConnectivityDiagn
         return assemble_diagnosis(DiagnosisInputs {
             firewall_state: snap.firewall_state,
             service_state: snap.service_mode.state,
+            verification_unavailable,
+            firewall_verified: snap.session_verified,
+            watch_only: !snap.firewall_arming_supported,
             rebind_required: snap.rebind_required,
             bound_tun: snap.bound_tun_device.clone(),
             clash_up: false,
@@ -850,6 +967,9 @@ pub async fn run_connectivity_diagnosis(snap: &AppSnapshot) -> ConnectivityDiagn
         return assemble_diagnosis(DiagnosisInputs {
             firewall_state: snap.firewall_state,
             service_state: snap.service_mode.state,
+            verification_unavailable,
+            firewall_verified: snap.session_verified,
+            watch_only: !snap.firewall_arming_supported,
             rebind_required: snap.rebind_required,
             bound_tun: snap.bound_tun_device.clone(),
             clash_up: false,
@@ -868,18 +988,22 @@ pub async fn run_connectivity_diagnosis(snap: &AppSnapshot) -> ConnectivityDiagn
     } else {
         sys.as_ref().and_then(|s| s.route_1111_interface.clone())
     };
-    let route_tun_ok = cfg.tun.enable
+    let tun_identity_confirmed = cfg.tun.enable
+        && !cfg.tun.device.is_empty()
+        && crate::firewall::tun_identity(&cfg.tun.device).is_some();
+    let route_tun_ok = tun_identity_confirmed
         && sys.as_ref().is_some_and(|s| {
-            s.route_1111_interface
-                .as_deref()
-                .is_some_and(|iface| !iface.is_empty() && (cfg.tun.device.is_empty() || iface == cfg.tun.device))
-                && s.system_proxy != AuditTriState::Fail
+            s.route_1111_interface.as_deref() == Some(cfg.tun.device.as_str())
+                && diagnosis_probes_allowed(s.system_proxy, s.ipv6_public_route, &cfg.mode)
         });
 
     if !route_tun_ok {
         return assemble_diagnosis(DiagnosisInputs {
             firewall_state: snap.firewall_state,
             service_state: snap.service_mode.state,
+            verification_unavailable,
+            firewall_verified: snap.session_verified,
+            watch_only: !snap.firewall_arming_supported,
             rebind_required: snap.rebind_required,
             bound_tun: snap.bound_tun_device.clone(),
             clash_up: true,
@@ -895,8 +1019,9 @@ pub async fn run_connectivity_diagnosis(snap: &AppSnapshot) -> ConnectivityDiagn
 
     let proxies = proxies_res.map(|r| r.proxies).unwrap_or_default();
     let rules = rules_res.map(|r| r.rules).unwrap_or_default();
-    let (target_chain, target_leaf) = resolve_primary_target_chain(snap, &proxies, &rules);
-    let reference = pick_reference_candidate(&proxies, &rules, &target_chain, target_leaf.as_deref());
+    let (target_chain, target_leaf, _) = resolve_primary_target_chain(snap, &proxies, &rules);
+    let reference =
+        pick_reference_candidate(&proxies, &rules, &target_chain, target_leaf.as_deref());
 
     // Run target node delay check and adaptive reference node delay check in parallel.
     let target_fut = async {
@@ -924,6 +1049,9 @@ pub async fn run_connectivity_diagnosis(snap: &AppSnapshot) -> ConnectivityDiagn
     assemble_diagnosis(DiagnosisInputs {
         firewall_state: snap.firewall_state,
         service_state: snap.service_mode.state,
+        verification_unavailable,
+        firewall_verified: snap.session_verified,
+        watch_only: !snap.firewall_arming_supported,
         rebind_required: snap.rebind_required,
         bound_tun: snap.bound_tun_device.clone(),
         clash_up: true,
@@ -941,6 +1069,190 @@ pub async fn run_connectivity_diagnosis(snap: &AppSnapshot) -> ConnectivityDiagn
 mod tests {
     use super::*;
     use crate::clash::MihomoRuleEntry;
+
+    #[test]
+    fn frontend_keeps_read_only_diagnosis_accessible_and_platform_neutral() {
+        let ui = include_str!("../../../src/App.tsx").replace("\r\n", "\n");
+        let footer = ui.split("<span>查看检测明细").nth(1).unwrap();
+        assert!(footer
+            .split("{/* Second-Level")
+            .next()
+            .unwrap()
+            .contains("4 段断网排查"));
+        assert!(ui.contains("仅监测不断网"));
+        assert!(!ui.contains("macOS 已暂停 PF"));
+        assert!(!ui.contains("macOS 持续监测"));
+        assert!(ui.contains("const leaf = obs?.proxyChain[0]"));
+        assert!(ui.contains("本次排查目标：{diagnosis.targetName"));
+        assert!(ui.contains("diagnosis || diagnosing || (!isScanning"));
+        assert!(ui.contains("{!watchOnly && ("));
+    }
+
+    #[test]
+    fn unavailable_verification_and_unverified_armed_state_remain_unknown() {
+        for (state, unavailable, verified) in [
+            (FirewallState::Disabled, true, false),
+            (FirewallState::ArmedVerified, false, false),
+        ] {
+            let mut input = clear_watch_inputs();
+            input.firewall_state = state;
+            input.verification_unavailable = unavailable;
+            input.firewall_verified = verified;
+            let diag = assemble_diagnosis(input);
+            assert_eq!(diag.firewall_verdict, "unknown");
+            assert!(diag.segments[0].detail.contains("未能确认"));
+            assert_ne!(diag.segments[0].tone, "ok");
+        }
+        let mut rebind = clear_watch_inputs();
+        rebind.firewall_state = FirewallState::ArmedVerified;
+        rebind.rebind_required = true;
+        rebind.verification_unavailable = true;
+        assert_eq!(assemble_diagnosis(rebind).firewall_verdict, "unknown");
+        let ui = include_str!("../../../src/App.tsx").replace("\r\n", "\n");
+        assert!(ui.contains("const verdict = diagnosis.firewallVerdict ?? \"unknown\""));
+        assert!(ui.contains("segFw?.badge ?? \"未能确认\""));
+    }
+
+    fn clear_watch_inputs() -> DiagnosisInputs {
+        DiagnosisInputs {
+            firewall_state: FirewallState::Disabled,
+            service_state: ServiceState::NotInstalled,
+            verification_unavailable: false,
+            firewall_verified: false,
+            watch_only: true,
+            rebind_required: false,
+            bound_tun: None,
+            clash_up: true,
+            clash_mode: Some("rule".into()),
+            tun_device: Some("utun4".into()),
+            route_tun_ok: true,
+            target_node: Some("Node-A".into()),
+            target_delay: Some(Ok(80)),
+            reference: None,
+            reference_delay: None,
+        }
+    }
+
+    #[test]
+    fn clear_watch_mode_explains_no_firewall_interception() {
+        let diag = assemble_diagnosis(clear_watch_inputs());
+        assert_eq!(diag.firewall_verdict, "clear");
+        assert!(diag.segments[0].detail.contains("仅监测不断网"));
+        assert!(diag.segments[0].detail.contains("未启用防火墙拦截"));
+    }
+
+    #[test]
+    fn unknown_route_audit_never_authorizes_external_delay_probes() {
+        assert!(diagnosis_probes_allowed(
+            AuditTriState::Pass,
+            AuditTriState::Pass,
+            "rule"
+        ));
+        for state in [
+            AuditTriState::Unknown,
+            AuditTriState::Unsupported,
+            AuditTriState::Fail,
+        ] {
+            assert!(!diagnosis_probes_allowed(
+                state,
+                AuditTriState::Pass,
+                "rule"
+            ));
+            assert!(!diagnosis_probes_allowed(
+                AuditTriState::Pass,
+                state,
+                "global"
+            ));
+        }
+        assert!(!diagnosis_probes_allowed(
+            AuditTriState::Pass,
+            AuditTriState::Pass,
+            "direct"
+        ));
+        let ui = include_str!("../../../src/App.tsx").replace("\r\n", "\n");
+        assert!(ui.contains("segClash?.tone"));
+    }
+
+    #[test]
+    fn abnormal_targets_precede_healthy_targets_and_use_observed_leaf() {
+        let mut snap = crate::guard::GuardEngine::with_driver(std::sync::Arc::new(
+            crate::firewall::mock::MockDriver::default(),
+        ))
+        .snapshot();
+        let ids: Vec<String> = snap
+            .targets
+            .iter()
+            .filter(|target| target.enabled)
+            .map(|target| target.id.clone())
+            .collect();
+        assert!(ids.len() >= 2);
+        snap.degraded_targets = vec![snap
+            .targets
+            .iter()
+            .find(|target| target.id == ids[1])
+            .unwrap()
+            .name
+            .clone()];
+        assert_eq!(diagnostic_targets(&snap)[0].id, ids[1]);
+        let observations: serde_json::Map<String, serde_json::Value> = ids.iter().take(2).enumerate().map(|(i, id)| {
+            (id.clone(), serde_json::json!({
+                "targetId": id, "evidence": "b", "evidenceLabel": "节点证据",
+                "subnetTag": "", "exitIdentity": "", "proxyChain": [if i == 0 { "Healthy-Leaf" } else { "Observed-Leaf" }, "Group"],
+                "probeChainMismatch": false, "ispSummary": "", "reachable": i == 0,
+                "sampledAt": Utc::now(),
+            }))
+        }).collect();
+        snap.last_report = Some(serde_json::from_value(serde_json::json!({
+            "epoch": {"protectionSessionId": "test", "networkGeneration": 0, "targetRevision": 0, "probeId": 1},
+            "clashUp": true, "tunVerified": true, "serviceModeRoot": false,
+            "sharedChecks": [], "perTargetChecks": {}, "observations": observations,
+            "sanitizedIssues": [], "blockingIssues": 0, "warnIssues": 0, "totalIssues": 0,
+            "scannedAt": Utc::now(),
+        })).unwrap());
+        let proxies = HashMap::from([
+            proxy_leaf("Healthy-Leaf"),
+            proxy_leaf("Observed-Leaf"),
+            proxy_group(
+                "Group",
+                "Different-Current-Leaf",
+                &["Different-Current-Leaf"],
+            ),
+            proxy_leaf("Different-Current-Leaf"),
+        ]);
+        let (_, leaf) = observed_target_chain(&["Observed-Leaf".into(), "Group".into()]);
+        assert_eq!(leaf.as_deref(), Some("Observed-Leaf"));
+        snap.degraded_targets.clear();
+        let (_, selected, name) = resolve_primary_target_chain(&snap, &proxies, &[]);
+        assert_eq!(selected.as_deref(), Some("Observed-Leaf"));
+        assert_eq!(
+            name.as_deref(),
+            Some(
+                snap.targets
+                    .iter()
+                    .find(|target| target.id == ids[1])
+                    .unwrap()
+                    .name
+                    .as_str()
+            )
+        );
+        assert_eq!(diagnostic_priority(&snap, &ids[0]), 1);
+        assert_eq!(diagnostic_priority(&snap, &ids[1]), 0);
+        snap.last_report
+            .as_mut()
+            .unwrap()
+            .observations
+            .get_mut(&ids[1])
+            .unwrap()
+            .proxy_chain = vec!["DIRECT".into()];
+        assert!(resolve_primary_target_chain(&snap, &proxies, &[])
+            .1
+            .is_none());
+        let ui = include_str!("../../../src/App.tsx").replace("\r\n", "\n");
+        assert!(ui.contains(
+            "obs?.reachable === false || obs?.directDetected || obs?.probeChainMismatch"
+        ));
+        assert!(ui.contains("snap.session?.baselines[target.id]?.proxyChain[0]"));
+    }
 
     fn proxy_group(name: &str, now: &str, all: &[&str]) -> (String, MihomoProxyEntry) {
         (
@@ -1035,6 +1347,9 @@ mod tests {
         let diag = assemble_diagnosis(DiagnosisInputs {
             firewall_state: FirewallState::ArmedVerified,
             service_state: ServiceState::Running,
+            verification_unavailable: false,
+            firewall_verified: true,
+            watch_only: false,
             rebind_required: false,
             bound_tun: Some("utun4".into()),
             clash_up: true,
@@ -1057,8 +1372,11 @@ mod tests {
     #[test]
     fn admits_firewall_fault_on_tun_rebind_and_hard_block() {
         let rebind = assemble_diagnosis(DiagnosisInputs {
-            firewall_state: FirewallState::ResidualArmed,
+            firewall_state: FirewallState::ArmedVerified,
             service_state: ServiceState::Running,
+            verification_unavailable: false,
+            firewall_verified: true,
+            watch_only: false,
             rebind_required: true,
             bound_tun: Some("utun4".into()),
             clash_up: true,
@@ -1077,6 +1395,9 @@ mod tests {
         let hard = assemble_diagnosis(DiagnosisInputs {
             firewall_state: FirewallState::HardBlocked,
             service_state: ServiceState::Running,
+            verification_unavailable: false,
+            firewall_verified: true,
+            watch_only: false,
             rebind_required: false,
             bound_tun: None,
             clash_up: true,
@@ -1098,6 +1419,9 @@ mod tests {
         let diag = assemble_diagnosis(DiagnosisInputs {
             firewall_state: FirewallState::ArmedVerified,
             service_state: ServiceState::Running,
+            verification_unavailable: false,
+            firewall_verified: true,
+            watch_only: false,
             rebind_required: false,
             bound_tun: Some("utun4".into()),
             clash_up: true,
@@ -1126,6 +1450,9 @@ mod tests {
         let diag = assemble_diagnosis(DiagnosisInputs {
             firewall_state: FirewallState::ArmedVerified,
             service_state: ServiceState::Running,
+            verification_unavailable: false,
+            firewall_verified: true,
+            watch_only: false,
             rebind_required: false,
             bound_tun: Some("utun4".into()),
             clash_up: false,
@@ -1149,6 +1476,9 @@ mod tests {
         let offline = assemble_diagnosis(DiagnosisInputs {
             firewall_state: FirewallState::ResidualArmed,
             service_state: ServiceState::Offline,
+            verification_unavailable: false,
+            firewall_verified: false,
+            watch_only: false,
             rebind_required: false,
             bound_tun: None,
             clash_up: false,
@@ -1169,6 +1499,9 @@ mod tests {
         let residual = assemble_diagnosis(DiagnosisInputs {
             firewall_state: FirewallState::ResidualArmed,
             service_state: ServiceState::NotInstalled,
+            verification_unavailable: false,
+            firewall_verified: false,
+            watch_only: false,
             rebind_required: false,
             bound_tun: None,
             clash_up: false,
@@ -1187,6 +1520,9 @@ mod tests {
         let residual_hard = assemble_diagnosis(DiagnosisInputs {
             firewall_state: FirewallState::ResidualHardBlocked,
             service_state: ServiceState::Offline,
+            verification_unavailable: false,
+            firewall_verified: false,
+            watch_only: false,
             rebind_required: false,
             bound_tun: None,
             clash_up: false,

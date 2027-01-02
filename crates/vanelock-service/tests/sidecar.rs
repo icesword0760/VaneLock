@@ -1,5 +1,6 @@
+#[cfg(target_os = "macos")]
 #[test]
-fn cargo_provides_a_real_sibling_service_binary() {
+fn macos_has_a_real_sibling_for_the_legacy_updater() {
     let binary = std::path::Path::new(env!("CARGO_BIN_EXE_vanelock-service"));
     assert!(binary.is_file());
     assert!(binary.metadata().unwrap().len() > 0);

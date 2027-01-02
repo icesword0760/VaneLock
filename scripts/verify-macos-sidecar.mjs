@@ -28,6 +28,8 @@ try {
   const mountedApp = join(mount, apps[0]);
   const versionCheck = spawnSync('/usr/libexec/PlistBuddy', ['-c', 'Print :CFBundleShortVersionString', join(mountedApp, 'Contents', 'Info.plist')], { encoding: 'utf8' });
   if (versionCheck.status !== 0 || versionCheck.stdout.trim() !== version) throw new Error('Packaged app version differs from source');
+  // Keep the helper for the 0.6.4 macOS in-app updater migration even though
+  // the current app no longer installs or starts the privileged service.
   const binDir = join(mountedApp, 'Contents', 'MacOS');
   const helper = join(binDir, 'vanelock-service');
   const main = join(binDir, 'vanelock');
@@ -79,7 +81,7 @@ try {
     signingState: signed ? 'signed-notarized' : 'unsigned',
     checks: signed ? ['app-signature', 'service-signature', 'dmg-signature', 'app-notary', 'main-notary', 'service-notary', 'dmg-notary'] : ['app-structure', 'service-hash', 'architecture', 'app-version'],
   }, null, 2));
-  console.log(signed ? 'Verified signed app, service and DMG; app/DMG notarization and Gatekeeper passed. Installed service startup is not tested.' : 'Verified unsigned build structure, versions, architecture and sidecar hash. 未公证构建: signing and notarization are not verified; installed service startup is not tested.');
+  console.log(signed ? 'Verified signed app, service and DMG; app/DMG notarization and Gatekeeper passed. Compatibility updater helper is retained; privileged service startup is not tested.' : 'Verified unsigned build structure, versions, architecture and sidecar hash. 未公证构建: signing and notarization are not verified; installed service startup is not tested.');
   console.log(`Verified ${dmgs[0]}: sibling service present, executable, correct architecture and bundle hash`);
 } finally {
   if (attached) run('hdiutil', ['detach', mount]);

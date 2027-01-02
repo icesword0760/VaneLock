@@ -6,14 +6,16 @@ use std::collections::BTreeMap;
 use std::collections::HashSet;
 use std::time::{Instant, SystemTime};
 use vanelock_core::clash::{
-    close_mihomo_connection_by_id, fetch_connections_only, matches_live_topology,
-    revalidate_controller_instance, ClashDiscovery, LocalTopologyFingerprint, LocalTopologyWatcher,
+    classify_connection_error, fetch_connections_only, ClashDiscovery, ConnectionReadError,
+    LocalTopologyFingerprint, LocalTopologyWatcher,
 };
-use vanelock_core::models::{DriftItem, DriftKind, ProbeEpoch, ProbeState};
+use vanelock_core::models::{DriftItem, DriftKind, ProbeState};
 use vanelock_core::sys_audit::{run_network_audit, AuditTriState, NetworkAuditSnapshot};
 
 const REVERIFY: Duration = Duration::from_secs(45);
 const FIREWALL_REFRESH: Duration = Duration::from_secs(15);
+const CONNECTION_POLL: Duration = Duration::from_millis(600);
+const AUDIT_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
 pub(super) struct DriftAlerts {
@@ -160,16 +162,66 @@ impl LocalKey {
     }
 
     fn confirmed_change_from(&self, old: &Self, groups: Option<&[String]>) -> bool {
-        let mut current = self.relevant(groups);
+        let current = self.relevant(groups);
         let previous = old.relevant(groups);
-        // Missing control-plane data is an observation gap, not proof that
-        // configuration changed. System route changes remain authoritative.
-        if current.clash.is_none() || previous.clash.is_none() {
-            current.clash = previous.clash.clone();
-        }
-        current != previous
+        let changed = |left: &str, right: &str| {
+            !left.trim().is_empty() && !right.trim().is_empty() && left.trim() != right.trim()
+        };
+        let audit_changed = |status, detail: &str, prior, prior_detail: &str| {
+            known(status) && known(prior) && (status != prior || changed(detail, prior_detail))
+        };
+        current
+            .clash
+            .zip(previous.clash)
+            .is_some_and(|(new, old)| new != old)
+            || audit_changed(self.proxy, &self.proxy_detail, old.proxy, &old.proxy_detail)
+            || audit_changed(self.ipv6, &self.ipv6_detail, old.ipv6, &old.ipv6_detail)
+            || self
+                .route
+                .as_deref()
+                .zip(old.route.as_deref())
+                .is_some_and(|(new, old)| changed(new, old))
+            || self
+                .gateway
+                .as_deref()
+                .zip(old.gateway.as_deref())
+                .is_some_and(|(new, old)| changed(new, old))
     }
 
+    fn remember_missing(&mut self, old: &Self) {
+        if self.clash.is_none() {
+            self.clash.clone_from(&old.clash);
+        }
+        for (value, prior) in [
+            (&mut self.route, &old.route),
+            (&mut self.gateway, &old.gateway),
+        ] {
+            if value.as_ref().is_none_or(|text| text.trim().is_empty()) {
+                value.clone_from(prior);
+            }
+        }
+        for (status, detail, prior, prior_detail) in [
+            (
+                &mut self.proxy,
+                &mut self.proxy_detail,
+                old.proxy,
+                &old.proxy_detail,
+            ),
+            (
+                &mut self.ipv6,
+                &mut self.ipv6_detail,
+                old.ipv6,
+                &old.ipv6_detail,
+            ),
+        ] {
+            if !known(*status) || (*status == prior && detail.trim().is_empty()) {
+                *status = prior;
+                detail.clone_from(prior_detail);
+            }
+        }
+    }
+
+    #[cfg(test)]
     fn safe_route(&self) -> bool {
         self.proxy == AuditTriState::Pass
             && self.ipv6 == AuditTriState::Pass
@@ -182,11 +234,41 @@ impl LocalKey {
     }
 }
 
+fn known(status: AuditTriState) -> bool {
+    matches!(status, AuditTriState::Pass | AuditTriState::Fail)
+}
+
+fn long_wall_gap(before: SystemTime, after: SystemTime) -> bool {
+    after
+        .duration_since(before)
+        .is_ok_and(|elapsed| elapsed >= Duration::from_secs(10))
+}
+
+fn scan_timing(completed: Option<Instant>, now: Instant) -> (bool, bool) {
+    let Some(completed) = completed else {
+        return (true, false);
+    };
+    let age = now.saturating_duration_since(completed);
+    (age >= Duration::from_secs(5), age >= REVERIFY)
+}
+
+fn needs_driver_poll(snap: &AppSnapshot) -> bool {
+    snap.firewall_arming_supported
+        || snap.firewall_state != vanelock_core::models::FirewallState::Disabled
+        || snap.service_mode.state != vanelock_core::service_protocol::ServiceState::NotInstalled
+}
+
 fn cadence(locked: bool) -> Duration {
     Duration::from_secs(if locked { 2 } else { 10 })
 }
 
 fn controller_identity_changed(old: &ClashDiscovery, current: &ClashDiscovery) -> bool {
+    #[cfg(windows)]
+    if vanelock_core::clash::same_controller_instance(old, current) {
+        // A service process may temporarily hide its path without changing
+        // the server PID, creation time, endpoint or credentials.
+        return false;
+    }
     old.endpoint != current.endpoint
         || old.mihomo_pid != current.mihomo_pid
         || old.mihomo_exe_path != current.mihomo_exe_path
@@ -212,14 +294,58 @@ fn scan_due(
     probe != ProbeState::Scanning && !observing && (recheck || (locked && (expired || periodic)))
 }
 
+fn topology_ticks(
+    app: AppHandle,
+    refresh: tokio::sync::mpsc::Sender<()>,
+    topology: tokio::sync::watch::Sender<Option<ClashDiscovery>>,
+) -> tokio::sync::watch::Receiver<(u64, Instant)> {
+    let (ticks, receiver) = tokio::sync::watch::channel((0, Instant::now()));
+    tauri::async_runtime::spawn(async move {
+        let state = app.state::<AppState>();
+        let mut ticker = tokio::time::interval(Duration::from_secs(1));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut revision = 0;
+        let mut woke = false;
+        loop {
+            let before_tick = SystemTime::now();
+            let scheduled = ticker.tick().await;
+            woke |= long_wall_gap(before_tick, SystemTime::now());
+            if state.runtime.stopping() || ticks.is_closed() {
+                break;
+            }
+            let Ok(mut slot) = state.active_scan_handle.try_lock() else {
+                continue;
+            };
+            let Ok(mut eng) = state.engine.try_lock() else {
+                continue;
+            };
+            let tun_changed = eng.check_report_tun(vanelock_core::firewall::tun_identity);
+            if woke || tun_changed {
+                abort_active_scan(&mut slot);
+                if tun_changed {
+                    let _ = refresh.try_send(());
+                } else {
+                    eng.resume_after_monitor_gap();
+                }
+                woke = false;
+                revision += 1;
+                topology.send_replace(None);
+                emit_snapshot(&app, &eng.snapshot());
+            } else if eng.check_report_expiry() {
+                emit_snapshot(&app, &eng.snapshot());
+            }
+            ticks.send_replace((revision, scheduled.into_std()));
+        }
+    });
+    receiver
+}
+
 pub(super) fn spawn_local_clash_watcher(
     app: AppHandle,
     engine: Arc<Mutex<GuardEngine>>,
     profiler: Arc<IpRiskProfiler>,
     handle_slot: Arc<Mutex<ScanHandle>>,
 ) {
-    // Slow topology samples and the unlocked 10-second cadence must not defer
-    // the next kernel check. Network changes still trigger an extra observation.
     // Restored sessions must run even if the webview never loads.
     let initial_app = app.clone();
     let initial_engine = engine.clone();
@@ -251,9 +377,13 @@ pub(super) fn spawn_local_clash_watcher(
             let permit = delivery.clone().try_lock_owned().ok();
             let (notice, store, snap) = {
                 let mut eng = initial_engine.lock().await;
+                if initial_app.state::<AppState>().runtime.stopping() {
+                    break;
+                }
                 let revision = eng.revision();
-                let notice =
-                    eng.history_tick(permit.is_some() && !notification::permission_pending());
+                let can_deliver =
+                    permit.is_some() && eng.is_locked() && !notification::permission_pending();
+                let notice = eng.history_tick(can_deliver);
                 let store = notice.as_ref().and_then(|_| eng.checkpoint_history());
                 (
                     notice,
@@ -266,13 +396,20 @@ pub(super) fn spawn_local_clash_watcher(
             }
             if let (Some(n), Some(permit)) = (notice, permit) {
                 let engine = initial_engine.clone();
+                let app = initial_app.clone();
                 tauri::async_runtime::spawn(async move {
                     let _permit = permit;
                     if let Some(store) = store {
                         let _ = tokio::task::spawn_blocking(move || store.flush()).await;
                     }
-                    let ok = notification::notify_watch(&n).await.is_ok();
-                    engine.lock().await.finish_notice(ok);
+                    let state = app.state::<AppState>();
+                    if !state.runtime.stopping() {
+                        let ok = notification::notify_watch(&n).await.is_ok();
+                        let mut eng = engine.lock().await;
+                        if !state.runtime.stopping() {
+                            eng.finish_notice(ok);
+                        }
+                    }
                 });
             }
         }
@@ -291,58 +428,82 @@ pub(super) fn spawn_local_clash_watcher(
                 request = refresh_rx.recv() => if request.is_none() { break; }
             }
             let state = fw_app.state::<AppState>();
+            if state.runtime.stopping() {
+                break;
+            }
             let _io = state.firewall_io.lock().await;
             refresh_driver(&fw_app, &state).await;
         }
     });
+    let (audit_tx, audit_rx) = tokio::sync::watch::channel(NetworkAuditSnapshot {
+        system_proxy: AuditTriState::Unknown,
+        system_proxy_detail: String::new(),
+        route_1111_interface: None,
+        route_1111_gateway: None,
+        ipv6_public_route: AuditTriState::Unknown,
+        ipv6_detail: String::new(),
+    });
+    let audit_app = app.clone();
     tauri::async_runtime::spawn(async move {
+        let state = audit_app.state::<AppState>();
+        while !state.runtime.stopping() {
+            if let Ok(audit) = tokio::task::spawn_blocking(run_network_audit).await {
+                if audit_tx.send(audit).is_err() {
+                    break;
+                }
+            }
+            let delay = if state.engine.lock().await.is_locked() {
+                AUDIT_INTERVAL
+            } else {
+                cadence(false)
+            };
+            tokio::time::sleep(delay).await;
+        }
+    });
+    let mut ticks = topology_ticks(app.clone(), refresh_tx.clone(), topology_tx.clone());
+    tauri::async_runtime::spawn(async move {
+        let state = app.state::<AppState>();
         let mut local = LocalTopologyWatcher::new();
         let mut last_key: Option<LocalKey> = None;
         let mut last_controller: Option<ClashDiscovery> = None;
         let mut last_sample = None;
-        let mut last_wall = SystemTime::now();
-        let mut last_scan = Instant::now();
-        let mut ticker = tokio::time::interval(Duration::from_secs(1));
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            ticker.tick().await;
-            // Wall time advances across deep sleep on platforms where Instant pauses.
-            let woke = last_wall
-                .elapsed()
-                .map_or(true, |elapsed| elapsed >= Duration::from_secs(10));
-            last_wall = SystemTime::now();
-            if woke {
-                // End the previous observation interval before potentially slow
-                // discovery/audits; sleep is never continuous controller failure.
-                let mut slot = handle_slot.lock().await;
-                let mut eng = engine.lock().await;
-                abort_active_scan(&mut slot);
-                eng.bump_network_generation();
-                emit_snapshot(&app, &eng.snapshot());
+        let mut tick_revision = 0;
+        while ticks.changed().await.is_ok() {
+            let (revision, scheduled) = *ticks.borrow_and_update();
+            if revision != tick_revision {
+                tick_revision = revision;
+                last_sample = None;
                 local.request_rediscovery();
             }
             let (locked, rediscover) = {
-                let mut eng = engine.lock().await;
-                if eng.check_report_expiry() {
-                    emit_snapshot(&app, &eng.snapshot());
+                let eng = engine.lock().await;
+                if state.runtime.stopping() {
+                    break;
                 }
-                (eng.is_locked(), eng.watch_recheck_requested())
+                (
+                    eng.is_locked(),
+                    eng.is_locked() && eng.watch_rediscovery_requested(),
+                )
             };
             if rediscover {
                 local.request_rediscovery();
             }
-            if woke || last_sample.is_none_or(|at: Instant| at.elapsed() >= cadence(locked)) {
-                last_sample = Some(Instant::now());
-                let (clash, sys) = tokio::join!(
-                    local.sample(),
-                    tokio::task::spawn_blocking(run_network_audit)
-                );
-                let Ok(sys) = sys else { continue };
-                let key = LocalKey::new(clash, sys);
+            if last_sample
+                .is_none_or(|at| scheduled.saturating_duration_since(at) >= cadence(locked))
+            {
+                last_sample = Some(scheduled);
+                let clash = local.sample().await;
+                let key = LocalKey::new(clash, audit_rx.borrow().clone());
                 // Shared order: scan handle first, engine second. Abort the task and its
                 // JoinSet before publishing the new generation or scheduling a recheck.
                 let mut slot = handle_slot.lock().await;
                 let mut eng = engine.lock().await;
+                if state.runtime.stopping() {
+                    break;
+                }
+                if ticks.borrow().0 != tick_revision {
+                    continue;
+                }
                 let watched_groups = eng.watched_proxy_groups();
                 // During discovery only global selection and non-group changes invalidate
                 // the scan. Each target verifies its actual route before it probes.
@@ -354,11 +515,10 @@ pub(super) fn spawn_local_clash_watcher(
                     .as_ref()
                     .zip(local.discovery())
                     .is_some_and(|(old, current)| controller_identity_changed(old, current));
-                let changed = !woke
-                    && (identity_changed
-                        || last_key
-                            .as_ref()
-                            .is_some_and(|old| key.confirmed_change_from(old, scope)));
+                let changed = identity_changed
+                    || last_key
+                        .as_ref()
+                        .is_some_and(|old| key.confirmed_change_from(old, scope));
                 if changed {
                     abort_active_scan(&mut slot);
                     eng.bump_network_generation();
@@ -377,41 +537,47 @@ pub(super) fn spawn_local_clash_watcher(
                 if revision != eng.revision() {
                     emit_snapshot(&app, &eng.snapshot());
                 }
-                // Keep a readable identity even while config/proxy sampling is
-                // incomplete; key.clash=None explicitly prevents active actions.
                 let controller = local
                     .discovery()
                     .cloned()
                     .or_else(|| eng.watch_controller());
-                if let Some(controller) = controller {
-                    last_controller = Some(controller.clone());
-                    topology_tx.send_replace(Some((key.clone(), controller)));
+                if controller.is_some() {
+                    last_controller.clone_from(&controller);
                 }
-                let mut remembered = key;
-                if remembered.clash.is_none() {
-                    remembered.clash = last_key.as_ref().and_then(|old| old.clash.clone());
+                topology_tx.send_replace(controller);
+                let mut remembered = key.relevant(None);
+                if let Some(old) = &last_key {
+                    remembered.remember_missing(old);
                 }
                 last_key = Some(remembered);
             }
             let (due, background) = {
                 let eng = engine.lock().await;
+                if state.runtime.stopping() {
+                    break;
+                }
                 let recheck = eng.recheck_due();
                 let expired = eng.is_report_expired();
-                let periodic = !eng.is_report_stale() && last_scan.elapsed() >= REVERIFY;
+                let (cooled, periodic) = scan_timing(
+                    *state.runtime.last_scan_completed.lock().unwrap(),
+                    Instant::now(),
+                );
+                let periodic = !eng.is_report_stale() && periodic;
                 (
-                    scan_due(
-                        eng.probe_state(),
-                        eng.observing_topology(),
-                        recheck,
-                        eng.is_locked(),
-                        expired,
-                        periodic,
-                    ),
+                    cooled
+                        && scan_due(
+                            eng.probe_state(),
+                            eng.observing_topology(),
+                            recheck,
+                            eng.is_locked(),
+                            expired,
+                            periodic,
+                        ),
                     periodic && !recheck && !expired,
                 )
             };
             if due {
-                let (_, started) = spawn_coordinated_scan_kind(
+                spawn_coordinated_scan_kind(
                     app.clone(),
                     engine.clone(),
                     profiler.clone(),
@@ -419,44 +585,9 @@ pub(super) fn spawn_local_clash_watcher(
                     background,
                 )
                 .await;
-                if started {
-                    last_scan = Instant::now();
-                }
             }
         }
     });
-}
-
-/// Confirm the same controller still owns the scanned tunnel. The platform
-/// driver also checks its index/LUID immediately before and after the actual write.
-pub(super) async fn controller_matches_report(engine: &GuardEngine) -> bool {
-    use vanelock_core::clash::{mihomo_get_json, MihomoConfigs};
-    let Some(controller) = engine.report_controller() else {
-        return false;
-    };
-    let Some(current) = tokio::task::block_in_place(|| revalidate_controller_instance(&controller))
-    else {
-        return false;
-    };
-    let Some(name) = engine.report_tun() else {
-        return false;
-    };
-    let (config, audit) = tokio::join!(
-        mihomo_get_json::<MihomoConfigs>(&current.endpoint, "/configs"),
-        tokio::task::spawn_blocking(run_network_audit)
-    );
-    config.is_ok_and(|cfg| {
-        cfg.tun.enable
-            && cfg.tun.device == name
-            && engine
-                .report_mode()
-                .is_some_and(|mode| mode.eq_ignore_ascii_case(&cfg.mode))
-            && (cfg.mode.eq_ignore_ascii_case("rule") || cfg.mode.eq_ignore_ascii_case("global"))
-    }) && audit.is_ok_and(|sys| {
-        sys.route_1111_interface.as_deref() == Some(name)
-            && sys.system_proxy == AuditTriState::Pass
-            && sys.ipv6_public_route == AuditTriState::Pass
-    })
 }
 
 /// Caller holds firewall_io. Never block engine users on an IPC or authorization timeout.
@@ -464,14 +595,10 @@ pub(super) async fn refresh_driver(app: &AppHandle, state: &AppState) {
     let (driver, skip_poll) = {
         let eng = state.engine.lock().await;
         let snap = eng.snapshot();
-        // When PF arming is paused on macOS, no service is installed, and firewall is
-        // already cleanly disabled, avoid spawning periodic pfctl checks in the background.
-        let skip = !snap.firewall_arming_supported
-            && snap.firewall_state == vanelock_core::models::FirewallState::Disabled
-            && snap.service_mode.state
-                == vanelock_core::service_protocol::ServiceState::NotInstalled
-            && !eng.is_locked();
-        (eng.driver_handle(), skip)
+        (
+            eng.driver_handle(),
+            state.runtime.stopping() || !needs_driver_poll(&snap),
+        )
     };
     if skip_poll {
         return;
@@ -479,6 +606,9 @@ pub(super) async fn refresh_driver(app: &AppHandle, state: &AppState) {
     let observation = tokio::task::block_in_place(|| driver.observe());
     let mut slot = state.active_scan_handle.lock().await;
     let mut eng = state.engine.lock().await;
+    if state.runtime.stopping() {
+        return;
+    }
     let before = eng.revision();
     eng.accept_firewall_observation(observation);
     if eng.probe_state() == vanelock_core::models::ProbeState::Cancelled {
@@ -489,173 +619,184 @@ pub(super) async fn refresh_driver(app: &AppHandle, state: &AppState) {
     }
 }
 
-pub(super) async fn read_current_connections(
-    controller: &ClashDiscovery,
-) -> Option<Vec<vanelock_core::clash::MihomoConnection>> {
-    let current = tokio::task::block_in_place(|| revalidate_controller_instance(controller))?;
-    fetch_connections_only(&current.endpoint).await.ok()
+#[derive(Clone, Default, serde::Serialize)]
+struct SamplingHealth {
+    planned_slots: u64,
+    successes: u64,
+    timeout_errors: u64,
+    connection_errors: u64,
+    parse_errors: u64,
+    other_errors: u64,
+    missing_controller: u64,
+    max_interval_ms: u64,
+    stalls: u64,
+    app_nap_active: bool,
+    updated_unix_seconds: u64,
 }
 
-// One in-flight local read, no /rules or process enumeration on the fast path.
-// Slow action verification has its own slot, so even a timeout cannot halt collection.
-const CONNECTION_POLL: Duration = Duration::from_millis(600);
+impl SamplingHealth {
+    fn plan(&mut self, interval: Option<Duration>) {
+        let millis = interval
+            .unwrap_or_default()
+            .as_millis()
+            .min(u64::MAX as u128) as u64;
+        let period = CONNECTION_POLL.as_millis() as u64;
+        let slots = millis.saturating_add(period / 2) / period;
+        self.planned_slots += slots.max(1);
+        self.max_interval_ms = self.max_interval_ms.max(millis);
+        self.stalls += u64::from(millis >= 3000);
+    }
+
+    fn record(&mut self, error: Option<ConnectionReadError>) {
+        match error {
+            None => self.successes += 1,
+            Some(ConnectionReadError::Timeout) => self.timeout_errors += 1,
+            Some(ConnectionReadError::Connection) => self.connection_errors += 1,
+            Some(ConnectionReadError::Parse) => self.parse_errors += 1,
+            Some(ConnectionReadError::Other) => self.other_errors += 1,
+        }
+    }
+
+    fn save(&self, path: PathBuf) -> std::io::Result<()> {
+        let tmp = path.with_extension(format!(
+            "{}.{}.tmp",
+            std::process::id(),
+            self.updated_unix_seconds
+        ));
+        let mut options = std::fs::OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let file = options.open(&tmp)?;
+        let result = serde_json::to_writer(file, self)
+            .map_err(std::io::Error::other)
+            .and_then(|_| std::fs::rename(&tmp, path));
+        if result.is_err() {
+            let _ = std::fs::remove_file(tmp);
+        }
+        result
+    }
+}
+
 fn spawn_connection_watcher(
     app: AppHandle,
     engine: Arc<Mutex<GuardEngine>>,
-    topology: tokio::sync::watch::Receiver<Option<(LocalKey, ClashDiscovery)>>,
+    topology: tokio::sync::watch::Receiver<Option<ClashDiscovery>>,
 ) {
     tauri::async_runtime::spawn(async move {
-        let action_slot = Arc::new(Mutex::new(()));
+        let state = app.state::<AppState>();
+        let mut health = SamplingHealth::default();
+        let mut last_summary = Instant::now();
+        let mut writing: Option<tokio::task::JoinHandle<()>> = None;
+        let mut last_poll = None;
         let mut ticker = tokio::time::interval(CONNECTION_POLL);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             ticker.tick().await;
-            let Some(epoch) = engine.lock().await.observation_epoch() else {
-                continue;
-            };
-            let sample = topology.borrow().clone();
-            let (key, controller) = match sample {
-                Some((key, controller)) => (Some(key), Some(controller)),
-                None => (None, engine.lock().await.watch_controller()),
-            };
-            // No trusted identity is a discovery gap, never an interface-read
-            // failure. The topology loop schedules rediscovery independently.
-            let Some(controller) = controller else {
-                continue;
-            };
-            let connections = fetch_connections_only(&controller.endpoint).await;
-            let mut eng = engine.lock().await;
-            if eng.observation_epoch().as_ref() != Some(&epoch) {
-                continue;
-            }
-            let before = eng.revision();
-            let candidates = match connections {
-                Ok(conns) => eng.observe_connections(&controller, &conns),
-                Err(_) => {
-                    eng.connection_read_failed(&epoch);
-                    vec![]
+            let (token, controller) = {
+                let eng = engine.lock().await;
+                if state.runtime.stopping() {
+                    break;
                 }
+                let Some(token) = eng.watch_poll_token() else {
+                    last_poll = None;
+                    continue;
+                };
+                (
+                    token,
+                    topology.borrow().clone().or_else(|| eng.watch_controller()),
+                )
             };
-            if before != eng.revision() {
-                emit_snapshot(&app, &eng.snapshot());
+            let now = SystemTime::now();
+            health.plan(
+                last_poll
+                    .replace(now)
+                    .and_then(|prior| now.duration_since(prior).ok()),
+            );
+            if let Some(controller) = controller {
+                let result = fetch_connections_only(&controller.endpoint).await;
+                health.record(result.as_ref().err().map(classify_connection_error));
+                let mut eng = engine.lock().await;
+                if state.runtime.stopping() {
+                    break;
+                }
+                if long_wall_gap(now, SystemTime::now())
+                    || eng.watch_poll_token().as_ref() != Some(&token)
+                {
+                    continue;
+                }
+                let before = eng.revision();
+                match result {
+                    Ok(connections) => {
+                        eng.observe_connections(&controller, &connections);
+                    }
+                    Err(_) => {
+                        if let Some(epoch) = eng.observation_epoch() {
+                            eng.connection_read_failed(&epoch);
+                        }
+                    }
+                }
+                if before != eng.revision() {
+                    emit_snapshot(&app, &eng.snapshot());
+                }
+            } else {
+                health.missing_controller += 1;
             }
-            let Some(key) = key else { continue };
-            if candidates.is_empty()
-                || !key.safe_route()
-                || eng.observing_topology()
-                || eng.report_tun() != key.route.as_deref()
+            if last_summary.elapsed() >= Duration::from_secs(60)
+                && writing.as_ref().is_none_or(|task| task.is_finished())
             {
-                continue;
+                last_summary = Instant::now();
+                health.updated_unix_seconds = now
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                health.app_nap_active = state.runtime.activity.is_active();
+                let summary = health.clone();
+                let path = state.prefs_path.with_file_name("monitor-health.json");
+                writing = Some(tokio::task::spawn_blocking(move || {
+                    let _ = summary.save(path);
+                }));
             }
-            let Ok(slot) = action_slot.clone().try_lock_owned() else {
-                continue;
-            };
-            let Some(groups) = eng.watched_proxy_groups() else {
-                continue;
-            };
-            drop(eng);
-            let app = app.clone();
-            let engine = engine.clone();
-            tauri::async_runtime::spawn(async move {
-                let _slot = slot;
-                respond(&app, engine, key, controller, epoch, groups, candidates).await;
-            });
         }
     });
-}
-
-async fn respond(
-    app: &AppHandle,
-    engine: Arc<Mutex<GuardEngine>>,
-    key: LocalKey,
-    controller: ClashDiscovery,
-    epoch: ProbeEpoch,
-    groups: Vec<String>,
-    candidates: Vec<vanelock_core::guard::CloseCandidate>,
-) {
-    let Some(fp) = &key.clash else { return };
-    let state = app.state::<AppState>();
-    // A slow authorization/verification never queues a stale disconnect.
-    let Ok(_io) = state.firewall_io.try_lock() else {
-        return;
-    };
-    let needs_fw_refresh = {
-        let eng = engine.lock().await;
-        eng.lock_level() == vanelock_core::models::LockLevel::Hardcore
-            || eng.firewall_state() != vanelock_core::models::FirewallState::Disabled
-    };
-    if needs_fw_refresh {
-        refresh_driver(app, &state).await;
-    }
-    if engine.lock().await.observation_epoch().as_ref() != Some(&epoch) {
-        return;
-    }
-    for candidate in candidates {
-        // Bound the lifetime of a batch. A pending user action gets priority
-        // over processing the next ID on this sample.
-        if state.actions.busy() {
-            return;
-        }
-        let (same, sys) = tokio::join!(
-            matches_live_topology(fp, &controller, &groups),
-            tokio::task::spawn_blocking(run_network_audit)
-        );
-        let Ok(sys) = sys else { return };
-        if !same || LocalKey::new(Some(fp.clone()), sys) != key {
-            return;
-        }
-        let Ok(fresh) = fetch_connections_only(&controller.endpoint).await else {
-            let mut live = engine.lock().await;
-            if live.connection_read_failed(&epoch) {
-                emit_snapshot(app, &live.snapshot());
-            }
-            return;
-        };
-        let accepted = {
-            let mut eng = engine.lock().await;
-            let Some(request) = eng.dispatch_close(&candidate, &controller, &fresh, |id| {
-                close_mihomo_connection_by_id(&controller.endpoint, id)
-            }) else {
-                continue;
-            };
-            state.events.target_action(
-                EventCode::ActionStarted,
-                ReasonCode::CloseConnections,
-                &candidate.target,
-            );
-            // firewall_io serializes the send with unlock. Do not block connection collection.
-            drop(eng);
-            request.await.is_ok()
-        };
-        // A 204 alone proves nothing. Bad status, changed controller or unreadable list
-        // all count as unknown, never as a successful close.
-        let presence = if accepted && revalidate_controller_instance(&controller).is_some() {
-            fetch_connections_only(&controller.endpoint)
-                .await
-                .ok()
-                .map(|remaining| remaining.iter().any(|conn| conn.id == candidate.id))
-        } else {
-            None
-        };
-        state.events.target_action(
-            if presence == Some(false) {
-                EventCode::ActionSucceeded
-            } else {
-                EventCode::ActionFailed
-            },
-            ReasonCode::CloseConnections,
-            &candidate.target,
-        );
-        let mut eng = engine.lock().await;
-        eng.record_close(&candidate, presence);
-        emit_snapshot(app, &eng.snapshot());
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use vanelock_core::models::{EvidenceGrade, ProtectionSession, TargetBaseline};
+
+    #[test]
+    fn health_summary_counts_missed_slots_and_never_serializes_connection_data() {
+        let mut health = SamplingHealth::default();
+        health.plan(None);
+        health.record(None);
+        for kind in [
+            ConnectionReadError::Timeout,
+            ConnectionReadError::Connection,
+            ConnectionReadError::Parse,
+            ConnectionReadError::Other,
+        ] {
+            health.plan(Some(CONNECTION_POLL));
+            health.record(Some(kind));
+        }
+        health.plan(Some(Duration::from_secs(6)));
+        health.missing_controller += 1;
+        assert_eq!(health.planned_slots, 15);
+        assert_eq!(health.successes, 1);
+        assert_eq!(health.timeout_errors, 1);
+        assert_eq!(health.connection_errors, 1);
+        assert_eq!(health.parse_errors, 1);
+        assert_eq!(health.other_errors, 1);
+        assert_eq!(health.max_interval_ms, 6000);
+        assert_eq!(health.stalls, 1);
+        let summary = serde_json::to_value(health).unwrap();
+        assert!(summary
+            .as_object()
+            .unwrap()
+            .values()
+            .all(|field| field.is_number() || field.is_boolean()));
+    }
 
     #[test]
     fn identity_changes_include_endpoint_and_executable_not_only_pid() {
@@ -707,6 +848,76 @@ mod tests {
         ));
         assert!(!scan_due(ProbeState::Idle, true, true, true, true, true));
         assert!(scan_due(ProbeState::Idle, false, false, true, true, false));
+    }
+
+    #[test]
+    fn unknown_audit_gaps_do_not_reconnect_or_lose_last_good_comparison() {
+        let mut old = key();
+        old.gateway = Some("gateway-a".into());
+        old.proxy_detail = "proxy-a".into();
+        let mut gap = old.clone();
+        gap.proxy = AuditTriState::Unknown;
+        gap.ipv6 = AuditTriState::Unsupported;
+        gap.proxy_detail = "timeout".into();
+        gap.route = None;
+        gap.gateway = Some(" ".into());
+        assert!(!gap.confirmed_change_from(&old, None));
+        assert!(!old.confirmed_change_from(&gap, None));
+        gap.remember_missing(&old);
+        assert!(!old.confirmed_change_from(&gap, None));
+        let mut next = old.clone();
+        next.gateway = Some("gateway-b".into());
+        assert!(next.confirmed_change_from(&gap, None));
+        next = old.clone();
+        next.proxy = AuditTriState::Fail;
+        assert!(next.confirmed_change_from(&gap, None));
+    }
+
+    #[test]
+    fn clean_watch_session_needs_no_firewall_poll() {
+        use vanelock_core::{models::FirewallState, service_protocol::ServiceState};
+        let mut snap =
+            GuardEngine::with_driver(Arc::new(crate::watch_tests::TestDriver)).snapshot();
+        snap.session = Some(session("locked"));
+        snap.firewall_arming_supported = false;
+        snap.firewall_state = FirewallState::Disabled;
+        snap.service_mode.state = ServiceState::NotInstalled;
+        assert!(!needs_driver_poll(&snap));
+        snap.firewall_state = FirewallState::ResidualArmed;
+        assert!(needs_driver_poll(&snap));
+        snap.firewall_state = FirewallState::Disabled;
+        snap.service_mode.state = ServiceState::Running;
+        assert!(needs_driver_poll(&snap));
+    }
+
+    #[test]
+    fn tick_wait_not_slow_work_or_clock_correction_detects_wake() {
+        let after_work = SystemTime::UNIX_EPOCH + Duration::from_secs(300);
+        assert!(!long_wall_gap(
+            after_work,
+            after_work + Duration::from_secs(1)
+        ));
+        assert!(!long_wall_gap(
+            after_work,
+            after_work - Duration::from_secs(2)
+        ));
+        assert!(long_wall_gap(
+            after_work,
+            after_work + Duration::from_secs(10)
+        ));
+        let completed = Instant::now();
+        assert_eq!(
+            scan_timing(Some(completed), completed + Duration::from_secs(4)),
+            (false, false)
+        );
+        assert_eq!(
+            scan_timing(Some(completed), completed + Duration::from_secs(5)),
+            (true, false)
+        );
+        assert_eq!(
+            scan_timing(Some(completed), completed + REVERIFY),
+            (true, true)
+        );
     }
 
     #[test]

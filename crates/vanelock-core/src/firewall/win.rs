@@ -1,4 +1,3 @@
-// WFP owns all buffers returned by Get/Enum. Inputs live until Add returns.
 use super::*;
 use crate::models::RebootPolicy;
 use anyhow::{bail, Context};
@@ -197,152 +196,6 @@ impl Engine {
         }
         Ok(())
     }
-    fn install(&self, c: &FirewallArmConfig, hard: bool, plan: &WfpFilterPlan) -> Result<()> {
-        let keep = c.prefs.reboot_policy == RebootPolicy::KeepProtect;
-        let mut name = wide("VaneLock");
-        let display = FWPM_DISPLAY_DATA0 {
-            name: name.as_mut_ptr(),
-            description: null_mut(),
-        };
-        let mut meta = serde_json::to_vec(&InstalledWfpPolicy {
-            schema_version: 1,
-            config: c.clone(),
-            hard_blocked: hard,
-        })?;
-        let mut provider = FWPM_PROVIDER0 {
-            providerKey: VANELOCK_WFP_PROVIDER_GUID,
-            displayData: display,
-            providerData: FWP_BYTE_BLOB {
-                size: meta.len() as u32,
-                data: meta.as_mut_ptr(),
-            },
-            ..Default::default()
-        };
-        let mut sub = FWPM_SUBLAYER0 {
-            subLayerKey: VANELOCK_WFP_SUBLAYER_GUID,
-            providerKey: &mut provider.providerKey,
-            displayData: display,
-            weight: u16::MAX,
-            ..Default::default()
-        };
-        if keep {
-            provider.flags = FWPM_PROVIDER_FLAG_PERSISTENT;
-            sub.flags = FWPM_SUBLAYER_FLAG_PERSISTENT;
-        }
-        unsafe {
-            ensure_command_deadline()?;
-            check(FwpmProviderAdd0(self.0, &provider, null_mut()))?;
-            check(FwpmSubLayerAdd0(self.0, &sub, null_mut()))?;
-        }
-        for rule in &plan.filters {
-            ensure_command_deadline()?;
-            let mut weight = rule.weight;
-            let mut filter = FWPM_FILTER0 {
-                providerKey: &mut provider.providerKey,
-                displayData: display,
-                subLayerKey: sub.subLayerKey,
-                layerKey: layer(rule),
-                ..Default::default()
-            };
-            filter.action.r#type = action(rule);
-            filter.weight.r#type = FWP_UINT64;
-            filter.weight.Anonymous.uint64 = &mut weight;
-            if keep {
-                filter.flags = FWPM_FILTER_FLAG_PERSISTENT;
-            }
-            let mut conditions = vec![];
-            let mut add = |field_key, ty, value| {
-                conditions.push(FWPM_FILTER_CONDITION0 {
-                    fieldKey: field_key,
-                    matchType: FWP_MATCH_EQUAL,
-                    conditionValue: FWP_CONDITION_VALUE0 {
-                        r#type: ty,
-                        Anonymous: value,
-                    },
-                })
-            };
-            let mut v4 = FWP_V4_ADDR_AND_MASK::default();
-            let mut v6 = FWP_V6_ADDR_AND_MASK::default();
-            let mut luid = NET_LUID_LH::default();
-            let mut app = Owned(null_mut());
-            type V = FWP_CONDITION_VALUE0_0;
-            match &rule.destination {
-                Destination::Network(cidr) => {
-                    let (ip, bits) = cidr.split_once('/').context("无效地址段")?;
-                    if rule.v6 {
-                        v6.addr = ip.parse::<std::net::Ipv6Addr>()?.octets();
-                        v6.prefixLength = bits.parse()?;
-                        add(
-                            FWPM_CONDITION_IP_REMOTE_ADDRESS,
-                            FWP_V6_ADDR_MASK,
-                            V {
-                                v6AddrMask: &mut v6,
-                            },
-                        );
-                    } else {
-                        v4.addr = u32::from(ip.parse::<Ipv4Addr>()?);
-                        let prefix: u32 = bits.parse()?;
-                        ensure!(prefix <= 32, "无效 IPv4 前缀长度");
-                        v4.mask = if prefix == 0 {
-                            0
-                        } else {
-                            u32::MAX << (32 - prefix)
-                        };
-                        add(
-                            FWPM_CONDITION_IP_REMOTE_ADDRESS,
-                            FWP_V4_ADDR_MASK,
-                            V {
-                                v4AddrMask: &mut v4,
-                            },
-                        );
-                    }
-                }
-                Destination::App(path) => unsafe {
-                    ensure!(Path::new(path).is_file(), "Mihomo 程序不存在");
-                    check(FwpmGetAppIdFromFileName0(wide(path).as_ptr(), &mut app.0))?;
-                    add(
-                        FWPM_CONDITION_ALE_APP_ID,
-                        FWP_BYTE_BLOB_TYPE,
-                        V { byteBlob: app.0 },
-                    );
-                },
-                Destination::Interface(dev) => unsafe {
-                    check(ConvertInterfaceAliasToLuid(wide(dev).as_ptr(), &mut luid))?;
-                    add(
-                        FWPM_CONDITION_IP_LOCAL_INTERFACE,
-                        FWP_UINT64,
-                        V {
-                            uint64: &mut luid.Value,
-                        },
-                    );
-                },
-                Destination::Any => {}
-            }
-            if let Some(port) = rule.port {
-                add(
-                    FWPM_CONDITION_IP_REMOTE_PORT,
-                    FWP_UINT16,
-                    V { uint16: port },
-                );
-            }
-            if let Some(proto) = rule.protocol {
-                add(FWPM_CONDITION_IP_PROTOCOL, FWP_UINT8, V { uint8: proto });
-            }
-            filter.numFilterConditions = conditions.len() as u32;
-            let mut bytes = unsafe { condition_bytes(&conditions)? };
-            if !conditions.is_empty() {
-                filter.filterCondition = conditions.as_mut_ptr();
-                filter.providerData = FWP_BYTE_BLOB {
-                    size: bytes.len() as u32,
-                    data: bytes.as_mut_ptr(),
-                };
-            }
-            unsafe {
-                check(FwpmFilterAdd0(self.0, &filter, null_mut(), null_mut()))?;
-            }
-        }
-        Ok(())
-    }
     fn installed_config(&self) -> Result<(FirewallArmConfig, bool)> {
         unsafe {
             let mut provider = Owned(null_mut());
@@ -487,35 +340,53 @@ impl Engine {
     }
 }
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 // A user-readable marker is only evidence of possible residual rules, never proof of protection.
 fn marker_path() -> Option<PathBuf> {
     crate::service_windows::data_dir()
         .ok()
         .map(|base| base.join("firewall.state"))
 }
-fn residual_status(marker: Option<&str>) -> FirewallState {
+#[derive(Debug)]
+enum LegacyMarker {
+    Missing,
+    Present(String),
+    Unknown,
+}
+fn residual_status(marker: &LegacyMarker) -> FirewallState {
     match marker {
-        Some("armed") => FirewallState::ResidualArmed,
-        Some("hard_blocked") => FirewallState::ResidualHardBlocked,
-        Some(_) => FirewallState::Preparing,
-        None => FirewallState::Disabled,
+        LegacyMarker::Present(value) if value == "armed" => FirewallState::ResidualArmed,
+        LegacyMarker::Present(value) if value == "hard_blocked" => {
+            FirewallState::ResidualHardBlocked
+        }
+        LegacyMarker::Present(_) | LegacyMarker::Unknown => FirewallState::Preparing,
+        LegacyMarker::Missing => FirewallState::Disabled,
     }
 }
-fn status_after_access_denied(marker: Option<&str>, unavailable: &AtomicBool) -> FirewallState {
-    unavailable.store(marker.is_none(), Ordering::Relaxed);
+fn status_after_access_denied(marker: &LegacyMarker, unavailable: &AtomicBool) -> FirewallState {
+    unavailable.store(matches!(marker, LegacyMarker::Missing), Ordering::Relaxed);
     residual_status(marker)
 }
-fn read_marker() -> Option<String> {
-    marker_path()
-        .and_then(|p| {
-            let meta = p.symlink_metadata().ok()?;
-            if !meta.is_file() || meta.len() > 64 {
-                return None;
-            }
-            fs::read_to_string(p).ok()
-        })
-        .map(|s| s.trim().to_owned())
+fn read_marker_at(path: Option<&std::path::Path>) -> LegacyMarker {
+    let Some(path) = path else {
+        return LegacyMarker::Unknown;
+    };
+    let metadata = match path.symlink_metadata() {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return LegacyMarker::Missing,
+        Err(_) => return LegacyMarker::Unknown,
+    };
+    if !metadata.is_file() || metadata.len() > 64 {
+        return LegacyMarker::Unknown;
+    }
+    match fs::read_to_string(path) {
+        Ok(value) => LegacyMarker::Present(value.trim().to_owned()),
+        // Even deletion between metadata and read is inconclusive for this observation.
+        Err(_) => LegacyMarker::Unknown,
+    }
+}
+fn read_marker() -> LegacyMarker {
+    read_marker_at(marker_path().as_deref())
 }
 fn remove_marker() -> Result<()> {
     let path = marker_path().context("无法定位 Windows 防火墙状态记录")?;
@@ -528,31 +399,6 @@ fn remove_marker() -> Result<()> {
         }
     }
     Ok(())
-}
-fn write_marker(mode: &str) -> Result<()> {
-    let path = marker_path().context("无法定位 Windows 防火墙状态记录")?;
-    use std::io::Write;
-    let parent = path.parent().context("缺少状态目录")?;
-    fs::create_dir_all(parent)?;
-    crate::service_windows::secure_existing(parent, true)?;
-    // Never open an existing target for privileged writes. Renaming a newly
-    // created sibling also prevents following stale hard links or junctions.
-    let staged = parent.join(format!("{}.tmp", uuid::Uuid::new_v4()));
-    let mut file = fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&staged)?;
-    let result = (|| -> Result<()> {
-        file.write_all(mode.as_bytes())?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&staged, &path)?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(staged);
-    }
-    result
 }
 fn layer(r: &WfpFilter) -> GUID {
     if r.v6 {
@@ -568,89 +414,15 @@ fn action(r: &WfpFilter) -> u32 {
         FWP_ACTION_BLOCK
     }
 }
-impl WinWfpFirewallDriver {
-    fn apply(&self, c: &FirewallArmConfig, hard: bool) -> Result<FirewallState> {
-        if !hard {
-            ensure!(
-                c.expected_tun_identity.is_some()
-                    && interface_luid(&c.tun_device) == c.expected_tun_identity,
-                "TUN 身份与检测报告不一致"
-            );
-        }
-        let plan = build_windows_wfp_plan(c, hard)?;
-        let e = Engine::open()?;
-        let expected = if hard {
-            FirewallState::HardBlocked
-        } else {
-            FirewallState::ArmedVerified
-        };
-        let prior_marker = read_marker()
-            .or_else(|| {
-                e.installed_config().ok().map(|(_, was_hard)| {
-                    if was_hard {
-                        "hard_blocked".into()
-                    } else {
-                        "armed".into()
-                    }
-                })
-            })
-            .or_else(|| match e.inspect() {
-                Ok((FirewallState::Disabled, _)) => None,
-                _ => Some("unknown".into()),
-            });
-        // Save possible-residual evidence before the transaction can commit.
-        ensure_command_deadline()?;
-        write_marker(if hard { "hard_blocked" } else { "armed" })?;
-        let result = execute_firewall_update(
-            || unsafe {
-                ensure_command_deadline()?;
-                check(FwpmTransactionBegin0(e.0, 0))
-            },
-            || {
-                e.clear()?;
-                e.install(c, hard, &plan)
-            },
-            || {
-                ensure!(e.inspect()?.0 == expected, "WFP 内核核验失败");
-                if !hard {
-                    ensure!(
-                        interface_luid(&c.tun_device) == c.expected_tun_identity,
-                        "TUN 身份在安装期间改变"
-                    );
-                }
-                Ok(())
-            },
-            || unsafe {
-                ensure_command_deadline()?;
-                check(FwpmTransactionCommit0(e.0))
-            },
-            || unsafe {
-                FwpmTransactionAbort0(e.0);
-            },
-        );
-        if let Err(failure) = result {
-            if failure.committed {
-                return Err(failure.error.context("WFP 提交后无法确认保护，规则已保留"));
-            }
-            // The transaction aborted before commit, leaving pre-update filters intact.
-            if let Some(mode) = prior_marker {
-                let _ = write_marker(&mode);
-            } else {
-                let _ = remove_marker();
-            }
-            return Err(failure
-                .error
-                .context("WFP 更新失败，事务已中止，原有规则保留"));
-        }
-        Ok(expected)
-    }
-}
 impl FirewallDriver for WinWfpFirewallDriver {
+    fn supports_arming(&self) -> bool {
+        false
+    }
     fn driver_name(&self) -> &'static str {
         "Windows WFP"
     }
     fn has_protection_records(&self) -> bool {
-        read_marker().is_some()
+        !matches!(read_marker(), LegacyMarker::Missing)
     }
     fn inspect_status(&self) -> FirewallState {
         // Access denied cannot distinguish an absent policy from a persistent policy.
@@ -661,9 +433,7 @@ impl FirewallDriver for WinWfpFirewallDriver {
                 .inspect()
                 .map(|x| x.0)
                 .unwrap_or(FirewallState::RecoveryFailed),
-            Ok(None) => {
-                status_after_access_denied(read_marker().as_deref(), &VERIFICATION_UNAVAILABLE)
-            }
+            Ok(None) => status_after_access_denied(&read_marker(), &VERIFICATION_UNAVAILABLE),
             Err(_) => FirewallState::RecoveryFailed,
         }
     }
@@ -689,14 +459,24 @@ impl FirewallDriver for WinWfpFirewallDriver {
             .filter(|(_, hard)| !hard)
             .map(|(c, _)| c.tun_device)
     }
-    fn arm(&self, c: &FirewallArmConfig) -> Result<FirewallState> {
-        self.apply(c, false)
+    fn arm(&self, _c: &FirewallArmConfig) -> Result<FirewallState> {
+        anyhow::bail!("{WATCH_ONLY_REASON}")
     }
-    fn hard_block(&self, p: &FirewallPrefs) -> Result<FirewallState> {
-        self.apply(&FirewallArmConfig::emergency(p), true)
+    fn hard_block(&self, _p: &FirewallPrefs) -> Result<FirewallState> {
+        anyhow::bail!("{WATCH_ONLY_REASON}")
     }
     fn disarm(&self) -> Result<FirewallState> {
-        let e = Engine::open()?;
+        // Only an explicit cleanup can enter this path. The elevated rescue
+        // process must never ask for another elevation on access denial.
+        let Some(e) = Engine::open_if_permitted()? else {
+            ensure!(
+                std::env::args_os().nth(1).as_deref()
+                    != Some(std::ffi::OsStr::new("--clear-firewall")),
+                "管理员权限仍无法打开 Windows 防火墙，请检查系统策略"
+            );
+            crate::service_windows::elevated_rescue_clear()?;
+            return Ok(FirewallState::Disabled);
+        };
         e.transaction(|| e.clear())?;
         ensure!(e.inspect()?.0 == FirewallState::Disabled, "WFP 撤防残留");
         remove_marker()?;
@@ -722,25 +502,95 @@ impl FirewallDriver for WinWfpFirewallDriver {
 mod tests {
     use super::*;
     #[test]
+    fn watch_only_driver_rejects_writes_without_opening_wfp() {
+        let driver = WinWfpFirewallDriver;
+        assert!(!driver.supports_arming());
+        let prefs = FirewallPrefs::default();
+        assert!(driver
+            .arm(&FirewallArmConfig::emergency(&prefs))
+            .unwrap_err()
+            .to_string()
+            .contains("仅监测"));
+        assert!(driver
+            .hard_block(&prefs)
+            .unwrap_err()
+            .to_string()
+            .contains("仅监测"));
+    }
+    #[test]
     fn absent_legacy_marker_keeps_neutral_state_with_explicit_unverified_flag() {
         let unavailable = AtomicBool::new(false);
         assert_eq!(
-            status_after_access_denied(None, &unavailable),
+            status_after_access_denied(&LegacyMarker::Missing, &unavailable),
             FirewallState::Disabled
         );
         assert!(unavailable.load(Ordering::Relaxed));
         assert_eq!(
-            status_after_access_denied(Some("armed"), &unavailable),
+            status_after_access_denied(&LegacyMarker::Present("armed".into()), &unavailable),
             FirewallState::ResidualArmed
         );
         assert!(!unavailable.load(Ordering::Relaxed));
     }
     #[test]
-    fn fresh_non_admin_start_is_neutral_and_prior_arming_is_unverified() {
-        assert_eq!(residual_status(None), FirewallState::Disabled);
-        assert_eq!(residual_status(Some("armed")), FirewallState::ResidualArmed);
+    fn unknown_marker_never_looks_like_a_clean_non_admin_install() {
+        let unavailable = AtomicBool::new(false);
         assert_eq!(
-            residual_status(Some("hard_blocked")),
+            status_after_access_denied(&LegacyMarker::Unknown, &unavailable),
+            FirewallState::Preparing
+        );
+        assert!(!unavailable.load(Ordering::Relaxed));
+        for value in ["", "unknown", "corrupted"] {
+            assert_eq!(
+                status_after_access_denied(&LegacyMarker::Present(value.into()), &unavailable),
+                FirewallState::Preparing
+            );
+            assert!(!unavailable.load(Ordering::Relaxed));
+        }
+        assert!(!matches!(read_marker_at(None), LegacyMarker::Missing));
+    }
+    #[test]
+    fn malformed_and_unreadable_markers_are_residual_evidence() -> std::io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("vanelock-marker-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir)?;
+        let check = (|| -> std::io::Result<()> {
+            let marker = dir.join("firewall.state");
+            assert!(matches!(
+                read_marker_at(Some(&marker)),
+                LegacyMarker::Missing
+            ));
+            assert!(matches!(read_marker_at(Some(&dir)), LegacyMarker::Unknown));
+            fs::write(&marker, [0xff])?;
+            assert!(matches!(
+                read_marker_at(Some(&marker)),
+                LegacyMarker::Unknown
+            ));
+            fs::write(&marker, [b'x'; 65])?;
+            assert!(matches!(
+                read_marker_at(Some(&marker)),
+                LegacyMarker::Unknown
+            ));
+            fs::write(&marker, b" armed\r\n")?;
+            assert!(matches!(
+                read_marker_at(Some(&marker)),
+                LegacyMarker::Present(s) if s == "armed"
+            ));
+            Ok(())
+        })();
+        let _ = std::fs::remove_dir_all(&dir);
+        check
+    }
+    #[test]
+    fn fresh_non_admin_start_is_neutral_and_prior_arming_is_unverified() {
+        assert_eq!(
+            residual_status(&LegacyMarker::Missing),
+            FirewallState::Disabled
+        );
+        assert_eq!(
+            residual_status(&LegacyMarker::Present("armed".into())),
+            FirewallState::ResidualArmed
+        );
+        assert_eq!(
+            residual_status(&LegacyMarker::Present("hard_blocked".into())),
             FirewallState::ResidualHardBlocked
         );
     }

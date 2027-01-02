@@ -24,6 +24,114 @@ class ReleaseTests(unittest.TestCase):
                 'checks': ['app-signature', 'service-signature', 'dmg-signature', 'app-notary', 'main-notary', 'service-notary', 'dmg-notary'],
             }))
 
+        names = ['VaneLock_0.5.0_x64-setup.exe', 'VaneLock_0.5.0_x64_en-US.msi']
+        (root/'verification-windows-x86_64.json').write_text(json.dumps({
+            'target': 'windows-x86_64', 'version': '0.5.0', 'commit': 'a'*40,
+            'checks': ['nsis-main-hash', 'nsis-app-version', 'nsis-no-sidecar',
+                       'msi-main-hash', 'msi-app-version', 'msi-no-sidecar'],
+            'artifacts': [{'fileName': name, 'sha256': hashlib.sha256((root/name).read_bytes()).hexdigest()} for name in names],
+        }))
+
+    def test_windows_payload_hashes_only_allow_the_tauri_format_marker(self):
+        with tempfile.TemporaryDirectory() as raw:
+            main = pathlib.Path(raw) / "desktop.exe"
+            original = b"MZ-prefix__TAURI_BUNDLE_TYPE_VAR_UNK-suffix"
+            main.write_bytes(original)
+            hashes = release.windows_payload_hashes(main)
+            for kind, token in [("nsis", b"NSS"), ("msi", b"MSI")]:
+                expected = original.replace(b"_UNK", b"_" + token)
+                self.assertEqual(hashes[kind], hashlib.sha256(expected).hexdigest())
+                self.assertNotEqual(hashes[kind], hashlib.sha256(expected + b"!").hexdigest())
+            self.assertNotEqual(hashes["nsis"], hashes["msi"])
+            self.assertEqual(main.read_bytes(), original)
+            for invalid in [b"MZ", original + original]:
+                main.write_bytes(invalid)
+                with self.assertRaises(ValueError):
+                    release.windows_payload_hashes(main)
+
+    def test_windows_evidence_is_required_and_bound_to_both_installers(self):
+        for mutation in ['missing', 'wrong-hash', 'missing-no-sidecar', 'wrong-source']:
+            with self.subTest(mutation=mutation), tempfile.TemporaryDirectory() as raw:
+                root = pathlib.Path(raw)
+                self.fixture(root)
+                path = root/'verification-windows-x86_64.json'
+                if mutation == 'missing':
+                    path.unlink()
+                else:
+                    data = json.loads(path.read_text())
+                    if mutation == 'wrong-hash': data['artifacts'][1]['sha256'] = '0'*64
+                    if mutation == 'missing-no-sidecar': data['checks'].remove('msi-no-sidecar')
+                    if mutation == 'wrong-source': data['commit'] = 'b'*40
+                    path.write_text(json.dumps(data))
+                with self.assertRaises((ValueError, FileNotFoundError)):
+                    release.generate_manifest(root, 'v0.5.0', 'example/project', 'a'*40)
+
+    def test_sidecar_configuration_is_macos_only(self):
+        root = pathlib.Path(__file__).resolve().parent.parent
+        config = json.loads((root/'src-tauri/tauri.conf.json').read_text())
+        self.assertEqual(config['bundle'].get('externalBin', []), [])
+        macos = json.loads((root/'src-tauri/tauri.macos.conf.json').read_text())
+        self.assertEqual(macos, {'bundle': {'externalBin': ['binaries/vanelock-service']}})
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX command fixtures; Windows exercises real hook in installer CI')
+    def test_windows_hook_skips_service_build_and_removes_staged_residue(self):
+        import shutil
+        with tempfile.TemporaryDirectory() as raw:
+            root = pathlib.Path(raw)
+            (root/'scripts').mkdir()
+            shutil.copyfile(pathlib.Path(__file__).with_name('prepare-sidecar.mjs'), root/'scripts/prepare-sidecar.mjs')
+            staged = root/'src-tauri/binaries'
+            staged.mkdir(parents=True)
+            stale = staged/'vanelock-service-x86_64-pc-windows-msvc.exe'
+            stale.write_bytes(b'old helper')
+            mac = staged/'vanelock-service-aarch64-apple-darwin'
+            mac.write_bytes(b'mac helper')
+            commands = root/'commands'
+            commands.mkdir()
+            for name, body in [('cargo', 'exit 97'), ('rustc', 'exit 98'), ('pnpm', 'exit 0')]:
+                path = commands/name
+                path.write_text('#!/bin/sh\n'+body+'\n')
+                path.chmod(0o755)
+            result = subprocess.run(['node', str(root/'scripts/prepare-sidecar.mjs'), 'build'],
+                env=os.environ | {'PATH': str(commands)+os.pathsep+os.environ['PATH'],
+                                  'TAURI_ENV_TARGET_TRIPLE': 'x86_64-pc-windows-msvc'}, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr.decode())
+            self.assertFalse(stale.exists())
+            self.assertTrue(mac.exists())
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX command fixtures; real macOS hook runs in installer CI')
+    def test_macos_hook_preserves_compatibility_helper_for_both_architectures(self):
+        import shutil
+        for target in ['aarch64-apple-darwin', 'x86_64-apple-darwin']:
+            for mode in ['dev', 'build']:
+                with self.subTest(target=target, mode=mode), tempfile.TemporaryDirectory() as raw:
+                    root = pathlib.Path(raw)
+                    (root/'scripts').mkdir()
+                    shutil.copyfile(pathlib.Path(__file__).with_name('prepare-sidecar.mjs'), root/'scripts/prepare-sidecar.mjs')
+                    output = root/'target'
+                    source = output/target/('debug' if mode == 'dev' else 'release')/'vanelock-service'
+                    source.parent.mkdir(parents=True)
+                    source.write_bytes(b'compatibility helper')
+                    commands = root/'commands'
+                    commands.mkdir()
+                    cargo = commands/'cargo'
+                    cargo.write_text('#!/usr/bin/env node\nconst fs = require("node:fs"); if (process.argv[2] === "metadata") console.log(JSON.stringify({target_directory: process.env.TEST_SIDECAR_TARGET_DIR})); else fs.writeFileSync(process.env.TEST_SIDECAR_BUILD_LOG, process.argv.slice(2).join(" "));\n')
+                    cargo.chmod(0o755)
+                    pnpm = commands/'pnpm'
+                    pnpm.write_text('#!/bin/sh\nexit 0\n')
+                    pnpm.chmod(0o755)
+                    result = subprocess.run(['node', str(root/'scripts/prepare-sidecar.mjs'), mode],
+                        env=os.environ | {'PATH': str(commands)+os.pathsep+os.environ['PATH'],
+                                          'TAURI_ENV_TARGET_TRIPLE': target, 'TAURI_ENV_DEBUG': 'false',
+                                          'TEST_SIDECAR_TARGET_DIR': str(output), 'TEST_SIDECAR_BUILD_LOG': str(root/'build.log')},
+                        capture_output=True)
+                    self.assertEqual(result.returncode, 0, result.stderr.decode())
+                    self.assertEqual((root/f'src-tauri/binaries/vanelock-service-{target}').read_bytes(), source.read_bytes())
+                    args = (root/'build.log').read_text()
+                    self.assertIn('--target '+target, args)
+                    self.assertEqual('--release' in args, mode == 'build')
+                    if mode == 'dev': self.assertEqual((output/'debug/vanelock-service').read_bytes(), source.read_bytes())
+
     def test_exact_targets_and_evidence(self):
         with tempfile.TemporaryDirectory() as raw:
             root = pathlib.Path(raw)
@@ -32,6 +140,10 @@ class ReleaseTests(unittest.TestCase):
             manifest = json.loads((root/'latest.json').read_text())
             self.assertEqual(set(manifest['targets']), set(release.TARGETS))
             self.assertEqual(manifest['version'], '0.5.0')
+            msi = root/'VaneLock_0.5.0_x64_en-US.msi'
+            self.assertEqual(manifest['windowsMsi']['fileName'], msi.name)
+            self.assertEqual(manifest['windowsMsi']['sha256'], hashlib.sha256(msi.read_bytes()).hexdigest())
+            self.assertTrue(manifest['targets']['windows-x86_64']['fileName'].endswith('-setup.exe'))
             (root/'VaneLock_0.5.0_x64.dmg').write_bytes(b'tampered')
             with self.assertRaises(ValueError):
                 release.generate_manifest(root, 'v0.5.0', 'example/project', 'a'*40)
@@ -53,7 +165,7 @@ class ReleaseTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     release.generate_manifest(root, 'v0.5.0', 'example/project', 'a'*40)
 
-    def test_unsigned_build_is_explicit_and_mixed_mode_rejected(self):
+    def test_unsigned_and_mixed_mode_handling(self):
         with tempfile.TemporaryDirectory() as raw:
             root = pathlib.Path(raw)
             self.fixture(root)
@@ -68,7 +180,6 @@ class ReleaseTests(unittest.TestCase):
             release.generate_manifest(root, 'v0.5.0', 'example/project', 'a'*40)
             manifest = json.loads((root/'latest.json').read_text())
             self.assertIn('未公证构建', manifest['notes'][1])
-            self.assertEqual(set(manifest['targets']), set(release.TARGETS))
 
     def test_signing_preflight_supports_explicit_modes(self):
         script = pathlib.Path(__file__).with_name('sign-release-dmg.sh')

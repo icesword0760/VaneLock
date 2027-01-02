@@ -1,5 +1,5 @@
 use super::*;
-use anyhow::{bail, Context};
+use anyhow::bail;
 use std::{
     fs,
     io::{Read, Seek, Write},
@@ -10,7 +10,7 @@ use std::{
 const DIR: &str = "/Library/Application Support/VaneLock/pf";
 const PLIST: &str = "/Library/LaunchDaemons/com.vanelock.pf.plist";
 const SCRIPT: &str = include_str!("pf.sh");
-const MACOS_PF_PAUSED_REASON: &str = "macOS 系统级 PF 防裸连已暂停（规避 macOS 内核 PF 死锁），请使用标准锁定（实时监控并自动掐断异常连接）";
+const MACOS_PF_PAUSED_REASON: &str = super::WATCH_ONLY_REASON;
 const INTERACTIVE_AUTH_TIMEOUT_SECS: u64 = 120;
 const PF_EXEC_BUDGET_SECS: u64 = 10;
 const PF_TIMEOUT_COOLDOWN_SECS: u64 = 60;
@@ -453,34 +453,6 @@ impl FirewallDriver for MacPfFirewallDriver {
     }
 }
 
-pub(crate) fn write_rescue_file() -> Result<()> {
-    ensure!(
-        unsafe { libc::geteuid() } != 0,
-        "急救文件必须由当前桌面用户写入"
-    );
-    let desktop =
-        std::path::PathBuf::from(std::env::var_os("HOME").context("无法定位桌面")?).join("Desktop");
-    let tmp = desktop.join(uuid::Uuid::new_v4().to_string());
-    let result = (|| -> Result<()> {
-        let mut file = fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .open(&tmp)?;
-        file.write_all(
-            MacPfFirewallDriver
-                .offline_rescue_commands()
-                .join("\n")
-                .as_bytes(),
-        )?;
-        fs::rename(&tmp, desktop.join("VaneLock-断网急救.txt"))?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(tmp);
-    }
-    result
-}
 fn has_local_records() -> bool {
     Path::new(PLIST).symlink_metadata().is_ok()
         || [

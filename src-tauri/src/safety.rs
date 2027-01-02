@@ -128,7 +128,7 @@ impl InstanceLock {
             Foundation::{GetLastError, ERROR_ALREADY_EXISTS},
             System::Threading::CreateMutexW,
         };
-        let wide: Vec<_> = format!("Global\\{name}")
+        let wide: Vec<_> = local_name(name, "instance")
             .encode_utf16()
             .chain(Some(0))
             .collect();
@@ -154,56 +154,92 @@ impl Drop for InstanceLock {
     }
 }
 
-#[cfg(windows)]
-pub(super) fn signal_existing_instance(name: &str) {
-    use windows_sys::Win32::{
-        Foundation::CloseHandle,
-        System::Threading::{OpenEventW, SetEvent, EVENT_MODIFY_STATE},
-    };
-    let wide: Vec<_> = format!("Local\\{name}.show")
-        .encode_utf16()
-        .chain(Some(0))
-        .collect();
-    // SAFETY: nul-terminated name; handle is closed immediately if non-null.
-    unsafe {
-        let handle = OpenEventW(EVENT_MODIFY_STATE, 0, wide.as_ptr());
-        if !handle.is_null() {
-            let _ = SetEvent(handle);
-            let _ = CloseHandle(handle);
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WakeIntent {
+    Show,
+    OpenHistory,
+}
+
+#[cfg(any(windows, test))]
+impl WakeIntent {
+    pub fn from_args(mut args: impl Iterator<Item = std::ffi::OsString>) -> Self {
+        if args.next().as_deref() == Some(std::ffi::OsStr::new("--open-history"))
+            && args.next().is_none()
+        {
+            Self::OpenHistory
+        } else {
+            Self::Show
         }
     }
 }
 
+#[cfg(any(windows, test))]
+fn local_name(name: &str, kind: &str) -> String {
+    format!(r"Local\{name}.{kind}")
+}
+
+// Create both auto-reset events *before* contending for the instance lock.
+// A second launch during WebView startup can already leave a pending signal.
 #[cfg(windows)]
-pub(super) fn spawn_wakeup_listener(name: &str, on_wake: impl Fn() + Send + 'static) {
-    use windows_sys::Win32::{
-        Foundation::{CloseHandle, WAIT_OBJECT_0},
-        System::Threading::{CreateEventW, WaitForSingleObject, INFINITE},
-    };
-    let wide: Vec<_> = format!("Local\\{name}.show")
-        .encode_utf16()
-        .chain(Some(0))
-        .collect();
-    // SAFETY: nul-terminated session-local auto-reset event owned by the listener thread.
-    let handle = unsafe { CreateEventW(std::ptr::null(), 0, 0, wide.as_ptr()) };
-    if handle.is_null() {
-        return;
-    }
-    let raw = handle as usize;
-    std::thread::spawn(move || {
-        let handle = raw as windows_sys::Win32::Foundation::HANDLE;
-        loop {
-            let wait = unsafe { WaitForSingleObject(handle, INFINITE) };
-            if wait == WAIT_OBJECT_0 {
-                on_wake();
-            } else {
-                break;
+pub(super) struct WakeEvents([std::os::windows::io::OwnedHandle; 2]);
+
+#[cfg(windows)]
+impl WakeEvents {
+    pub fn create(name: &str) -> std::io::Result<Self> {
+        use std::os::windows::io::{FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::System::Threading::CreateEventW;
+        let create = |kind| {
+            let wide: Vec<_> = local_name(name, kind)
+                .encode_utf16()
+                .chain(Some(0))
+                .collect();
+            // SAFETY: terminated name, default security, auto-reset, initially unsignaled.
+            let handle = unsafe { CreateEventW(std::ptr::null(), 0, 0, wide.as_ptr()) };
+            if handle.is_null() {
+                return Err(std::io::Error::last_os_error());
             }
+            Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
+        };
+        Ok(Self([create("history")?, create("show")?]))
+    }
+
+    pub fn signal(&self, intent: WakeIntent) -> std::io::Result<()> {
+        use std::os::windows::io::AsRawHandle;
+        let event = &self.0[usize::from(intent == WakeIntent::Show)];
+        // SAFETY: the event is owned for the entire call.
+        if unsafe { windows_sys::Win32::System::Threading::SetEvent(event.as_raw_handle()) } == 0 {
+            return Err(std::io::Error::last_os_error());
         }
-        unsafe {
-            let _ = CloseHandle(handle);
+        Ok(())
+    }
+
+    fn wait(&self, timeout: u32) -> std::io::Result<WakeIntent> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::{
+            Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT},
+            System::Threading::WaitForMultipleObjects,
+        };
+        let handles = self.0.each_ref().map(AsRawHandle::as_raw_handle);
+        // SAFETY: both handles stay live through the wait. History takes priority.
+        match unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, timeout) } {
+            WAIT_OBJECT_0 => Ok(WakeIntent::OpenHistory),
+            n if n == WAIT_OBJECT_0 + 1 => Ok(WakeIntent::Show),
+            WAIT_TIMEOUT => Err(std::io::ErrorKind::TimedOut.into()),
+            _ => Err(std::io::Error::last_os_error()),
         }
-    });
+    }
+
+    pub fn listen(self, on_wake: impl Fn(WakeIntent) + Send + 'static) -> std::io::Result<()> {
+        std::thread::Builder::new()
+            .name("vanelock-wakeup".into())
+            .spawn(move || {
+                while let Ok(intent) = self.wait(windows_sys::Win32::System::Threading::INFINITE) {
+                    on_wake(intent);
+                }
+            })?;
+        Ok(())
+    }
 }
 
 #[cfg(windows)]
@@ -230,6 +266,36 @@ pub(super) fn open_windows_url(raw: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wake_only_accepts_the_exact_notification_launch() {
+        let intent =
+            |args: &[&str]| WakeIntent::from_args(args.iter().map(std::ffi::OsString::from));
+        assert_eq!(intent(&["--open-history"]), WakeIntent::OpenHistory);
+        for args in [
+            &[][..],
+            &["--open-history-other"],
+            &["--clear-firewall"],
+            &["--open-history", "--clear-firewall"],
+        ] {
+            assert_eq!(intent(args), WakeIntent::Show);
+        }
+        assert_eq!(local_name("app", "instance"), r"Local\app.instance");
+        assert_eq!(local_name("app", "show"), r"Local\app.show");
+        assert_eq!(local_name("app", "history"), r"Local\app.history");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn early_history_signal_survives_until_listener_starts() {
+        let name = format!("vanelock-events-{}", std::process::id());
+        let first = WakeEvents::create(&name).unwrap();
+        let second = WakeEvents::create(&name).unwrap();
+        second.signal(WakeIntent::OpenHistory).unwrap();
+        assert_eq!(first.wait(1000).unwrap(), WakeIntent::OpenHistory);
+        second.signal(WakeIntent::Show).unwrap();
+        assert_eq!(first.wait(1000).unwrap(), WakeIntent::Show);
+    }
 
     #[test]
     fn update_excludes_writes_through_exit_and_releases_after_error() {
@@ -281,6 +347,6 @@ mod tests {
         drop(first);
         assert!(InstanceLock::acquire(&unique).unwrap().is_some());
         #[cfg(unix)]
-        std::fs::remove_file(std::path::Path::new("/tmp").join(format!("{unique}.lock"))).unwrap();
+        let _ = std::fs::remove_file(std::path::Path::new("/tmp").join(format!("{unique}.lock")));
     }
 }

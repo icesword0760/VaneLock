@@ -5,7 +5,7 @@ use crate::watch_store::{Batch, Store};
 use anyhow::{ensure, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 use uuid::Uuid;
 
@@ -13,6 +13,8 @@ const STABLE: i64 = 30_000;
 const GAP: i64 = 4_000;
 const DAY: i64 = 86_400_000;
 const HEALTH: &str = "__controller";
+const MAX_SEEN: usize = 2048;
+const MAX_SEGMENTS: usize = 64;
 
 pub(crate) fn now() -> i64 {
     Utc::now().timestamp_millis()
@@ -167,6 +169,21 @@ pub struct HistoryRecord {
     has_gap: bool,
 }
 
+impl HistoryRecord {
+    fn bound_segments(&mut self) {
+        while self.segments.len() > MAX_SEGMENTS {
+            let direct = self
+                .segments
+                .iter()
+                .position(|segment| segment.evidence == "业务直连");
+            let remove = (1..self.segments.len() - 1)
+                .find(|index| Some(*index) != direct)
+                .unwrap_or(1);
+            self.segments.remove(remove);
+        }
+    }
+}
+
 #[derive(Default, Serialize, Deserialize)]
 struct Live {
     business: bool,
@@ -174,6 +191,10 @@ struct Live {
     direct_seen: bool,
     // Hashed instance/connection pairs are private to a running event.
     seen: BTreeSet<u64>,
+    #[serde(default)]
+    seen_order: VecDeque<u64>,
+    #[serde(default)]
+    last_batch: Option<(usize, u64, u64)>,
     prior_normal: BTreeSet<u64>,
     #[serde(skip)]
     last_sample: Option<i64>,
@@ -193,6 +214,43 @@ struct Live {
     current: Option<DriftItem>,
 }
 impl Live {
+    fn bound_seen(&mut self) {
+        if self.seen_order.is_empty() {
+            self.seen_order.extend(self.seen.iter().copied());
+        }
+        while self.seen_order.len() > MAX_SEEN {
+            if let Some(key) = self.seen_order.pop_front() {
+                self.seen.remove(&key);
+            }
+        }
+    }
+
+    fn count_new(&mut self, hits: &[Hit]) -> usize {
+        use std::hash::{Hash, Hasher};
+        let keys: BTreeSet<_> = hits.iter().map(|hit| hit.key).collect();
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        keys.hash(&mut hash);
+        let digest = (
+            keys.len(),
+            hash.finish(),
+            keys.iter().fold(0u64, |acc, key| acc.wrapping_add(*key)),
+        );
+        if self.last_batch == Some(digest) {
+            return 0;
+        }
+        self.bound_seen();
+        let mut added = 0;
+        for key in keys {
+            if self.seen.insert(key) {
+                added += 1;
+                self.seen_order.push_back(key);
+            }
+        }
+        self.bound_seen();
+        self.last_batch = Some(digest);
+        added
+    }
+
     fn reset(&mut self) {
         self.last_sample = None;
         self.last_bad = None;
@@ -257,6 +315,7 @@ pub(crate) struct History {
     failed_since: Option<i64>,
     failed_last: Option<i64>,
     failed_samples: u32,
+    last_readable: Option<i64>,
     last_error: bool,
     unread_count: usize,
 }
@@ -345,6 +404,12 @@ impl History {
         };
         for (id, bytes) in batch.rows {
             let mut row: Row = serde_json::from_slice(&bytes.unwrap_or_default())?;
+            if let Some(record) = row.record.as_mut() {
+                record.bound_segments();
+            }
+            if let Some(live) = row.live.as_mut() {
+                live.bound_seen();
+            }
             ensure!(row.record.as_ref().is_none_or(|r| r.id == id));
             if row.live.is_some() {
                 ensure!(h.meta.open.values().any(|v| v == &id));
@@ -406,6 +471,10 @@ impl History {
     }
     pub fn gap(&mut self) {
         self.reset_failures();
+        self.last_readable = None;
+        self.mark_gap();
+    }
+    fn mark_gap(&mut self) {
         for id in self.meta.open.values() {
             let row = self.rows.get_mut(id).unwrap();
             row.live.as_mut().unwrap().reset();
@@ -640,7 +709,16 @@ impl History {
     }
 
     pub fn finish_notice(&mut self, success: bool) {
-        self.meta.sending.clear();
+        let sent = std::mem::take(&mut self.meta.sending);
+        if !success {
+            for (id, direct) in sent {
+                if !direct {
+                    if let Some((target, _)) = self.meta.open.iter().find(|(_, v)| **v == id) {
+                        self.meta.cooldown.remove(target);
+                    }
+                }
+            }
+        }
         self.meta.last_submission = Some(success);
         self.save(now());
     }
@@ -704,6 +782,7 @@ impl History {
     }
 
     pub fn unavailable(&mut self, at: i64) {
+        let was_failed = self.failed();
         if self
             .failed_last
             .is_none_or(|last| !(0..=GAP).contains(&(at - last)))
@@ -713,6 +792,9 @@ impl History {
         }
         self.failed_last = Some(at);
         self.failed_samples = self.failed_samples.saturating_add(1);
+        if !was_failed && self.failed() {
+            self.mark_gap();
+        }
         let since = *self.failed_since.get_or_insert(at);
         if self.failed_samples >= 5 && at - since >= 15_000 {
             let mut s = Sample::new(HEALTH, "Clash 状态", "Clash 接口正常");
@@ -722,12 +804,18 @@ impl History {
     }
     pub fn readable(&mut self, at: i64) {
         self.reset_failures();
+        self.last_readable = Some(at);
         if self.meta.open.contains_key(HEALTH) {
             self.observe(Sample::new(HEALTH, "Clash 状态", "Clash 接口正常"), at);
         }
     }
     pub fn failed(&self) -> bool {
         self.failed_since.is_some()
+            && (self.failed_samples >= 3
+                || self.last_readable.is_none_or(|last| {
+                    self.failed_last
+                        .is_some_and(|at| at - last >= 3000 || at < last)
+                }))
     }
     pub fn drifts(&self) -> Vec<DriftItem> {
         self.meta
@@ -847,8 +935,7 @@ impl History {
                 r.read_at = None;
             }
             r.direct |= direct;
-            live.seen.extend(s.bad.iter().map(|hit| hit.key));
-            r.connection_count = live.seen.len();
+            r.connection_count = r.connection_count.saturating_add(live.count_new(&s.bad));
             let mut independent = Vec::new();
             if direct {
                 independent.push(("DIRECT".to_owned(), "业务直连"));
@@ -881,6 +968,7 @@ impl History {
                 );
                 r.observations += 1;
             }
+            r.bound_segments();
             r.last_seen_at = r.last_seen_at.max(at);
         }
         if upgrade {
@@ -940,7 +1028,7 @@ impl History {
             "预计路由变化"
         };
         let reason = if health {
-            "连续超过 15 秒无法读取 Clash 连接列表，暂时无法核验出口".to_owned()
+            "Clash 状态：接口持续失联".to_owned()
         } else if business && s.selection_confirmed && s.predicted.is_none() {
             format!("节点已切回，仍有 {} 条旧连接走其他出口", s.bad.len())
         } else if business {
@@ -997,7 +1085,8 @@ impl History {
         let upgrade = direct && !live.direct_seen;
         live.direct_seen |= direct;
         if business && !live.business {
-            live.prior_normal.extend(s.normal_keys);
+            live.prior_normal
+                .extend(s.normal_keys.into_iter().take(MAX_SEEN));
         }
         live.business |= business;
         live.ip |= ip;
@@ -1033,8 +1122,7 @@ impl History {
                 r.connections_ended_at.get_or_insert(at);
             }
             r.config_restored_at = None;
-            live.seen.extend(s.bad.iter().map(|v| v.key));
-            r.connection_count = live.seen.len();
+            r.connection_count = r.connection_count.saturating_add(live.count_new(&s.bad));
             if r.segments.last().is_none_or(|seg| {
                 seg.actual != actual || seg.evidence != evidence || seg.detail != detail
             }) {
@@ -1046,6 +1134,7 @@ impl History {
                 });
                 immediate = true;
             }
+            r.bound_segments();
         }
         live.last_bad = Some(at);
         live.last_anomaly = Some(live.last_anomaly.unwrap_or(at).max(at));
@@ -1183,6 +1272,150 @@ impl History {
 mod tests {
     use super::*;
 
+    #[test]
+    fn watch_two_transient_failures_preserve_recovery_and_the_third_marks_a_gap() {
+        let mut history = History::default();
+        sample(&mut history, 1000, "t", "B");
+        sample(&mut history, 2000, "t", "A");
+        history.readable(2000);
+        history.unavailable(2600);
+        history.unavailable(3200);
+        assert!(!history.failed());
+        assert!(!history.list()[0].has_gap);
+        assert!(history
+            .rows
+            .values()
+            .next()
+            .unwrap()
+            .live
+            .as_ref()
+            .unwrap()
+            .stable
+            .is_some());
+        history.unavailable(3800);
+        assert!(history.failed());
+        assert!(history.list()[0].has_gap);
+        assert!(history
+            .rows
+            .values()
+            .next()
+            .unwrap()
+            .live
+            .as_ref()
+            .unwrap()
+            .stable
+            .is_none());
+    }
+
+    #[test]
+    fn watch_slow_failure_marks_a_gap_after_three_seconds_since_success() {
+        let mut history = History::default();
+        history.readable(1000);
+        history.unavailable(4000);
+        assert!(history.failed());
+    }
+
+    #[test]
+    fn watch_long_event_bounds_live_evidence_and_preserves_cumulative_history() {
+        let mut history = History::default();
+        for iteration in 0..5000u64 {
+            let mut sample = Sample::new("t", "Target", "A");
+            sample.bad.push(Hit {
+                key: iteration,
+                actual: if iteration == 10 {
+                    "DIRECT".into()
+                } else {
+                    format!("node-{iteration}")
+                },
+                detail: String::new(),
+                direct: iteration == 10,
+            });
+            if iteration == 10 {
+                sample.bad.push(Hit {
+                    key: 100_000,
+                    actual: "B".into(),
+                    detail: String::new(),
+                    direct: false,
+                });
+            }
+            history.observe(sample, iteration as i64 * 600);
+        }
+        let row = history.rows.values().next().unwrap();
+        let record = row.record.as_ref().unwrap();
+        assert!(row.live.as_ref().unwrap().seen.len() <= 2048);
+        assert!(record.segments.len() <= 64);
+        assert_eq!(record.connection_count, 5001);
+        assert_eq!(record.observations, 5000);
+        assert_eq!(record.started_at, 0);
+        assert_eq!(record.last_seen_at, 4999 * 600);
+        assert_eq!(record.observed_ms, 4999 * 600);
+        assert_eq!(record.segments[0].at, 0);
+        assert_eq!(record.segments.last().unwrap().at, 4999 * 600);
+        assert!(record.direct);
+        assert!(record
+            .segments
+            .iter()
+            .any(|segment| segment.evidence == "业务直连"));
+    }
+
+    #[test]
+    fn watch_distinct_snapshots_with_equal_xor_and_sum_still_count_new_ids() {
+        let mut live = Live::default();
+        let hits = |keys: &[u64]| {
+            keys.iter()
+                .map(|key| Hit {
+                    key: *key,
+                    actual: "B".into(),
+                    detail: String::new(),
+                    direct: false,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(live.count_new(&hits(&[0, 3])), 2);
+        assert_eq!(live.count_new(&hits(&[1, 2])), 2);
+    }
+
+    #[test]
+    fn watch_large_repeated_snapshot_does_not_recount_after_serialization() {
+        let mut history = History::default();
+        for at in [0, 600, 1200] {
+            if at == 1200 {
+                let id = history.meta.open["t"].clone();
+                let bytes = serde_json::to_vec(&history.rows[&id]).unwrap();
+                history
+                    .rows
+                    .insert(id, serde_json::from_slice(&bytes).unwrap());
+            }
+            let mut sample = Sample::new("t", "Target", "A");
+            for key in (0..3000).rev() {
+                sample.bad.push(Hit {
+                    key,
+                    actual: "B".into(),
+                    detail: String::new(),
+                    direct: false,
+                });
+            }
+            if at == 600 {
+                sample.bad.reverse();
+            }
+            history.observe(sample, at);
+            assert_eq!(history.list()[0].connection_count, 3000);
+            assert!(
+                history
+                    .rows
+                    .values()
+                    .next()
+                    .unwrap()
+                    .live
+                    .as_ref()
+                    .unwrap()
+                    .seen
+                    .len()
+                    <= 2048
+            );
+        }
+    }
+
     fn sample(h: &mut History, now: i64, target: &str, leaf: &str) {
         let mut s = Sample::new(target, "Target", "A");
         s.selection_confirmed = true;
@@ -1273,6 +1506,23 @@ mod tests {
     }
 
     #[test]
+    fn watch_failed_notice_submission_clears_cooldown() {
+        let mut h = History::default();
+        sample(&mut h, 0, "t", "B");
+        assert_eq!(h.take_notice(1500).unwrap().count, 1);
+        h.finish_notice(false);
+        for i in 2..=32 {
+            sample(&mut h, i * 1000, "t", "A");
+        }
+        sample(&mut h, 33_000, "t", "C");
+        assert_eq!(
+            h.take_notice(34_500).map(|n| n.count),
+            Some(1),
+            "a failed notification delivery must not leave the target on a 60s cooldown"
+        );
+    }
+
+    #[test]
     fn watch_remove_active_keeps_only_suppression_until_recovery() {
         for action in ["delete", "clear", "ignore"] {
             let mut h = History::default();
@@ -1325,6 +1575,7 @@ mod tests {
         }
         assert!(h.list().is_empty());
         h.unavailable(15_000);
+        assert_eq!(h.list()[0].reason, "Clash 状态：接口持续失联");
         assert!(h.take_notice(16_400).is_none());
         let n = h.take_notice(16_500).unwrap();
         assert!(n.unavailable && !n.direct && n.count == 0);

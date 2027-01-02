@@ -1,5 +1,5 @@
-//! Privileged service boundary. This module never alters firewall rules while installing
-//! or removing the service. All IPC operations are defined by service_protocol.
+//! Legacy service recovery boundary: inspect, clear existing rules, and uninstall.
+//! The signed helper remains bundled for upgrade compatibility; installation is disabled.
 use anyhow::{bail, ensure, Context, Result};
 use sha2::{Digest, Sha256};
 use std::{
@@ -37,10 +37,12 @@ const PLIST: &str = "/Library/LaunchDaemons/io.vanelock.service.plist";
 const RUNTIME: &str = "/private/var/run/vanelock-service";
 const SOCKET: &str = "/var/run/vanelock-service/control.sock";
 const LABEL: &str = "io.vanelock.service";
+#[cfg(test)]
 const HELPER_PLIST_DATA: &[u8] = br#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict><key>CFBundleName</key><string>VaneLock Service</string><key>CFBundleDisplayName</key><string>VaneLock Service</string><key>CFBundleIdentifier</key><string>io.vanelock.service</string><key>CFBundleExecutable</key><string>vanelock-service</string><key>CFBundlePackageType</key><string>XPC!</string><key>CFBundleInfoDictionaryVersion</key><string>6.0</string></dict></plist>
 "#;
+#[cfg(test)]
 const PLIST_DATA: &[u8] = br#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict><key>Label</key><string>io.vanelock.service</string><key>AssociatedBundleIdentifiers</key><array><string>io.vanelock.desktop</string></array><key>ProgramArguments</key><array><string>/Library/PrivilegedHelperTools/io.vanelock.service.bundle/Contents/MacOS/vanelock-service</string></array><key>RunAtLoad</key><true/><key>KeepAlive</key><true/><key>UserName</key><string>root</string><key>GroupName</key><string>wheel</string><key>Umask</key><integer>18</integer></dict></plist>
@@ -618,6 +620,7 @@ fn authorization_script(helper: &Path, digest: &str, args: &[String]) -> Result<
     Ok(format!("set -eu\numask 077\nstage=$(/usr/bin/mktemp -d /private/tmp/vanelock-install.XXXXXXXX)\ntrap '/bin/rm -f \"$stage/helper\"; /bin/rmdir \"$stage\"' EXIT\n/bin/cp {} \"$stage/helper\"\nactual=$(/usr/bin/shasum -a 256 \"$stage/helper\")\n[ \"${{actual%% *}}\" = {} ] || exit 73\n/usr/sbin/chown 0:0 \"$stage/helper\"\n/bin/chmod 700 \"$stage/helper\"\n\"$stage/helper\" {}\n", quote(path), quote(digest), args.iter().map(|a| quote(a)).collect::<Vec<_>>().join(" ")))
 }
 pub fn manage(install: bool) -> Result<()> {
+    ensure!(!install, "{}", crate::firewall::WATCH_ONLY_REASON);
     let uid = unsafe { libc::getuid() };
     ensure!(uid != 0, "请从普通用户桌面管理服务");
     let client = fs::canonicalize(std::env::current_exe()?)?;
@@ -629,18 +632,7 @@ pub fn manage(install: bool) -> Result<()> {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect();
-    let args = if install {
-        vec![
-            "--install-service".into(),
-            uid.to_string(),
-            client
-                .to_str()
-                .context("客户端路径必须为 UTF-8")?
-                .to_owned(),
-        ]
-    } else {
-        vec!["--uninstall-service".into(), uid.to_string()]
-    };
+    let args = vec!["--uninstall-service".into(), uid.to_string()];
     let shell = authorization_script(&helper, &digest, &args)?;
     let apple = format!(
         "do shell script {} with administrator privileges",
@@ -654,30 +646,6 @@ pub fn manage(install: bool) -> Result<()> {
         response.status.success(),
         "服务管理取消或失败，请复核当前服务状态"
     );
-    if install {
-        let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(10) {
-            if exchange(&crate::service_protocol::Request::Status)
-                .and_then(crate::service_protocol::require_ready)
-                .is_ok()
-            {
-                return Ok(());
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        let launch_info = crate::firewall::bounded_command(
-            Command::new("/bin/launchctl").args(["print", &format!("system/{LABEL}")]),
-        )
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-        .unwrap_or_default();
-        if launch_info.contains("OS_REASON_EXEC") {
-            bail!(
-                "macOS 安全策略拦截了未公证签名的后台服务（OS_REASON_EXEC）。请使用带 Apple Developer ID 签名与公证的正式版，或点击「卸载服务模式」改用按需授权模式"
-            );
-        }
-        bail!("服务安装后未能启动，请修复服务");
-    }
     ensure!(!installed(), "服务卸载后仍存在残留文件");
     Ok(())
 }
@@ -710,41 +678,6 @@ fn directory(path: &Path) -> Result<()> {
         "现有服务目录不可信"
     );
     Ok(())
-}
-fn write_atomic(path: &Path, bytes: &[u8], uid: u32, mode: u32) -> Result<()> {
-    no_symlinks(path.parent().context("文件无父路径")?, 0)?;
-    if let Ok(m) = fs::symlink_metadata(path) {
-        ensure!(
-            m.is_file()
-                && !m.file_type().is_symlink()
-                && m.nlink() == 1
-                && (m.uid() == 0 || m.uid() == uid),
-            "拒绝替换不可信服务文件"
-        );
-    }
-    let temp = path.with_extension(format!("stage-{}", uuid::Uuid::new_v4()));
-    let result = (|| {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(&temp)?;
-        f.write_all(bytes)?;
-        ensure!(
-            unsafe { libc::fchown(f.as_raw_fd(), uid, 0) } == 0,
-            "无法设置服务文件所有者"
-        );
-        f.set_permissions(fs::Permissions::from_mode(mode))?;
-        f.sync_all()?;
-        fs::rename(&temp, path)?;
-        File::open(path.parent().unwrap())?.sync_all()?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(temp);
-    }
-    result
 }
 fn launchctl(args: &[&str]) -> Result<()> {
     let output = crate::firewall::bounded_command(Command::new("/bin/launchctl").args(args))?;
@@ -780,163 +713,6 @@ fn remove_socket() -> Result<()> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
     }
-    Ok(())
-}
-fn wait_ready(uid: u32) -> Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(12);
-    loop {
-        let output = crate::firewall::with_command_deadline(deadline, || {
-            crate::firewall::bounded_command(
-                Command::new(HELPER).args(["--check-service", &uid.to_string()]),
-            )
-        });
-        if output.is_ok_and(|o| o.status.success()) {
-            return Ok(());
-        }
-        ensure!(Instant::now() < deadline, "服务未完成认证、版本与状态握手");
-        std::thread::sleep(Duration::from_millis(100));
-    }
-}
-fn install_root(uid: u32, client: &Path) -> Result<()> {
-    let directories = [STORE, HELPER_BUNDLE, HELPER_CONTENTS, HELPER_MACOS, RUNTIME];
-    let absent: Vec<_> = directories
-        .into_iter()
-        .filter(|p| fs::symlink_metadata(p).is_err_and(|e| e.kind() == io::ErrorKind::NotFound))
-        .collect();
-    let result = install_root_transaction(uid, client);
-    if result.is_err() {
-        // Empty directories created by this attempt are safe to remove; never
-        // recurse into unrelated content or touch the shared firewall directory.
-        for path in absent.iter().rev() {
-            if *path == RUNTIME {
-                let _ = remove_socket();
-            }
-            if let Ok(m) = fs::symlink_metadata(path) {
-                if m.is_dir() && m.uid() == 0 && !m.file_type().is_symlink() {
-                    let _ = fs::remove_dir(path);
-                }
-            }
-        }
-    }
-    result
-}
-fn install_root_transaction(uid: u32, client: &Path) -> Result<()> {
-    ensure!(uid != 0, "安装用户必须是普通用户");
-    no_symlinks(client, uid)?;
-    signing::file(client)?;
-    ensure!(
-        client.is_file()
-            && fs::canonicalize(client)? == client
-            && client.file_name().is_some_and(|name| name == "vanelock"),
-        "客户端路径无效"
-    );
-    if fs::symlink_metadata(STORE).is_ok() {
-        no_symlinks(Path::new(STORE), 0)?;
-        // A partial installation can be repaired without an IPC handshake. When
-        // ownership survived, never transfer an installation to another user.
-        let owner_file = format!("{STORE}/owner.uid");
-        if fs::symlink_metadata(&owner_file).is_ok() {
-            let old_uid: u32 = std::str::from_utf8(&small(&owner_file, 0)?)?.parse()?;
-            ensure!(old_uid == uid, "服务属于另一用户");
-        }
-    }
-    let helper = fs::read(std::env::current_exe()?)?;
-    directory(Path::new("/Library/Application Support/VaneLock"))?;
-    directory(Path::new(STORE))?;
-    directory(Path::new("/Library/PrivilegedHelperTools"))?;
-    directory(Path::new(HELPER_BUNDLE))?;
-    directory(Path::new(HELPER_CONTENTS))?;
-    directory(Path::new(HELPER_MACOS))?;
-    directory(Path::new("/Library/LaunchDaemons"))?;
-    let credential = crate::service_protocol::new_token()?;
-    let owner = uid.to_string();
-    let client = client.to_str().context("客户端路径必须为 UTF-8")?;
-    let files = [
-        (
-            Path::new(STORE).join("owner.uid"),
-            owner.as_bytes(),
-            0,
-            0o600,
-        ),
-        (
-            Path::new(STORE).join("allowed_client.path"),
-            client.as_bytes(),
-            0,
-            0o600,
-        ),
-        (
-            Path::new(STORE).join("client.token"),
-            credential.as_slice(),
-            uid,
-            0o600,
-        ),
-        (PathBuf::from(HELPER_PLIST), HELPER_PLIST_DATA, 0, 0o644),
-        (PathBuf::from(HELPER), helper.as_slice(), 0, 0o755),
-        (PathBuf::from(PLIST), PLIST_DATA, 0, 0o644),
-    ];
-    let mut previous = Vec::new();
-    for (path, _, owner, mode) in &files {
-        let old = match fs::symlink_metadata(path) {
-            Ok(meta) => {
-                let limit = if path == Path::new(HELPER) {
-                    256 * 1024 * 1024
-                } else {
-                    16384
-                };
-                ensure!(meta.len() <= limit, "服务文件大小异常");
-                let mut bytes = Vec::new();
-                regular(path, *owner, *mode)?
-                    .take(limit + 1)
-                    .read_to_end(&mut bytes)?;
-                ensure!(bytes.len() as u64 <= limit, "服务文件大小异常");
-                Some(bytes)
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e.into()),
-        };
-        previous.push(old);
-    }
-    let was_running = stop_existing()?;
-    let install = (|| -> Result<()> {
-        for (path, bytes, owner, mode) in &files {
-            write_atomic(path, bytes, *owner, *mode)?;
-        }
-        launchctl(&["bootstrap", "system", PLIST])?;
-        wait_ready(uid)?;
-        // Cleanup is inside the transaction: failure must restore the old helper.
-        if let Ok(m) = fs::symlink_metadata(LEGACY_HELPER) {
-            ensure!(
-                m.is_file() && !m.file_type().is_symlink() && m.uid() == 0 && m.nlink() == 1,
-                "旧服务文件不可信"
-            );
-            fs::remove_file(LEGACY_HELPER)?;
-        }
-        Ok(())
-    })();
-    if let Err(error) = install {
-        // Restore the old credentials, binary and plist as one logical unit.
-        // Do not touch the independently installed PF anchor or its boot policy.
-        let rollback = (|| -> Result<()> {
-            stop_existing()?;
-            remove_socket()?;
-            for ((path, _, owner, mode), old) in files.iter().zip(previous) {
-                if let Some(bytes) = old {
-                    write_atomic(path, &bytes, *owner, *mode)?;
-                } else if path.try_exists()? {
-                    fs::remove_file(path)?;
-                }
-            }
-            if was_running {
-                launchctl(&["bootstrap", "system", PLIST])?;
-            }
-            Ok(())
-        })();
-        if let Err(failure) = rollback {
-            return Err(error.context(format!("服务恢复失败，请重新安装：{failure}")));
-        }
-        return Err(error);
-    }
-
     Ok(())
 }
 fn uninstall_manifest(uid: u32) -> Result<Vec<PathBuf>> {
@@ -1073,10 +849,7 @@ fn uninstall_root(uid: u32) -> Result<()> {
 pub fn run() -> Result<()> {
     ensure!(unsafe { libc::geteuid() } == 0, "服务必须由 root 运行");
     let args: Vec<_> = std::env::args().skip(1).collect();
-    let _management_lock = if args
-        .first()
-        .is_some_and(|a| a == "--install-service" || a == "--uninstall-service")
-    {
+    let _management_lock = if args.first().is_some_and(|a| a == "--uninstall-service") {
         let shared = Path::new("/Library/Application Support/VaneLock");
         directory(shared)?;
         let lock = OpenOptions::new()
@@ -1092,9 +865,6 @@ pub fn run() -> Result<()> {
         None
     };
     match args.as_slice() {
-        [action, uid, path] if action == "--install-service" => {
-            return install_root(uid.parse()?, Path::new(path))
-        }
         [action, uid] if action == "--uninstall-service" => return uninstall_root(uid.parse()?),
         [action, uid] if action == "--check-service" => {
             return crate::service_protocol::require_ready(exchange_for_uid(
@@ -1156,6 +926,12 @@ pub fn run() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn service_install_is_rejected_before_any_privileged_work() {
+        let error = super::manage(true).unwrap_err();
+        assert!(error.to_string().contains("仅监测"));
+    }
+
     use super::*;
     fn temporary_pair(path: &Path) -> (UnixStream, UnixStream, bool) {
         match UnixListener::bind(path) {
@@ -1208,7 +984,7 @@ mod tests {
         drop(client);
         drop(server);
         if pathname_bound {
-            fs::remove_file(path).unwrap();
+            let _ = std::fs::remove_file(path);
         }
     }
     #[test]
@@ -1281,8 +1057,8 @@ mod tests {
         assert!(no_symlinks(&link, uid).is_err());
         fs::set_permissions(&temp, fs::Permissions::from_mode(0o777)).unwrap();
         assert!(trusted_component(&temp, &fs::symlink_metadata(&temp).unwrap(), uid).is_err());
-        fs::remove_file(link).unwrap();
-        fs::remove_dir(temp).unwrap();
+        let _ = std::fs::remove_file(link);
+        let _ = std::fs::remove_dir(temp);
     }
     #[test]
     fn helper_uses_bundle_layout_and_avoids_dot_service_executable_name() {
@@ -1366,7 +1142,7 @@ mod tests {
         assert_eq!(&payload, b"hello world");
 
         if pathname_bound {
-            fs::remove_file(path).unwrap();
+            let _ = std::fs::remove_file(path);
         }
     }
     #[test]
@@ -1437,6 +1213,6 @@ mod tests {
         let path = std::env::temp_dir().join(format!("vl-signature-{}", uuid::Uuid::new_v4()));
         fs::write(&path, b"ordinary text is not signed code").unwrap();
         assert!(signing::file(&path).is_err());
-        fs::remove_file(path).unwrap();
+        let _ = std::fs::remove_file(path);
     }
 }

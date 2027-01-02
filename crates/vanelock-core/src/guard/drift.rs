@@ -348,7 +348,6 @@ impl GuardEngine {
         } else if manual_recovery_required {
             SessionState::AwaitingManualRecover
         } else if report.warn_issues > 0
-            || sess.force_warn_count > 0
             || self.targets.iter().any(|t| {
                 t.requires_ip()
                     && sess
@@ -549,7 +548,7 @@ impl GuardEngine {
         controller: &ClashDiscovery,
         fresh: &[MihomoConnection],
     ) -> bool {
-        if !self.driver.supports_arming() {
+        if self.watch_only() {
             return false;
         }
         let (Some(sess), Some(report)) = (&self.session, &self.last_report) else {
@@ -863,6 +862,10 @@ impl GuardEngine {
             .filter(|c| same_controller_instance(c, c));
         if self.watch.controller.is_none() {
             self.request_watch_review(INSTANCE_CHANGED, Duration::ZERO);
+        } else if report.connections_readable
+            && report.epoch.network_generation == self.network_generation
+        {
+            self.history.readable(now());
         }
     }
 
@@ -874,12 +877,15 @@ impl GuardEngine {
         self.watch.pending.is_some() || self.history.failed()
     }
 
+    pub fn watch_rediscovery_requested(&self) -> bool {
+        self.watch.controller.is_none() || self.watch.pending == Some(INSTANCE_CHANGED)
+    }
+
     fn request_watch_review(&mut self, reason: &'static str, delay: Duration) {
         self.watch.pending = Some(reason);
         // Repeated connection polls must not keep pushing the retry into the future.
         self.settle_until
             .get_or_insert_with(|| Instant::now() + delay);
-        self.network_state = NetworkState::Reconnecting;
         self.sync_watch_state();
     }
 
@@ -887,15 +893,7 @@ impl GuardEngine {
         self.drifted = self.history.drifts();
         self.session_state = match self.watch_status().0 {
             "active" | "direct" => SessionState::TrippedDrift,
-            "normal"
-                if self
-                    .session
-                    .as_ref()
-                    .is_some_and(|s| s.force_warn_count > 0)
-                    || self.watch.warn =>
-            {
-                SessionState::LockedWithWarnings
-            }
+            "normal" if self.watch.warn => SessionState::LockedWithWarnings,
             "normal" => SessionState::LockedGreen,
             "idle" => SessionState::Unlocked,
             _ => SessionState::EvidenceInsufficient,
@@ -907,13 +905,10 @@ impl GuardEngine {
             return;
         }
         let before = self.history.revision();
-        let first = !self.history.failed();
-        if first {
-            self.history.gap();
-        }
-        self.connection_evidence_failed = true;
+        let was_failed = self.history.failed();
         self.history.unavailable(now());
-        if first || self.history.revision() != before {
+        self.connection_evidence_failed = self.history.failed();
+        if was_failed != self.history.failed() || self.history.revision() != before {
             self.sync_watch_state();
             self.bump_snapshot();
         }
@@ -1126,8 +1121,6 @@ impl GuardEngine {
             self.degraded_targets.len(),
         );
         let at = now();
-        self.history.readable(at);
-        self.connection_evidence_failed = false;
         if !self
             .watch
             .controller
@@ -1137,6 +1130,10 @@ impl GuardEngine {
             self.watch.replacement = same_controller_instance(c, c).then(|| c.clone());
             self.request_watch_review(INSTANCE_CHANGED, Duration::ZERO);
         } else {
+            if report.epoch.network_generation == self.network_generation {
+                self.history.readable(at);
+                self.connection_evidence_failed = false;
+            }
             // If discovery returned to the original instance, a fresh matching
             // report may bind it again. Never pin a transient replacement forever.
             self.watch.replacement = None;

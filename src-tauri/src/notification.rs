@@ -39,6 +39,10 @@ fn drift_body(_target: &str, direct: bool) -> String {
 // Do not consume a pending batch while the initial permission sheet is open.
 static PERMISSION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 pub fn permission_pending() -> bool {
+    #[cfg(windows)]
+    if !win::ready_to_submit() {
+        return true;
+    }
     PERMISSION.try_lock().is_err()
 }
 pub async fn notify_watch(notice: &vanelock_core::history::Notice) -> Result<(), String> {
@@ -47,10 +51,16 @@ pub async fn notify_watch(notice: &vanelock_core::history::Notice) -> Result<(),
     {
         macos::submit(&body, Some(&notice.identifier)).await
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
     {
-        platform_notify(&body);
-        Ok(())
+        // Retry one confirmed rejection while the request is still current.
+        // A timeout is ambiguous, so never blindly submit a second banner.
+        win::submit(body, true).await
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = body;
+        Err("此平台不支持系统通知。".into())
     }
 }
 
@@ -81,25 +91,25 @@ fn platform_notify(body: &str) {
     });
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn setup(_: &tauri::AppHandle) {}
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub async fn status() -> NotificationStatus {
     NotificationStatus::unavailable("此平台不支持查询系统通知权限。".into())
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub async fn request() -> NotificationStatus {
     status().await
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub async fn test() -> Result<(), String> {
     Err("此平台不支持发送测试通知。".into())
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn open_settings() -> Result<(), String> {
     Err("请在系统设置中查看通知权限。".into())
 }
@@ -547,45 +557,311 @@ mod macos {
         }
     }
 }
-#[cfg(windows)]
-fn platform_notify(body: &str) {
-    let body = body.to_owned();
-    // Keep WinRT apartment ownership independent of Tauri's caller thread.
-    let _ = std::thread::Builder::new()
-        .name("vanelock-notification".to_string())
-        .spawn(move || {
-            use windows::Win32::System::WinRT::{
-                RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED,
-            };
-            // SAFETY: This thread owns the successful initialization and always
-            // balances it before returning. No WinRT objects escape the thread.
-            if unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_err() {
-                return;
+// Do not take a notification out of the ledger while Windows denies access.
+// Refresh permission independently of system audits and never under the engine lock.
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct WindowsAccess {
+    checked: Option<tokio::time::Instant>,
+    enabled: bool,
+}
+
+#[cfg(any(windows, test))]
+impl WindowsAccess {
+    fn due(&self) -> bool {
+        self.checked
+            .is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(5))
+    }
+    fn update(&mut self, enabled: bool) {
+        self.enabled = enabled;
+        self.checked = Some(tokio::time::Instant::now());
+    }
+    fn allowed(&self) -> bool {
+        self.enabled && !self.due()
+    }
+}
+
+#[cfg(any(windows, test))]
+fn windows_status(setting: i32) -> NotificationStatus {
+    // NotificationSetting values from Windows.UI.Notifications. Enabled
+    // reports permission to submit, not the user's banner / Focus settings.
+    let reason = match setting {
+        0 => {
+            return NotificationStatus {
+                authorization: "authorized",
+                banners: false,
+                error: None,
             }
-            let _ = windows_toast(&body);
-            unsafe { RoUninitialize() };
-        });
+        }
+        1 => "系统已关闭 VaneLock 通知，请在通知设置中开启。",
+        2 => "当前用户的系统通知已关闭。",
+        3 => "管理员策略禁用了通知。",
+        4 => return NotificationStatus::unavailable("Windows 未识别应用的通知注册。".into()),
+        _ => return NotificationStatus::unavailable("Windows 返回了未知的通知状态。".into()),
+    };
+    NotificationStatus {
+        authorization: "denied",
+        banners: false,
+        error: Some(reason.into()),
+    }
+}
+
+#[cfg(any(windows, test))]
+async fn receipt<T>(rx: tokio::sync::oneshot::Receiver<Result<T, String>>) -> Result<T, String> {
+    tokio::time::timeout(std::time::Duration::from_secs(5), rx)
+        .await
+        .map_err(|_| "Windows 通知中心响应超时。")?
+        .map_err(|_| "Windows 通知中心未返回结果。")?
 }
 
 #[cfg(windows)]
-fn windows_toast(body: &str) -> windows::core::Result<()> {
-    use windows::core::HSTRING;
-    use windows::UI::Notifications::{
-        ToastNotification, ToastNotificationManager, ToastTemplateType,
+pub use win::{open_settings, request, setup, status, test};
+
+#[cfg(windows)]
+fn platform_notify(body: &str) {
+    let body = body.to_owned();
+    tauri::async_runtime::spawn(async move {
+        let _ = win::submit(body, false).await;
+    });
+}
+
+#[cfg(windows)]
+mod win {
+    use super::NotificationStatus;
+    use std::sync::{mpsc, Mutex, OnceLock};
+    use tokio::sync::oneshot;
+    use windows::{
+        core::{IInspectable, HSTRING},
+        Foundation::TypedEventHandler,
+        Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED},
+        UI::Notifications::{
+            ToastNotification, ToastNotificationManager, ToastNotifier, ToastTemplateType,
+        },
     };
 
-    let document = ToastNotificationManager::GetTemplateContent(ToastTemplateType::ToastText02)?;
-    let nodes = document.GetElementsByTagName(&HSTRING::from("text"))?;
-    // DOM text nodes keep the warning as plain text.
-    nodes
-        .Item(0)?
-        .AppendChild(&document.CreateTextNode(&HSTRING::from("VaneLock 目标出口提醒"))?)?;
-    nodes
-        .Item(1)?
-        .AppendChild(&document.CreateTextNode(&HSTRING::from(body))?)?;
-    let toast = ToastNotification::CreateToastNotification(&document)?;
-    ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from("io.vanelock.desktop"))?
-        .Show(&toast)
+    const APP_ID: &str = "io.vanelock.desktop";
+    const SCHEME: &str = "vanelock-watch";
+    type Reply = oneshot::Sender<Result<NotificationStatus, String>>;
+    struct Job {
+        body: Option<String>,
+        retry_rejected: bool,
+        reply: Reply,
+    }
+    static WORKER: OnceLock<Result<mpsc::SyncSender<Job>, String>> = OnceLock::new();
+    static DELIVERY_ERROR: Mutex<Option<String>> = Mutex::new(None);
+
+    static ACCESS: Mutex<super::WindowsAccess> = Mutex::new(super::WindowsAccess {
+        checked: None,
+        enabled: false,
+    });
+
+    pub(super) fn ready_to_submit() -> bool {
+        let mut access = ACCESS.lock().unwrap_or_else(|e| e.into_inner());
+        if access.due() {
+            access.update(false);
+            tauri::async_runtime::spawn(async {
+                status().await;
+            });
+        }
+        access.allowed()
+    }
+
+    // A desktop toast can outlive its sender. The stub CLSID keeps it in
+    // Action Center. Protocol activation invokes only our fixed, argument-free
+    // action, never any URI data supplied by the shell or another application.
+    fn register_activation() -> std::io::Result<()> {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::System::Registry::{RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ};
+        fn set(key: &str, name: &str, value: &std::ffi::OsStr) -> std::io::Result<()> {
+            let key = HSTRING::from(key);
+            let name = HSTRING::from(name);
+            let value: Vec<u16> = value.encode_wide().chain(Some(0)).collect();
+            // SAFETY: strings are terminated and the data size includes the final WCHAR.
+            let result = unsafe {
+                RegSetKeyValueW(
+                    HKEY_CURRENT_USER,
+                    key.as_ptr(),
+                    name.as_ptr(),
+                    REG_SZ,
+                    value.as_ptr().cast(),
+                    std::mem::size_of_val(value.as_slice()) as u32,
+                )
+            };
+            if result != 0 {
+                return Err(std::io::Error::from_raw_os_error(result as i32));
+            }
+            Ok(())
+        }
+        let mut command = std::ffi::OsString::from("\"");
+        command.push(std::env::current_exe()?);
+        command.push("\" --open-history");
+        let protocol = format!(r"Software\Classes\{SCHEME}");
+        set(&format!(r"{protocol}\shell\open\command"), "", &command)?;
+        set(&protocol, "", "URL:VaneLock".as_ref())?;
+        set(&protocol, "URL Protocol", "".as_ref())?;
+        let app = format!(r"Software\Classes\AppUserModelId\{APP_ID}");
+        set(&app, "DisplayName", "VaneLock".as_ref())?;
+        set(
+            &app,
+            "CustomActivator",
+            "{AC71874D-46CB-413E-BFEC-A7D920CD812C}".as_ref(),
+        )
+    }
+
+    pub fn setup(app: &tauri::AppHandle) {
+        WORKER.get_or_init(|| {
+            let (tx, rx) = mpsc::sync_channel::<Job>(4);
+            let app = app.clone();
+            std::thread::Builder::new()
+                .name("vanelock-toast".into())
+                .spawn(move || {
+                    // No WinRT object crosses apartments. Keep the thread and its
+                    // event handlers alive, with a bounded queue even if Shell hangs.
+                    let init = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
+                    let ready = init.as_ref().map_err(|e| e.to_string()).and_then(|_| {
+                        register_activation().map_err(|e| format!("无法注册通知点击操作：{e}"))
+                    });
+                    for job in rx {
+                        if job.reply.is_closed() {
+                            continue;
+                        }
+                        let result = ready.clone().and_then(|_| process(&app, &job));
+                        let _ = job.reply.send(result);
+                    }
+                    if init.is_ok() {
+                        unsafe { RoUninitialize() };
+                    }
+                })
+                .map_err(|e| format!("无法启动通知线程：{e}"))?;
+            Ok(tx)
+        });
+    }
+
+    fn process(app: &tauri::AppHandle, job: &Job) -> Result<NotificationStatus, String> {
+        let notifier = ToastNotificationManager::CreateToastNotifierWithId(&APP_ID.into())
+            .map_err(|e| format!("无法连接 Windows 通知中心：{e}"))?;
+        let setting = notifier
+            .Setting()
+            .map_err(|e| format!("无法查询通知权限：{e}"))?;
+        let status = super::windows_status(setting.0);
+        if let Some(body) = &job.body {
+            if status.authorization != "authorized" {
+                return Err(status.error.unwrap_or_else(|| "系统通知不可用。".into()));
+            }
+            if !job.reply.is_closed() {
+                let result = show(&notifier, app, body);
+                // Only a definite rejection can be retried. Both attempts
+                // share one receipt and the same five-second deadline.
+                let result = if result.is_err() && job.retry_rejected {
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                    if !job.reply.is_closed() && notifier.Setting().is_ok_and(|s| s.0 == 0) {
+                        show(&notifier, app, body)
+                    } else {
+                        result
+                    }
+                } else {
+                    result
+                };
+                result.map_err(|e| format!("Windows 拒绝提交通知：{e}"))?;
+            }
+        }
+        Ok(status)
+    }
+
+    fn show(
+        notifier: &ToastNotifier,
+        app: &tauri::AppHandle,
+        body: &str,
+    ) -> windows::core::Result<()> {
+        let document =
+            ToastNotificationManager::GetTemplateContent(ToastTemplateType::ToastText02)?;
+        let root = document.DocumentElement()?;
+        root.SetAttribute(&"activationType".into(), &"protocol".into())?;
+        root.SetAttribute(&"launch".into(), &format!("{SCHEME}:history").into())?;
+        let nodes = document.GetElementsByTagName(&"text".into())?;
+        nodes
+            .Item(0)?
+            .AppendChild(&document.CreateTextNode(&"VaneLock 目标出口提醒".into())?)?;
+        nodes
+            .Item(1)?
+            .AppendChild(&document.CreateTextNode(&body.into())?)?;
+        let toast = ToastNotification::CreateToastNotification(&document)?;
+        let app = app.clone();
+        toast.Activated(&TypedEventHandler::<ToastNotification, IInspectable>::new(
+            move |_, _| {
+                let handle = app.clone();
+                let _ = app.run_on_main_thread(move || crate::open_history(&handle));
+                Ok(())
+            },
+        ))?;
+        notifier.Show(&toast)
+    }
+
+    async fn call(
+        body: Option<String>,
+        retry_rejected: bool,
+    ) -> Result<NotificationStatus, String> {
+        let worker = WORKER
+            .get()
+            .ok_or("通知线程尚未就绪。")?
+            .as_ref()
+            .map_err(Clone::clone)?;
+        let (reply, rx) = oneshot::channel();
+        worker
+            .try_send(Job {
+                body,
+                retry_rejected,
+                reply,
+            })
+            .map_err(|e| match e {
+                mpsc::TrySendError::Full(_) => "通知队列繁忙，请稍后重试。",
+                mpsc::TrySendError::Disconnected(_) => "通知线程已退出。",
+            })?;
+        super::receipt(rx).await
+    }
+
+    pub async fn status() -> NotificationStatus {
+        let mut status = call(None, false)
+            .await
+            .unwrap_or_else(NotificationStatus::unavailable);
+        ACCESS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .update(status.authorization == "authorized");
+        if status.authorization == "authorized" {
+            status.error = DELIVERY_ERROR
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+        }
+        status
+    }
+
+    pub async fn request() -> NotificationStatus {
+        // Windows desktop permission is managed in Settings. Never change the
+        // user's switches or open Settings automatically on a background scan.
+        let _guard = super::PERMISSION.lock().await;
+        status().await
+    }
+
+    pub(super) async fn submit(body: String, retry_rejected: bool) -> Result<(), String> {
+        let result = call(Some(body), retry_rejected).await.map(|_| ());
+        ACCESS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .update(result.is_ok());
+        *DELIVERY_ERROR.lock().unwrap_or_else(|e| e.into_inner()) = result.as_ref().err().cloned();
+        result
+    }
+
+    pub async fn test() -> Result<(), String> {
+        submit("这是一条测试通知。点击可查看监测记录。".into(), false).await
+    }
+
+    pub fn open_settings() -> Result<(), String> {
+        crate::safety::open_windows_url("ms-settings:notifications")
+            .map_err(|_| "无法打开系统通知设置。".into())
+    }
 }
 
 #[cfg(not(any(target_os = "macos", windows)))]
@@ -594,6 +870,48 @@ fn platform_notify(_: &str) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_permissions_distinguish_app_user_policy_and_bad_registration() {
+        assert_eq!(windows_status(0).authorization, "authorized");
+        for (code, reason) in [(1, "VaneLock"), (2, "系统"), (3, "策略")] {
+            let state = windows_status(code);
+            assert_eq!(state.authorization, "denied");
+            assert!(!state.banners);
+            assert!(state.error.unwrap().contains(reason));
+        }
+        for code in [4, 5, -1] {
+            assert_eq!(windows_status(code).authorization, "unavailable");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn windows_delivery_never_treats_errors_or_missing_receipts_as_success() {
+        for result in [Ok(()), Err("拒绝提交".to_owned())] {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            tx.send(result.clone()).unwrap();
+            assert_eq!(receipt(rx).await, result);
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
+        drop(tx);
+        assert!(receipt(rx).await.is_err());
+        let (_tx, rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
+        assert!(receipt(rx).await.unwrap_err().contains("超时"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn permission_probe_defers_reservation_until_authorized() {
+        let mut ready = WindowsAccess::default();
+        assert!(!ready.allowed());
+        ready.update(false);
+        assert!(!ready.allowed() && !ready.due());
+        tokio::time::advance(std::time::Duration::from_secs(6)).await;
+        assert!(ready.due() && !ready.allowed());
+        ready.update(true);
+        assert!(ready.allowed());
+        ready.update(false);
+        assert!(!ready.allowed());
+    }
 
     #[test]
     fn summary_distinguishes_direct_and_unavailable_even_when_combined() {

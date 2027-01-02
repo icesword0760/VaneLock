@@ -1,11 +1,13 @@
 mod monitor;
 mod notification;
+mod power;
 mod safety;
 use monitor::{spawn_local_clash_watcher, DriftAlerts};
 use safety::{ActionGate, InstanceLock};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -15,9 +17,7 @@ use vanelock_core::drill;
 use vanelock_core::events::{EventCode, EventLog, ReasonCode};
 use vanelock_core::guard::GuardEngine;
 use vanelock_core::ip_risk::IpRiskProfiler;
-use vanelock_core::models::{
-    AppSnapshot, FirewallPrefs, IpRiskReport, LockLevel, SessionState, TargetPolicy,
-};
+use vanelock_core::models::{AppSnapshot, FirewallPrefs, IpRiskReport, LockLevel, TargetPolicy};
 use vanelock_core::probe::run_full_scan_with_confirmation;
 use vanelock_core::process::scan_target_processes;
 use vanelock_core::prompt::generate_sanitized_ai_prompt;
@@ -27,6 +27,8 @@ use vanelock_core::updater::{
 };
 
 const PREFS_SCHEMA_VERSION: u32 = 1;
+const WATCH_ONLY_MESSAGE: &str =
+    "当前为仅监测模式，不会布防、断网或安装服务。如需移除旧版残留，请使用清理或卸载功能。";
 
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -68,11 +70,7 @@ fn schema_version() -> u32 {
     PREFS_SCHEMA_VERSION
 }
 fn default_lock_level() -> LockLevel {
-    if cfg!(target_os = "macos") {
-        LockLevel::Standard
-    } else {
-        LockLevel::Hardcore
-    }
+    LockLevel::Standard
 }
 fn route_only() -> TargetPolicy {
     TargetPolicy::RouteOnly
@@ -113,7 +111,40 @@ fn read_saved_firewall<'de, D: serde::Deserializer<'de>>(
     })
 }
 
+#[derive(Default)]
+struct WatchRuntime {
+    stopping: AtomicBool,
+    activity: power::MonitorActivity,
+    last_scan_completed: std::sync::Mutex<Option<Instant>>,
+}
+
+impl WatchRuntime {
+    fn stopping(&self) -> bool {
+        self.stopping.load(Ordering::Acquire)
+    }
+
+    fn ensure_running(&self) -> Result<(), String> {
+        if self.stopping() {
+            return Err("正在保存监测记录并退出，请稍后再试".into());
+        }
+        Ok(())
+    }
+
+    fn shutdown(&self, slot: &mut ScanHandle, engine: &mut GuardEngine) -> anyhow::Result<()> {
+        self.stopping.store(true, Ordering::Release);
+        abort_active_scan(slot);
+        self.activity.sync(false);
+        if let Some(store) = engine.checkpoint_history() {
+            store.shutdown(Duration::from_secs(5))?;
+        } else {
+            anyhow::ensure!(!engine.is_locked(), "无法保存监测基准");
+        }
+        Ok(())
+    }
+}
+
 struct AppState {
+    runtime: WatchRuntime,
     actions: ActionGate,
     // Serializes driver reads with user transactions without monopolizing the monitor.
     firewall_io: Mutex<()>,
@@ -202,27 +233,30 @@ impl PersistedPrefsV1 {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TrayLight {
-    Template,
-    Attention,
-    Alert,
     Direct,
+    Alert,
+    Attention,
+    Unread,
+    Normal,
+    Idle,
 }
 
 fn watch_tray(status: &str, unread: usize, problem: bool) -> (TrayLight, String) {
-    let (light, label) = match status {
+    let (base, label) = match status {
         "direct" => (TrayLight::Direct, "出现 DIRECT 直连"),
         "active" => (TrayLight::Alert, "出口偏离"),
         "unavailable" => (TrayLight::Attention, "暂时无法核验出口"),
         "rechecking" => (TrayLight::Attention, "正在复核原监测基准"),
         "recovering" => (TrayLight::Attention, "正在确认恢复"),
         "idle_unconfirmed" => (TrayLight::Attention, "等待新流量验证"),
-        "normal" => (TrayLight::Template, "持续监测中"),
-        _ => (TrayLight::Template, "未开始监测"),
+        "normal" => (TrayLight::Normal, "持续监测中"),
+        _ => (TrayLight::Idle, "未开始监测"),
     };
-    let light = if light == TrayLight::Template && (unread > 0 || problem) {
-        TrayLight::Attention
-    } else {
-        light
+    let light = match base {
+        TrayLight::Direct | TrayLight::Alert | TrayLight::Attention => base,
+        _ if problem => TrayLight::Attention,
+        _ if unread > 0 => TrayLight::Unread,
+        _ => base,
     };
     let mut message = format!("VaneLock · {label}");
     if problem {
@@ -233,51 +267,34 @@ fn watch_tray(status: &str, unread: usize, problem: bool) -> (TrayLight, String)
     }
     (light, message)
 }
-#[cfg(target_os = "macos")]
+
 fn tray_image(light: TrayLight) -> tauri::Result<Image<'static>> {
-    Image::from_bytes(match light {
-        TrayLight::Template => include_bytes!("../icons/tray-template.png"),
-        TrayLight::Attention => include_bytes!("../icons/tray-attention.png"),
-        TrayLight::Alert => include_bytes!("../icons/tray-alert.png"),
-        TrayLight::Direct => include_bytes!("../icons/tray-direct.png"),
-    })
+    let tint = match light {
+        TrayLight::Direct => return Image::from_bytes(include_bytes!("../icons/tray-direct.png")),
+        TrayLight::Alert => return Image::from_bytes(include_bytes!("../icons/tray-alert.png")),
+        TrayLight::Attention => {
+            return Image::from_bytes(include_bytes!("../icons/tray-attention.png"))
+        }
+        TrayLight::Unread => [45, 132, 245],
+        TrayLight::Normal => [16, 180, 115],
+        TrayLight::Idle => [140, 145, 155],
+    };
+    // Use the original silhouette and edge alpha at every DPI. Template mode
+    // would let macOS replace the semantic colors with monochrome.
+    let template = Image::from_bytes(include_bytes!("../icons/tray-template.png"))?;
+    let mut rgba = template.rgba().to_vec();
+    for pixel in rgba.chunks_exact_mut(4) {
+        pixel[..3].copy_from_slice(&tint);
+    }
+    Ok(Image::new_owned(rgba, template.width(), template.height()))
 }
 
 fn update_tray_tooltip(app: &AppHandle, snap: &AppSnapshot) {
-    let fw_tag = &snap.firewall_label;
-    let status = match snap.session_state {
-        SessionState::Unlocked | SessionState::LockedWithWarnings
-            if snap.pure_ip_route_unconfirmed =>
-        {
-            format!("VaneLock · 🟡 纯 IP 路由待确认（{fw_tag}）")
-        }
-        SessionState::Unlocked => format!("VaneLock · 未锁定（{fw_tag}）"),
-        SessionState::LockedGreen => format!("VaneLock · 🟢 已锁定（{fw_tag}）"),
-        SessionState::LockedWithWarnings => format!("VaneLock · 🟡 带告警锁定（{fw_tag}）"),
-        SessionState::TrippedPrerequisite => format!("VaneLock · 🔴 底层接管异常（{fw_tag}）"),
-        SessionState::TrippedDrift => format!("VaneLock · 🔴 检测到出口偏离（{fw_tag}）"),
-        SessionState::TrippedDown => format!("VaneLock · 🚨 Clash 离线（{fw_tag}）"),
-        SessionState::EvidenceInsufficient => format!("VaneLock · 🟡 出口证据待复核（{fw_tag}）"),
-        SessionState::AwaitingManualRecover => format!("VaneLock · 🟡 待人工确认复核（{fw_tag}）"),
-    };
-    let status = if snap.firewall_severity == "danger" {
-        format!("VaneLock · 🔴 {fw_tag} · {}", snap.firewall_detail)
-    } else if snap.network_state == vanelock_core::models::NetworkState::Reconnecting {
-        format!("VaneLock · 🟡 网络恢复观察中（{fw_tag}）")
-    } else {
-        status
-    };
-    let (light, status) = if snap.firewall_arming_supported {
-        (TrayLight::Template, status)
-    } else {
-        watch_tray(
-            &snap.watch_status,
-            snap.unread_count,
-            snap.history_error.is_some()
-                || snap.stale_records
-                || snap.firewall_severity == "danger",
-        )
-    };
+    let (light, status) = watch_tray(
+        &snap.watch_status,
+        snap.unread_count,
+        snap.history_error.is_some() || snap.stale_records || snap.firewall_severity == "danger",
+    );
     // Never block an engine holder waiting for AppKit. Exit can be
     // checkpointing the same engine on the main thread.
     let handle = app.clone();
@@ -306,15 +323,9 @@ fn update_tray_tooltip(app: &AppHandle, snap: &AppSnapshot) {
         let Some(tray) = app.tray_by_id("vanelock-tray") else {
             return;
         };
-        #[cfg(target_os = "macos")]
         if cache.as_ref().is_none_or(|(last, _)| *last != light) {
             let Ok(icon) = tray_image(light) else { return };
-            let result = if light == TrayLight::Template {
-                tray.set_icon_templated(Some(icon))
-            } else {
-                tray.set_icon(Some(icon))
-            };
-            if result.is_err() {
+            if tray.set_icon(Some(icon)).is_err() {
                 return;
             }
         }
@@ -331,7 +342,7 @@ fn emit_snapshot(app: &AppHandle, snap: &AppSnapshot) {
         let Ok(mut alerts) = state.alerts.lock() else {
             return;
         };
-        if snap.snapshot_revision < alerts.revision {
+        if state.runtime.stopping() || snap.snapshot_revision < alerts.revision {
             return;
         }
         state.events.record_snapshot(snap);
@@ -426,7 +437,7 @@ async fn run_update_check_inner(
                 u.downloaded_bytes = rel.size_bytes;
                 u.downloaded_path = Some(cached.to_string_lossy().to_string());
                 u.message = Some(format!(
-                    "v{} 安装包已下载并通过 SHA-256 校验，可随时安装。",
+                    "v{} 安装包已下载并通过 SHA-256 校验。",
                     rel.version
                 ));
             } else {
@@ -504,7 +515,8 @@ async fn spawn_coordinated_scan_kind(
     let (epoch, initial_snap) = {
         let mut eng = engine.lock().await;
         // Coalesce concurrent scans. Only abort tasks already invalidated by a user change.
-        if eng.probe_state() == vanelock_core::models::ProbeState::Scanning
+        if app.state::<AppState>().runtime.stopping()
+            || eng.probe_state() == vanelock_core::models::ProbeState::Scanning
             || eng.observing_topology()
         {
             return (eng.snapshot(), false);
@@ -556,6 +568,9 @@ async fn spawn_coordinated_scan_kind(
                 result = &mut completion => break result,
                 Some(id) = rx.recv() => {
                     let mut eng = engine.lock().await;
+                    if app.state::<AppState>().runtime.stopping() {
+                        return;
+                    }
                     if eng.mark_confirming(&epoch, id) {
                         emit_snapshot(&app, &eng.snapshot());
                     }
@@ -563,11 +578,16 @@ async fn spawn_coordinated_scan_kind(
             }
         };
         let mut eng = engine.lock().await;
+        let state = app.state::<AppState>();
+        if state.runtime.stopping() || eng.active_scan_epoch() != Some(&epoch) {
+            return;
+        }
         if let Some((report, procs)) = result {
             eng.apply_scan_report(report, procs);
         } else {
             eng.abort_scan(&epoch);
         }
+        *state.runtime.last_scan_completed.lock().unwrap() = Some(Instant::now());
         emit_snapshot(&app, &eng.snapshot());
     }));
     (initial_snap, true)
@@ -599,8 +619,11 @@ async fn open_external_url(url: String) -> Result<(), String> {
 async fn diagnose_connectivity(
     state: State<'_, AppState>,
 ) -> Result<vanelock_core::diagnose::ConnectivityDiagnosis, String> {
-    let snap = state.engine.lock().await.snapshot();
-    Ok(vanelock_core::diagnose::run_connectivity_diagnosis(&snap).await)
+    let (snap, unavailable) = {
+        let eng = state.engine.lock().await;
+        (eng.snapshot(), eng.firewall_verification_unavailable())
+    };
+    Ok(vanelock_core::diagnose::run_connectivity_diagnosis(&snap, unavailable).await)
 }
 
 #[tauri::command]
@@ -669,7 +692,7 @@ async fn download_update(
             u.total_bytes = release.size_bytes;
             u.downloaded_path = Some(path.to_string_lossy().to_string());
             u.message = Some(format!(
-                "v{} 下载完成并通过 SHA-256 校验，可点击「立即安装并重启」。",
+                "v{} 下载完成并通过 SHA-256 校验。",
                 release.version
             ));
             emit_update(&app, &u);
@@ -690,42 +713,56 @@ fn ensure_update_safe(eng: &GuardEngine) -> anyhow::Result<()> {
 
 fn check_update_snapshot(snap: &AppSnapshot, verification_unavailable: bool) -> anyhow::Result<()> {
     use vanelock_core::{models::FirewallState, service_protocol::ServiceState};
-
-    let firewall_clear = matches!(
-        snap.firewall_state,
-        FirewallState::Disabled | FirewallState::ReadOnlyPreview
-    );
-    let service_unavailable = matches!(
-        snap.service_mode.state,
-        ServiceState::Offline | ServiceState::VersionMismatch
-    );
-    // On platforms with active firewall arming (e.g. Windows WFP), keep the strict
-    // requirement that service verification is healthy before installing updates.
-    // Only on macOS P0 (arming paused) when kernel rules and disk records are cleanly
-    // cleared and verified, allow updating past a stale/offline legacy service.
-    let allow_legacy_service_upgrade = !snap.firewall_arming_supported
-        && firewall_clear
+    let watch_only = !snap.firewall_arming_supported;
+    let windows = snap.os == "windows";
+    let active = snap.session.is_some();
+    let service = snap.service_mode.state;
+    let clean_without_wfp_access = windows
+        && watch_only
+        && snap.firewall_state == FirewallState::Disabled
         && !snap.stale_records
-        && !verification_unavailable;
+        && service == ServiceState::NotInstalled;
     anyhow::ensure!(
-        (snap.session.is_none()
-            || (allow_legacy_service_upgrade
-                && snap
-                    .session
-                    .as_ref()
-                    .is_some_and(|s| s.level == LockLevel::Standard)))
-            && firewall_clear
-            && !snap.stale_records
-            && (!service_unavailable || allow_legacy_service_upgrade)
+        snap.session
+            .as_ref()
+            .is_none_or(|s| watch_only && s.level == LockLevel::Standard),
+        "请先解除旧版锁定，再安装更新。"
+    );
+    anyhow::ensure!(
+        matches!(
+            snap.firewall_state,
+            FirewallState::Disabled | FirewallState::ReadOnlyPreview
+        ) && !snap.stale_records
             && snap.firewall_severity != "danger",
         "{}",
-        if snap.firewall_arming_supported {
-            "请先解锁并确认防裸连已撤防且无残留记录，再安装更新。"
+        if watch_only && active {
+            "请先停止监测，清理旧版残留规则后再安装更新。"
         } else {
-            "请先确认旧版防火墙已撤防且无残留记录，再安装更新。"
+            "请先清理旧版防火墙规则和残留记录，再安装更新。"
         }
     );
+    anyhow::ensure!(
+        !(windows && service != ServiceState::NotInstalled)
+            && !((verification_unavailable || !watch_only)
+                && matches!(
+                    service,
+                    ServiceState::Offline | ServiceState::VersionMismatch
+                )),
+        "请先在设置中卸载旧版后台服务，再安装更新。"
+    );
+    anyhow::ensure!(
+        !verification_unavailable || clean_without_wfp_access,
+        "暂时无法确认旧版防火墙状态，请先核验后再安装更新。"
+    );
     Ok(())
+}
+
+// Both install buttons and the final installer handoff use this same decision.
+// A permission failure is intentionally not inferred from a translated UI label.
+#[tauri::command]
+async fn update_block_reason(state: State<'_, AppState>) -> Result<Option<String>, String> {
+    let eng = state.engine.lock().await;
+    Ok(ensure_update_safe(&eng).err().map(|e| e.to_string()))
 }
 
 #[tauri::command]
@@ -734,26 +771,29 @@ async fn install_update(
     state: State<'_, AppState>,
 ) -> Result<UpdateSnapshot, String> {
     let permit = state.actions.install()?;
+    state.runtime.ensure_running()?;
     let _io = state.firewall_io.lock().await;
     let driver = state.engine.lock().await.driver_handle();
-    let revalidate = || -> anyhow::Result<()> {
+    let revalidate = || -> anyhow::Result<_> {
         let observation = driver.observe();
+        let slot = state.active_scan_handle.blocking_lock();
         let mut eng = state.engine.blocking_lock();
+        anyhow::ensure!(!state.runtime.stopping(), "应用正在退出，已取消安装");
         if eng.accept_firewall_observation(observation) {
             emit_snapshot(&app, &eng.snapshot());
         }
         ensure_update_safe(&eng)?;
-        let required = eng.is_locked() && eng.watch_only();
-        let store = eng.checkpoint_history();
-        drop(eng);
-        if let Some(writer) = store {
-            writer.flush()?;
-        } else {
-            anyhow::ensure!(!required, "无法保存监测基准，已暂停更新");
-        }
-        Ok(())
+        let writer = eng
+            .checkpoint_history()
+            .ok_or_else(|| anyhow::anyhow!("无法保存监测记录，已暂停更新"))?;
+        Ok((slot, eng, writer))
     };
-    tokio::task::block_in_place(revalidate).map_err(|e| e.to_string())?;
+    tokio::task::block_in_place(|| -> anyhow::Result<()> {
+        let (_, _, writer) = revalidate()?;
+        writer.flush()?;
+        Ok(())
+    })
+    .map_err(|error| error.to_string())?;
     let (path, sha, version) = {
         let mut u = state.update.lock().await;
         if !matches!(u.phase, UpdatePhase::Downloaded | UpdatePhase::Error) {
@@ -774,17 +814,44 @@ async fn install_update(
     };
 
     let outcome = tokio::task::block_in_place(|| {
-        launch_verified_installer_for_release(&path, &sha, &version, revalidate)
+        let mut frozen = None;
+        let outcome = launch_verified_installer_for_release(&path, &sha, &version, || {
+            let (slot, eng, writer) = revalidate()?;
+            writer.flush()?;
+            #[cfg(windows)]
+            vanelock_core::updater::mark_windows_handoff(
+                &state.updates_dir,
+                &version,
+                eng.session().map(|s| s.session_id.as_str()),
+            )?;
+            frozen = Some((slot, eng));
+            Ok(())
+        });
+        #[cfg(windows)]
+        if outcome.is_err() && frozen.is_some() {
+            vanelock_core::updater::cancel_windows_handoff(&state.updates_dir);
+        }
+        if let (Ok(InstallHandoffOutcome::RestartingForInstall), Some((mut slot, mut eng))) =
+            (&outcome, frozen)
+        {
+            if state.runtime.shutdown(&mut slot, &mut eng).is_err() {
+                eprintln!("更新交接：最终保存已完成，监测数据库关闭未确认，将在退出时再次检查");
+            }
+        }
+        outcome
     });
     let mut u = state.update.lock().await;
     match outcome {
         Ok(InstallHandoffOutcome::RestartingForInstall) => {
             permit.handed_off();
             u.phase = UpdatePhase::Installing;
-            u.message = Some(format!("正在安装 v{version} 并自动重启 VaneLock…"));
+            u.message = Some(format!(
+                "已启动 v{version} 安装程序，安装完成后将重启 VaneLock。"
+            ));
             emit_update(&app, &u);
             let app_exit = app.clone();
             tauri::async_runtime::spawn(async move {
+                #[cfg(not(windows))]
                 tokio::time::sleep(Duration::from_millis(250)).await;
                 app_exit.exit(0);
             });
@@ -814,6 +881,10 @@ async fn get_snapshot(state: State<'_, AppState>) -> Result<AppSnapshot, String>
 
 #[tauri::command]
 async fn run_scan(app: AppHandle, state: State<'_, AppState>) -> Result<AppSnapshot, String> {
+    state.runtime.ensure_running()?;
+    if state.actions.busy() {
+        return Err("正在处理监测操作或更新，请稍后再检测".into());
+    }
     Ok(spawn_coordinated_scan(
         app,
         Arc::clone(&state.engine),
@@ -855,6 +926,7 @@ where
 {
     let _permit = state.actions.protection()?;
     let mut slot = state.active_scan_handle.lock().await;
+    state.runtime.ensure_running()?;
     let mut draft = state.engine.lock().await.clone();
     if !f(&mut draft)? {
         return Ok(state.engine.lock().await.snapshot());
@@ -893,6 +965,9 @@ async fn set_lock_level(
     state: State<'_, AppState>,
     level: LockLevel,
 ) -> Result<AppSnapshot, String> {
+    if level != LockLevel::Standard {
+        return Err(WATCH_ONLY_MESSAGE.into());
+    }
     mutate_and_save(&app, &state, false, |eng| {
         eng.set_lock_level(level).map_err(|e| e.to_string())
     })
@@ -972,15 +1047,8 @@ async fn toggle_guarded_browser(
 }
 
 #[tauri::command]
-async fn update_firewall_prefs(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    prefs: FirewallPrefs,
-) -> Result<AppSnapshot, String> {
-    mutate_and_save(&app, &state, false, |eng| {
-        eng.update_firewall_prefs(prefs).map_err(|e| e.to_string())
-    })
-    .await
+async fn update_firewall_prefs() -> Result<AppSnapshot, String> {
+    Err(WATCH_ONLY_MESSAGE.into())
 }
 
 #[tauri::command]
@@ -989,8 +1057,11 @@ async fn manage_service(
     state: State<'_, AppState>,
     install: bool,
 ) -> Result<AppSnapshot, String> {
+    if install {
+        return Err(WATCH_ONLY_MESSAGE.into());
+    }
     run_protection(&app, &state, ProtectionCommand::Service, |eng| {
-        eng.manage_service(install)
+        eng.manage_service(false)
     })
     .await
     .map(|(_, snap)| snap)
@@ -998,10 +1069,16 @@ async fn manage_service(
 
 #[tauri::command]
 async fn get_firewall_info(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
-    let eng = state.engine.lock().await;
-    Ok(
-        serde_json::json!({"name":eng.driver().driver_name(),"commands":eng.driver().offline_rescue_commands()}),
-    )
+    let driver = state.engine.lock().await.driver_handle();
+    tokio::task::spawn_blocking(move || {
+        serde_json::json!({
+            "name": driver.driver_name(),
+            "commands": driver.offline_rescue_commands(),
+            "uninstallIssue": vanelock_core::service_protocol::legacy_uninstall_issue(),
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[derive(Clone, Copy)]
@@ -1009,11 +1086,7 @@ enum ProtectionCommand {
     Lock,
     Unlock,
     Clear,
-    Arm,
-    Rebind,
-    HardBlock,
     Service,
-    Verify,
 }
 
 /// The operation gate covers user writes and installer handoff. Only the separate
@@ -1027,72 +1100,48 @@ async fn run_protection<T>(
 ) -> Result<(T, AppSnapshot), String> {
     use ProtectionCommand::*;
     let _permit = state.actions.protection()?;
+    state.runtime.ensure_running()?;
+    if matches!(command, Lock | Unlock) {
+        let mut slot = state.active_scan_handle.lock().await;
+        let mut live = state.engine.lock().await;
+        state.runtime.ensure_running()?;
+        let result = run(&mut live).map_err(|err| err.to_string())?;
+        if matches!(command, Unlock) {
+            abort_active_scan(&mut slot);
+        }
+        state.runtime.activity.sync(live.is_locked());
+        let snap = live.snapshot();
+        drop(live);
+        drop(slot);
+        emit_snapshot(app, &snap);
+        return Ok((result, snap));
+    }
     let _io = state.firewall_io.lock().await;
     let mut operation = state.engine.lock().await.clone();
-    let reason = match command {
-        Lock | Unlock if operation.lock_level() == LockLevel::Standard => None,
-        Lock | Arm => Some(ReasonCode::Arm),
-        Clear | Unlock => Some(ReasonCode::Clear),
-        Rebind => Some(ReasonCode::Rebind),
-        HardBlock => Some(ReasonCode::HardBlock),
-        Service | Verify => None,
-    };
-    if let Some(r) = reason {
-        state.events.action(EventCode::ActionStarted, r);
+    state.runtime.ensure_running()?;
+    let reason = matches!(command, Clear).then_some(ReasonCode::Clear);
+    if let Some(reason) = reason {
+        state.events.action(EventCode::ActionStarted, reason);
     }
-    let binds_tun = matches!(command, Arm | Rebind)
-        || matches!(command, Lock) && operation.lock_level() == LockLevel::Hardcore;
-    let mut result = if binds_tun && !monitor::controller_matches_report(&operation).await {
-        operation.bump_network_generation();
-        Err(anyhow::anyhow!(
-            "无法确认当前 Clash 仍接管体检时的网卡，已暂停写入，请重新检测"
-        ))
-    } else {
-        tokio::task::block_in_place(|| run(&mut operation))
-    };
-    if binds_tun && result.is_ok() && !monitor::controller_matches_report(&operation).await {
-        // Keep already committed rules. Only explicit disarm can remove them.
-        operation.bump_network_generation();
-        result = Err(anyhow::anyhow!(
-            "授权后无法确认 Clash 网卡身份，请核验已有规则并重新检测"
-        ));
-    }
+    let result = tokio::task::block_in_place(|| run(&mut operation));
     let mut slot = state.active_scan_handle.lock().await;
     let mut live = state.engine.lock().await;
-    let committed = match (command, result.is_ok()) {
-        (Lock, true) => live.complete_lock(operation),
-        (Unlock | Clear, true) => {
-            live.complete_explicit_unlock(operation);
-            Ok(())
-        }
-        (HardBlock, true) => {
-            live.complete_manual_hard_block(operation);
-            Ok(())
-        }
-        _ => {
-            let changed = matches!(command, Arm | Rebind)
-                && result.is_ok()
-                && !live.matches_operation_report(&operation);
-            live.merge_firewall_result(operation);
-            if changed {
-                Err(anyhow::anyhow!(
-                    "授权期间网络或体检结果已变化，请核验当前规则并重新检测"
-                ))
-            } else {
-                Ok(())
-            }
-        }
-    };
+    state.runtime.ensure_running()?;
+    if matches!(command, Clear) && result.is_ok() {
+        live.complete_explicit_unlock(operation);
+        state.runtime.activity.sync(false);
+    } else {
+        live.merge_firewall_result(operation);
+    }
     if live.probe_state() == vanelock_core::models::ProbeState::Cancelled {
         abort_active_scan(&mut slot);
     }
     let snap = live.snapshot();
     drop(live);
     drop(slot);
-    let final_result = result.and_then(|value| committed.map(|_| value));
     if let Some(r) = reason {
         state.events.action(
-            if final_result.is_ok() {
+            if result.is_ok() {
                 EventCode::ActionSucceeded
             } else {
                 EventCode::ActionFailed
@@ -1101,75 +1150,32 @@ async fn run_protection<T>(
         );
     }
     emit_snapshot(app, &snap);
-    final_result
-        .map(|value| (value, snap))
-        .map_err(|e| e.to_string())
+    result.map(|value| (value, snap)).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-async fn rebind_firewall(
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> Result<AppSnapshot, String> {
-    run_protection(&app, &state, ProtectionCommand::Rebind, |eng| {
-        eng.rebind_firewall()
-    })
-    .await
-    .map(|(_, snap)| snap)
+async fn rebind_firewall() -> Result<AppSnapshot, String> {
+    Err(WATCH_ONLY_MESSAGE.into())
 }
 
 #[tauri::command]
-async fn emergency_hard_block(
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> Result<AppSnapshot, String> {
-    run_protection(&app, &state, ProtectionCommand::HardBlock, |eng| {
-        eng.emergency_hard_block()
-    })
-    .await
-    .map(|(_, snap)| snap)
+async fn emergency_hard_block() -> Result<AppSnapshot, String> {
+    Err(WATCH_ONLY_MESSAGE.into())
 }
 
 #[tauri::command]
-async fn arm_firewall_preview(
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> Result<AppSnapshot, String> {
-    run_protection(&app, &state, ProtectionCommand::Arm, |eng| {
-        eng.arm_firewall_preview()
-    })
-    .await
-    .map(|(_, snap)| snap)
+async fn arm_firewall_preview() -> Result<AppSnapshot, String> {
+    Err(WATCH_ONLY_MESSAGE.into())
 }
 
 #[tauri::command]
-async fn run_drill_verify_firewall(
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> Result<drill::DrillResult, String> {
-    run_protection(
-        &app,
-        &state,
-        ProtectionCommand::Verify,
-        drill::run_drill_verify_firewall,
-    )
-    .await
-    .map(|(result, _)| result)
+async fn run_drill_verify_firewall() -> Result<drill::DrillResult, String> {
+    Err(WATCH_ONLY_MESSAGE.into())
 }
 
 #[tauri::command]
-async fn run_drill_leak_probe(
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> Result<drill::DrillResult, String> {
-    let _permit = state.actions.protection()?;
-    let _io = state.firewall_io.lock().await;
-    let mut operation = state.engine.lock().await.clone();
-    let result = drill::run_drill_leak_probe(&mut operation).await;
-    let mut eng = state.engine.lock().await;
-    eng.merge_firewall_result(operation);
-    emit_snapshot(&app, &eng.snapshot());
-    result.map_err(|e| e.to_string())
+async fn run_drill_leak_probe() -> Result<drill::DrillResult, String> {
+    Err(WATCH_ONLY_MESSAGE.into())
 }
 
 #[tauri::command]
@@ -1256,42 +1262,8 @@ async fn unlock_session(app: AppHandle, state: State<'_, AppState>) -> Result<Ap
 }
 
 #[tauri::command]
-async fn confirm_manual_recover(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    expected_probe_id: u64,
-    expected_incident_revision: u64,
-) -> Result<AppSnapshot, String> {
-    let _permit = state.actions.protection()?;
-    let _io = state.firewall_io.lock().await;
-    monitor::refresh_driver(&app, &state).await;
-    let (controller, epoch) = {
-        let eng = state.engine.lock().await;
-        let controller = eng
-            .report_controller()
-            .ok_or("缺少当前控制器身份，请重新检测")?;
-        let epoch = eng.observation_epoch().ok_or("缺少当前锁定会话")?;
-        (controller, epoch)
-    };
-    let checked = state.engine.lock().await.clone();
-    let fresh = if monitor::controller_matches_report(&checked).await {
-        monitor::read_current_connections(&controller).await
-    } else {
-        None
-    };
-    let mut eng = state.engine.lock().await;
-    if eng.observation_epoch().as_ref() != Some(&epoch) {
-        return Err("检测结果已更新，请重新复核".into());
-    }
-    if let Some(connections) = fresh {
-        eng.observe_connections(&controller, &connections);
-    } else {
-        eng.connection_read_failed(&epoch);
-    }
-    let result = eng.confirm_manual_recover_bound(expected_probe_id, expected_incident_revision);
-    let snap = eng.snapshot();
-    emit_snapshot(&app, &snap);
-    result.map(|_| snap).map_err(|e| e.to_string())
+async fn confirm_manual_recover() -> Result<AppSnapshot, String> {
+    Err(WATCH_ONLY_MESSAGE.into())
 }
 
 #[tauri::command]
@@ -1352,6 +1324,7 @@ async fn history_action(
 ) -> Result<AppSnapshot, String> {
     let _permit = state.actions.protection()?;
     let mut eng = state.engine.lock().await;
+    state.runtime.ensure_running()?;
     eng.history_action(&action, id.as_deref())
         .map_err(|e| e.to_string())?;
     let snap = eng.snapshot();
@@ -1368,6 +1341,7 @@ async fn set_monitor_preferences(
 ) -> Result<AppSnapshot, String> {
     let _permit = state.actions.protection()?;
     let mut eng = state.engine.lock().await;
+    state.runtime.ensure_running()?;
     eng.set_monitor_preferences(notifications_enabled, retention_days)
         .map_err(|e| e.to_string())?;
     let snap = eng.snapshot();
@@ -1400,7 +1374,6 @@ static HISTORY_CLICK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicB
 fn consume_history_click() -> bool {
     HISTORY_CLICK.swap(false, std::sync::atomic::Ordering::AcqRel)
 }
-#[cfg(target_os = "macos")]
 fn open_history(app: &AppHandle) {
     HISTORY_CLICK.store(true, std::sync::atomic::Ordering::Release);
     restore_main_window(app);
@@ -1423,12 +1396,35 @@ pub fn run() {
         let driver = vanelock_core::firewall::direct_driver();
         std::process::exit(if driver.disarm().is_ok() { 0 } else { 1 });
     }
+    #[cfg(windows)]
+    if std::env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("--uninstall-legacy-service"))
+    {
+        std::process::exit(if vanelock_core::service::run().is_ok() {
+            0
+        } else {
+            1
+        });
+    }
+    const DESKTOP: &str = "io.vanelock.desktop";
+    #[cfg(windows)]
+    let intent = safety::WakeIntent::from_args(std::env::args_os().skip(1));
+    #[cfg(windows)]
+    let wake_events = match safety::WakeEvents::create(DESKTOP) {
+        Ok(events) => events,
+        Err(error) => {
+            eprintln!("无法初始化窗口唤醒事件：{error}");
+            return;
+        }
+    };
     // Offline rescue above is intentionally independent of desktop availability.
-    let _instance = match InstanceLock::acquire("io.vanelock.desktop") {
+    let _instance = match InstanceLock::acquire(DESKTOP) {
         Ok(Some(guard)) => guard,
         Ok(None) => {
             #[cfg(windows)]
-            safety::signal_existing_instance("io.vanelock.desktop");
+            if let Err(error) = wake_events.signal(intent) {
+                eprintln!("无法唤醒 VaneLock：{error}");
+            }
             return;
         }
         Err(error) => {
@@ -1437,7 +1433,7 @@ pub fn run() {
         }
     };
     let app = tauri::Builder::default()
-        .setup(|app| {
+        .setup(move |app| {
             notification::setup(app.handle());
             let prefs_path = app.path().app_data_dir()?.join("prefs.json");
 
@@ -1463,16 +1459,38 @@ pub fn run() {
             }
 
             eng.open_history(&prefs_path.with_file_name("monitor.db"));
-            let engine = Arc::new(Mutex::new(eng));
+            let history_ready = eng.snapshot().history_error.is_none();
+            let runtime = WatchRuntime::default();
+            runtime.activity.sync(eng.is_locked());
             let profiler = Arc::new(IpRiskProfiler::new());
             let active_scan_handle = Arc::new(Mutex::new(None));
             let updates_dir = prefs_path
                 .parent()
                 .map(|p| p.join("updates"))
                 .unwrap_or_else(|| PathBuf::from("updates"));
-            let update_state = Arc::new(Mutex::new(UpdateSnapshot::initial(env!(
-                "CARGO_PKG_VERSION"
-            ))));
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            vanelock_core::updater::set_windows_installer_format(matches!(
+                tauri::utils::platform::bundle_type(),
+                Some(tauri::utils::config::BundleType::Msi)
+            ));
+            let initial_update = UpdateSnapshot::initial(env!("CARGO_PKG_VERSION"));
+            #[cfg(windows)]
+            let initial_update = {
+                let mut initial = initial_update;
+                if let Err(error) = vanelock_core::updater::check_windows_startup(
+                    &updates_dir,
+                    &initial.current_version,
+                    eng.session().map(|s| s.session_id.as_str()),
+                    history_ready,
+                ) {
+                    initial.phase = UpdatePhase::Error;
+                    initial.message = Some(error.to_string());
+                }
+                initial
+            };
+            let show_handoff_error = initial_update.phase == UpdatePhase::Error;
+            let engine = Arc::new(Mutex::new(eng));
+            let update_state = Arc::new(Mutex::new(initial_update));
 
             let status_i =
                 MenuItem::with_id(app, "status", "VaneLock · 正在初始化…", false, None::<&str>)?;
@@ -1496,6 +1514,7 @@ pub fn run() {
                 .map(EventLog::new)
                 .unwrap_or_default();
             app.manage(AppState {
+                runtime,
                 actions: ActionGate::default(),
                 firewall_io: Mutex::new(()),
                 events,
@@ -1526,16 +1545,9 @@ pub fn run() {
             let update_for_menu = Arc::clone(&update_state);
             let updates_dir_for_menu = updates_dir.clone();
 
-            #[cfg(target_os = "macos")]
-            let tray_icon = Image::from_bytes(include_bytes!("../icons/tray-template.png"))
-                .unwrap_or_else(|_| app.default_window_icon().unwrap().clone());
-            #[cfg(not(target_os = "macos"))]
-            let tray_icon = Image::from_bytes(include_bytes!("../icons/tray-color.png"))
-                .unwrap_or_else(|_| app.default_window_icon().unwrap().clone());
-
             let tray_builder = TrayIconBuilder::with_id("vanelock-tray")
                 .menu(&menu)
-                .tooltip("VaneLock · Proxy Health & Kill-Switch")
+                .tooltip("VaneLock · 正在初始化…")
                 .on_menu_event(move |app, event| match event.id.as_ref() {
                     "show" => restore_main_window(app),
                     "scan" => {
@@ -1557,10 +1569,7 @@ pub fn run() {
                             let _ = run_update_check_inner(app_c, u_c, dir_c, false).await;
                         });
                     }
-                    "quit" => {
-                        app.state::<AppState>().events.flush();
-                        app.exit(0)
-                    }
+                    "quit" => app.exit(0),
                     _ => {}
                 })
                 .on_tray_icon_event(|tray, event| {
@@ -1574,12 +1583,9 @@ pub fn run() {
                     }
                 });
 
-            #[cfg(target_os = "macos")]
             let tray_builder = tray_builder
-                .icon_templated(tray_icon)
-                .show_menu_on_left_click(true);
-            #[cfg(not(target_os = "macos"))]
-            let tray_builder = tray_builder.icon(tray_icon).show_menu_on_left_click(false);
+                .icon(tray_image(TrayLight::Idle)?)
+                .show_menu_on_left_click(false);
 
             let _tray = tray_builder.build(app)?;
             if let Ok(guard) = engine.try_lock() {
@@ -1592,6 +1598,10 @@ pub fn run() {
             let app_upd = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let mut timer = background_update_timer();
+                if show_handoff_error {
+                    // Do not erase a startup failure with the five-second background check.
+                    timer.tick().await;
+                }
                 loop {
                     timer.tick().await;
                     run_update_check_inner(
@@ -1603,16 +1613,22 @@ pub fn run() {
                     .await;
                 }
             });
-            acknowledge_update_startup()?;
+            if history_ready {
+                acknowledge_update_startup()?;
+            }
             #[cfg(windows)]
             {
                 let wake_app = app.handle().clone();
-                safety::spawn_wakeup_listener("io.vanelock.desktop", move || {
+                if intent == safety::WakeIntent::OpenHistory {
+                    open_history(&wake_app);
+                }
+                wake_events.listen(move |intent| {
                     let handle = wake_app.clone();
-                    let _ = wake_app.run_on_main_thread(move || {
-                        restore_main_window(&handle);
+                    let _ = wake_app.run_on_main_thread(move || match intent {
+                        safety::WakeIntent::OpenHistory => open_history(&handle),
+                        safety::WakeIntent::Show => restore_main_window(&handle),
                     });
-                });
+                })?;
             }
             Ok(())
         })
@@ -1653,6 +1669,7 @@ pub fn run() {
             diagnose_connectivity,
             open_external_url,
             get_update_status,
+            update_block_reason,
             check_for_updates,
             download_update,
             install_update,
@@ -1661,22 +1678,22 @@ pub fn run() {
         .expect("error while building VaneLock");
 
     app.run(|app_handle, event| {
-        #[cfg(target_os = "macos")]
         if let tauri::RunEvent::Exit = event {
             let state = app_handle.state::<AppState>();
-            let store = tauri::async_runtime::block_on(async {
-                state.engine.lock().await.checkpoint_history()
+            let saved = tauri::async_runtime::block_on(async {
+                let mut slot = state.active_scan_handle.lock().await;
+                let mut eng = state.engine.lock().await;
+                state.runtime.shutdown(&mut slot, &mut eng)
             });
-            if let Some(store) = store {
-                let _ = store.flush();
+            if saved.is_err() {
+                eprintln!("退出时未能确认监测记录保存或数据库关闭");
             }
+            state.events.flush();
         }
         #[cfg(target_os = "macos")]
         if let tauri::RunEvent::Reopen { .. } = event {
             restore_main_window(app_handle);
         }
-        #[cfg(not(target_os = "macos"))]
-        let _ = (app_handle, event);
     });
 }
 
@@ -1795,7 +1812,7 @@ mod watch_tests {
     use super::*;
     use vanelock_core::firewall::{FirewallArmConfig, FirewallDriver};
     use vanelock_core::models::{FirewallState, ProtectionSession};
-    struct TestDriver;
+    pub(super) struct TestDriver;
     impl FirewallDriver for TestDriver {
         fn supports_arming(&self) -> bool {
             false
@@ -1823,6 +1840,63 @@ mod watch_tests {
         }
     }
     #[test]
+    fn watch_legacy_hardcore_is_never_restored_as_a_write_mode() {
+        let mut engine = GuardEngine::with_driver(Arc::new(TestDriver));
+        let saved: PersistedPrefsV1 = serde_json::from_str(r#"{"lockLevel":"hardcore"}"#).unwrap();
+        saved.apply(&mut engine);
+        assert_eq!(default_lock_level(), LockLevel::Standard);
+        assert_eq!(
+            PersistedPrefsV1::capture(&engine).lock_level,
+            LockLevel::Standard
+        );
+        assert!(!engine.snapshot().firewall_arming_supported);
+    }
+
+    #[tokio::test]
+    async fn watch_removed_commands_only_explain_the_refusal() {
+        for failure in [
+            arm_firewall_preview().await.err(),
+            rebind_firewall().await.err(),
+            emergency_hard_block().await.err(),
+            update_firewall_prefs().await.err(),
+            run_drill_verify_firewall().await.err(),
+            run_drill_leak_probe().await.err(),
+        ] {
+            assert!(failure.unwrap().contains("仅监测"));
+        }
+    }
+
+    #[test]
+    fn watch_exit_stops_activity_and_persists_the_last_change_before_returning() {
+        let dir = std::env::temp_dir().join(format!(
+            "vanelock-exit-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let path = dir.join("monitor.db");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut engine = GuardEngine::with_driver(Arc::new(TestDriver));
+        engine.open_history(&path);
+        engine.set_monitor_preferences(false, 90).unwrap();
+        let runtime = WatchRuntime::default();
+        runtime.activity.sync(true);
+        runtime.shutdown(&mut None, &mut engine).unwrap();
+        assert!(runtime.stopping());
+        assert!(!runtime.activity.is_active());
+        runtime.shutdown(&mut None, &mut engine).unwrap();
+        let mut restored = GuardEngine::with_driver(Arc::new(TestDriver));
+        restored.open_history(&path);
+        assert_eq!(restored.snapshot().retention_days, 90);
+        assert!(!restored.snapshot().notifications_enabled);
+        restored
+            .checkpoint_history()
+            .unwrap()
+            .shutdown(Duration::from_secs(3))
+            .unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn watch_legacy_custom_id_migrates_once_and_recreation_is_distinct() {
         let mut eng = GuardEngine::with_driver(Arc::new(TestDriver));
         let p: PersistedPrefsV1 = serde_json::from_str(
@@ -1835,7 +1909,7 @@ mod watch_tests {
         let path = std::env::temp_dir().join(&id);
         saved.save(&path).unwrap();
         let p: PersistedPrefsV1 = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        std::fs::remove_file(path).unwrap();
+        let _ = std::fs::remove_file(path);
         assert!(!p.apply(&mut eng));
         assert_eq!(eng.targets().last().unwrap().id, id);
         eng.remove_custom_target(&id).unwrap();
@@ -1849,12 +1923,33 @@ mod watch_tests {
         assert_ne!(new.id, id);
     }
     #[test]
-    fn watch_update_requires_verified_clear_and_never_bypasses_windows_lock() {
+    fn watch_update_exception_requires_clean_windows_watch_only() {
         let mut snap = GuardEngine::with_driver(Arc::new(TestDriver)).snapshot();
+        snap.os = "macos".into();
+        assert!(check_update_snapshot(&snap, true).is_err());
         snap.session=Some(serde_json::from_str::<ProtectionSession>(r#"{"sessionId":"s","level":"standard","targetIds":[],"baselines":{},"forceWarnCount":0,"lockedAt":"2026-01-01T00:00:00Z","manualRecoveryRequired":false}"#).unwrap());
         assert!(check_update_snapshot(&snap, false).is_ok());
         assert!(check_update_snapshot(&snap, true).is_err());
+        snap.os = "windows".into();
+        assert!(check_update_snapshot(&snap, true).is_ok());
+        snap.firewall_state = FirewallState::ReadOnlyPreview;
+        assert!(check_update_snapshot(&snap, true).is_err());
+        snap.firewall_state = FirewallState::Disabled;
+        use vanelock_core::service_protocol::ServiceState;
+        for state in [
+            ServiceState::Offline,
+            ServiceState::Running,
+            ServiceState::VersionMismatch,
+        ] {
+            snap.service_mode.state = state;
+            assert!(check_update_snapshot(&snap, true).is_err());
+        }
+        snap.service_mode.state = ServiceState::NotInstalled;
+        snap.firewall_severity = "danger".into();
+        assert!(check_update_snapshot(&snap, true).is_err());
+        snap.firewall_severity = "neutral".into();
         snap.stale_records = true;
+        assert!(check_update_snapshot(&snap, true).is_err());
         assert!(check_update_snapshot(&snap, false).is_err());
         snap.stale_records = false;
         snap.firewall_state = FirewallState::ResidualArmed;
@@ -1878,10 +1973,41 @@ mod watch_tests {
     fn watch_tray_red_outweighs_read_state_and_assets_differ() {
         assert_eq!(watch_tray("active", 0, false).0, TrayLight::Alert);
         assert_eq!(watch_tray("direct", 0, false).0, TrayLight::Direct);
-        assert_eq!(watch_tray("normal", 2, false).0, TrayLight::Attention);
+        assert_eq!(watch_tray("normal", 2, false).0, TrayLight::Unread);
         assert_eq!(watch_tray("unavailable", 0, false).0, TrayLight::Attention);
-        assert_eq!(watch_tray("normal", 0, false).0, TrayLight::Template);
-        #[cfg(target_os = "macos")]
+        assert_eq!(watch_tray("normal", 0, false).0, TrayLight::Normal);
+        for (status, unread, problem, expected) in [
+            ("direct", 8, true, TrayLight::Direct),
+            ("active", 1, true, TrayLight::Alert),
+            ("unavailable", 2, false, TrayLight::Attention),
+            ("rechecking", 1, false, TrayLight::Attention),
+            ("normal", 2, true, TrayLight::Attention),
+            ("idle", 2, false, TrayLight::Unread),
+            ("idle", 0, false, TrayLight::Idle),
+        ] {
+            assert_eq!(watch_tray(status, unread, problem).0, expected);
+        }
+        let mut icons = std::collections::BTreeSet::new();
+        for light in [
+            TrayLight::Direct,
+            TrayLight::Alert,
+            TrayLight::Attention,
+            TrayLight::Unread,
+            TrayLight::Normal,
+            TrayLight::Idle,
+        ] {
+            let icon = tray_image(light).unwrap();
+            assert!(
+                icons.insert(icon.rgba().to_vec()),
+                "{light:?} has a duplicate icon"
+            );
+            if light == TrayLight::Normal {
+                assert!(icon
+                    .rgba()
+                    .chunks_exact(4)
+                    .any(|p| p[3] > 190 && p[1] > p[0] && p[1] > p[2]));
+            }
+        }
         {
             let mut shapes = std::collections::BTreeSet::new();
             for light in [TrayLight::Alert, TrayLight::Attention, TrayLight::Direct] {
@@ -1960,8 +2086,13 @@ const React = require("react");
 const { renderToStaticMarkup } = require("react-dom/server");
 // Inject fixtures only at React's state initializers. Effects and Tauri IPC never run.
 require.extensions[".tsx"] = (mod, file) => {
-    const source = fs.readFileSync(file, "utf8")
+    const source = fs.readFileSync(file, "utf8").replace(/\r\n/g, "\n")
+        .replace("useState<ConnectivityDiagnosis | null>(null)", "useState(globalThis.fixture.diagnosis ?? null)")
         .replace("useState<AppSnapshot | null>(null)", "useState(globalThis.fixture)")
+        .replace("useState<NotificationStatus | null>(null)", "useState(globalThis.fixture.permission ?? null)")
+        .replace("useState<UpdateSnapshot | null>(null)", "useState(globalThis.fixture.update ?? null)")
+        .replace("useState<{ key: string; reason: string | null } | null>(null)", "useState({key:gateKey,reason:globalThis.fixture.reason ?? null})")
+        .replace("const [updatePopoverOpen, setUpdatePopoverOpen] = useState(false)", "const [updatePopoverOpen, setUpdatePopoverOpen] = useState(!!globalThis.fixture.update)")
         .replace('useState<ActiveTab>("home")', 'useState(globalThis.tab)')
         .replace("useState<HistoryRecord[] | null>(null)", "useState(globalThis.rows.map(historyDisplayRecord))");
     mod._compile(ts.transpile(source, { jsx: ts.JsxEmit.ReactJSX, module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 }), file);
@@ -1995,9 +2126,15 @@ for (const label of Object.values(states)) assert(history.includes(label), label
 for (const text of ["Clash 状态","出口待复核","累计观测异常 2 秒","命中 3 次","foo · bar"]) assert(history.includes(text),text);
 for (const text of ["瞬时命中","进行中","已持续","监测能力","无法核验出口","、 ·"]) assert(!history.includes(text),text);
 const green = render({});
+const diagnosed = render({diagnosis:{segments:[],checkedAt:new Date().toISOString(),targetName:"排查应用",targetNode:"出口叶节点"}});
+assert(diagnosed.includes("本次排查目标：排查应用") && diagnosed.includes("实际出口节点：出口叶节点"));
 const yellow = render({sessionState:"locked_with_warnings"});
 const red = render({sessionState:"tripped_drift",watchStatus:"active"});
 const manual = render({backgroundScan:false});
+for (const home of [green, yellow, red, manual, render({os:"windows",probeState:"completed",backgroundScan:false})]) {
+    assert(home.includes("4 段断网排查") && !home.includes("防裸连自检演习"));
+    assert.match(home, /<button class="btn-link">(?:(?!<\/button>).)*4 段断网排查/s);
+}
 assert(green.includes("dial-locked") && !green.includes("dial-scanning") && green.includes("后台复检中"));
 assert(yellow.includes("dial-locked-warn") && red.includes("dial-tripped"));
 assert(manual.includes("dial-scanning"));
@@ -2023,6 +2160,22 @@ const allDead = render({
     },
 });
 assert(allDead.includes("当前无响应或暂无可用回显"), "All unreachable targets must still show node-unresponsive blame card");
+for (const legacy of [false, true]) {
+    const reason = legacy ? "请先在设置中卸载旧版后台服务，再安装更新。" : null;
+    globalThis.tab = "settings";
+    globalThis.fixture = {...base, os:"windows", guardedBrowsers:[], notificationsEnabled:true, retentionDays:30,
+        permission:{authorization:"authorized",banners:false}, reason,
+        update:{phase:"downloaded",release:{version:"fixture",sizeBytes:1024,notes:[]}},
+        serviceMode:{state:legacy?"offline":"not_installed"}};
+    const page = renderToStaticMarkup(React.createElement(App));
+    assert(page.includes("发送测试通知") && page.includes("打开系统通知设置"));
+    assert(!page.includes("横幅关闭"));
+    const actions = page.match(/<button[^>]*>.*?<\/button>/gs).filter(b=>b.includes("立即安装并重启"));
+    assert.equal(actions.length, 2);
+    assert(actions.every(b=>b.includes("disabled")===legacy));
+    assert.equal(page.includes("可安装"), !legacy);
+    if (legacy) assert(page.includes(reason) && page.includes("--clear-firewall") && !page.includes("vanelock-service.exe"));
+}
 const source = fs.readFileSync("src/App.tsx","utf8").replace(/\r\n/g, "\n");
 const gate = source.indexOf("if (!snap) {\n    return (");
 assert(gate > 0);

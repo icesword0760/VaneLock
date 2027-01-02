@@ -65,7 +65,9 @@ mod desktop {
             return (
                 ServiceModeSnapshot {
                     state: ServiceState::Offline,
-                    detail: Some("无法连接或验证本机服务，请在设置中修复或重装服务。".into()),
+                    detail: Some(
+                        "无法连接或验证旧版服务，请先核验并清理残留规则，再卸载旧版服务。".into(),
+                    ),
                     ..Default::default()
                 },
                 None,
@@ -74,12 +76,12 @@ mod desktop {
         let (state, detail) = if !reply.compatible() {
             (
                 ServiceState::VersionMismatch,
-                Some("服务版本与当前应用不一致，请点击更新服务模式。".into()),
+                Some("旧版服务与当前应用不兼容，请先清理残留规则，再卸载旧版服务。".into()),
             )
         } else if reply.result.is_err() {
             (
                 ServiceState::Offline,
-                Some("本机服务未能返回可靠的防火墙状态，请修复服务。".into()),
+                Some("旧版服务未能确认防火墙状态，请先核验并清理残留规则。".into()),
             )
         } else {
             (ServiceState::Running, None)
@@ -100,6 +102,11 @@ mod desktop {
         request: Request,
         mut exchange: impl FnMut(&Request) -> Result<Reply>,
     ) -> Result<Status> {
+        ensure!(
+            !matches!(request, Request::Arm(_) | Request::HardBlock(_)),
+            "{}",
+            crate::firewall::WATCH_ONLY_REASON
+        );
         let (mode, _) = status_from(exchange(&Request::Status));
         ensure!(
             mode.state == ServiceState::Running,
@@ -107,7 +114,10 @@ mod desktop {
             mode.detail.unwrap_or_default()
         );
         let result = exchange(&request)?;
-        ensure!(result.compatible(), "服务版本已变化，请更新服务模式");
+        ensure!(
+            result.compatible(),
+            "旧版服务版本已变化，请重新核验残留规则"
+        );
         result.result.map_err(anyhow::Error::msg)
     }
 
@@ -119,19 +129,11 @@ mod desktop {
         fn call(&self, request: Request) -> Result<Status> {
             checked_call(request, platform::exchange)
         }
-
-        #[cfg(target_os = "macos")]
-        fn rescue_file(prefs: &FirewallPrefs) -> Result<()> {
-            if prefs.reboot_policy == crate::models::RebootPolicy::KeepProtect {
-                crate::firewall::write_rescue_file()?;
-            }
-            Ok(())
-        }
     }
 
     impl FirewallDriver for ServiceDriver {
         fn supports_arming(&self) -> bool {
-            self.direct.supports_arming()
+            false
         }
         fn driver_name(&self) -> &'static str {
             self.direct.driver_name()
@@ -185,31 +187,11 @@ mod desktop {
         fn binding_identity(&self) -> Option<u32> {
             self.observe().binding_identity
         }
-        fn arm(&self, cfg: &FirewallArmConfig) -> Result<FirewallState> {
-            if !platform::installed() {
-                return self.direct.arm(cfg);
-            }
-            #[cfg(target_os = "macos")]
-            Self::rescue_file(&cfg.prefs)?;
-            let mut c = cfg.clone();
-            // The macOS PF rule grants an exception to root, never to a path.
-            #[cfg(target_os = "macos")]
-            {
-                c.mihomo_exe_path = None;
-            }
-            #[cfg(windows)]
-            {
-                c.service_mode_root = false;
-            }
-            Ok(self.call(Request::Arm(c))?.firewall_state)
+        fn arm(&self, _cfg: &FirewallArmConfig) -> Result<FirewallState> {
+            anyhow::bail!("{}", crate::firewall::WATCH_ONLY_REASON)
         }
-        fn hard_block(&self, prefs: &FirewallPrefs) -> Result<FirewallState> {
-            if !platform::installed() {
-                return self.direct.hard_block(prefs);
-            }
-            #[cfg(target_os = "macos")]
-            Self::rescue_file(prefs)?;
-            Ok(self.call(Request::HardBlock(prefs.clone()))?.firewall_state)
+        fn hard_block(&self, _prefs: &FirewallPrefs) -> Result<FirewallState> {
+            anyhow::bail!("{}", crate::firewall::WATCH_ONLY_REASON)
         }
         fn disarm(&self) -> Result<FirewallState> {
             if !platform::installed() {
@@ -252,23 +234,11 @@ mod desktop {
             self.direct.offline_rescue_commands()
         }
         fn manage_service(&self, install: bool) -> Result<()> {
-            platform::manage(install).map_err(|error| {
-                if install {
-                    anyhow::anyhow!("安装服务未完成，请确认应用和服务程序完整并已授权。{error}")
-                } else {
-                    anyhow::anyhow!("卸载未完成，请先清除残留保护并确认系统授权。{error}")
-                }
+            ensure!(!install, "{}", crate::firewall::WATCH_ONLY_REASON);
+            platform::manage(false).map_err(|error| {
+                anyhow::anyhow!("卸载未完成，请先清除残留保护并确认系统授权。{error}")
             })?;
-            if install {
-                let (mode, _) = status_from(platform::exchange(&Request::Status));
-                ensure!(
-                    mode.state == ServiceState::Running,
-                    "{}",
-                    mode.detail.unwrap_or_default()
-                );
-            } else {
-                ensure!(!platform::installed(), "服务仍有残留，请重试卸载");
-            }
+            ensure!(!platform::installed(), "服务仍有残留，请重试卸载");
             Ok(())
         }
     }
@@ -277,6 +247,40 @@ mod desktop {
     mod tests {
         use super::*;
         use crate::service_protocol::{PROTOCOL_VERSION, VERSION};
+
+        #[test]
+        fn watch_only_rejects_write_requests_before_contacting_service() {
+            for request in [
+                Request::Arm(FirewallArmConfig::emergency(&FirewallPrefs::default())),
+                Request::HardBlock(FirewallPrefs::default()),
+            ] {
+                let result = checked_call(request, |_| {
+                    panic!("write request must not contact service")
+                });
+                assert!(result.unwrap_err().to_string().contains("仅监测"));
+            }
+        }
+
+        #[test]
+        fn watch_only_wrapper_rejects_arming_blocking_and_install_without_side_effects() {
+            let direct = Arc::new(crate::firewall::mock::MockDriver::default());
+            let driver = ServiceDriver::new(direct.clone());
+            let prefs = FirewallPrefs::default();
+            assert!(!driver.supports_arming());
+            assert!(driver.arm(&FirewallArmConfig::emergency(&prefs)).is_err());
+            assert!(driver.hard_block(&prefs).is_err());
+            assert!(driver.manage_service(true).is_err());
+            assert_eq!(
+                direct.arm_calls.load(std::sync::atomic::Ordering::Relaxed),
+                0
+            );
+            assert_eq!(
+                direct
+                    .hard_block_calls
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                0
+            );
+        }
 
         #[test]
         fn offline_or_incompatible_never_sends_a_mutation() {
@@ -315,7 +319,8 @@ mod desktop {
         }
 
         #[test]
-        fn read_only_status_retries_once_on_transient_ipc_hiccup_and_fails_closed_when_persistent() {
+        fn read_only_status_retries_once_on_transient_ipc_hiccup_and_fails_closed_when_persistent()
+        {
             let mut calls = 0;
             let mut sleeps = 0;
             let (mode, status) = observe_status_with(
@@ -323,11 +328,10 @@ mod desktop {
                     assert!(matches!(req, Request::Status));
                     calls += 1;
                     if calls == 1 {
-                        Err(std::io::Error::new(
-                            std::io::ErrorKind::TimedOut,
-                            "request deadline",
+                        Err(
+                            std::io::Error::new(std::io::ErrorKind::TimedOut, "request deadline")
+                                .into(),
                         )
-                        .into())
                     } else {
                         Ok(running_reply())
                     }
@@ -344,11 +348,10 @@ mod desktop {
             let (mode, status) = observe_status_with(
                 |_| {
                     persistent_calls += 1;
-                    Err(std::io::Error::new(
-                        std::io::ErrorKind::BrokenPipe,
-                        "service peer closed",
+                    Err(
+                        std::io::Error::new(std::io::ErrorKind::BrokenPipe, "service peer closed")
+                            .into(),
                     )
-                    .into())
                 },
                 |_| {},
             );

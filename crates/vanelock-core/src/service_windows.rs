@@ -388,90 +388,6 @@ fn acl_text(sid: &str, inherit: bool) -> String {
     let flags = if inherit { "OICI" } else { "" };
     format!("O:BAG:BAD:P(A;{flags};FA;;;SY)(A;{flags};FA;;;BA)(A;{flags};GRGX;;;{sid})")
 }
-fn create_dir(path: &Path, sid: &str) -> Result<()> {
-    let sd = descriptor(&acl_text(sid, true))?;
-    let attrs = SECURITY_ATTRIBUTES {
-        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: sd.0,
-        bInheritHandle: 0,
-    };
-    unsafe {
-        if CreateDirectoryW(wide(path).as_ptr(), &attrs) == 0 {
-            ensure!(
-                GetLastError() == ERROR_ALREADY_EXISTS,
-                "Create service directory: {}",
-                std::io::Error::last_os_error()
-            );
-        }
-    }
-    secure_existing(path, true)?;
-    unsafe {
-        ok(SetFileSecurityW(
-            wide(path).as_ptr(),
-            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-            sd.0,
-        ))?;
-    }
-    Ok(())
-}
-fn write_protected(path: &Path, bytes: &[u8], sid: &str) -> Result<()> {
-    if path.exists() {
-        secure_existing(path, false)?;
-    }
-    let staged = path.with_file_name(format!(
-        "{}.pending",
-        path.file_name()
-            .context("Missing service filename")?
-            .to_string_lossy()
-    ));
-    if staged.exists() {
-        secure_existing(&staged, false)?;
-        std::fs::remove_file(&staged)?;
-    }
-    let sd = descriptor(&acl_text(sid, false))?;
-    let attrs = SECURITY_ATTRIBUTES {
-        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: sd.0,
-        bInheritHandle: 0,
-    };
-    let h = handle(unsafe {
-        CreateFileW(
-            wide(&staged).as_ptr(),
-            GENERIC_WRITE,
-            0,
-            &attrs,
-            CREATE_NEW,
-            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH,
-            null_mut(),
-        )
-    })?;
-    let mut written = 0;
-    unsafe {
-        ok(WriteFile(
-            h.0,
-            bytes.as_ptr(),
-            bytes.len() as u32,
-            &mut written,
-            null_mut(),
-        ))?;
-        ensure!(
-            written as usize == bytes.len(),
-            "Incomplete service file write"
-        );
-        ok(FlushFileBuffers(h.0))?;
-    }
-    drop(h);
-    secure_existing(&staged, false)?;
-    unsafe {
-        ok(MoveFileExW(
-            wide(&staged).as_ptr(),
-            wide(path).as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        ))?;
-    }
-    secure_existing(path, false)
-}
-
 fn manager(access: u32) -> Result<Sc> {
     sc(unsafe { OpenSCManagerW(null(), null(), access) })
 }
@@ -581,7 +497,7 @@ pub fn installed() -> bool {
         .unwrap_or(true)
         || bin_dir().map(|p| evidence(&p)).unwrap_or(true)
 }
-pub fn manage(install: bool) -> Result<()> {
+pub(crate) fn cleanup_executable() -> Result<PathBuf> {
     let exe = std::env::current_exe()?.canonicalize()?;
     ensure!(
         exe.file_name()
@@ -589,20 +505,15 @@ pub fn manage(install: bool) -> Result<()> {
         "Unexpected desktop executable"
     );
     validate_client_installation(&exe)?;
-    let helper = crate::service_protocol::helper_path()?.canonicalize()?;
-    validate_client_installation(&helper)?;
-    ensure!(
-        same_path(
-            helper.parent().context("Helper parent missing")?,
-            exe.parent().context("Desktop parent missing")?
-        )?,
-        "Helper must be bundled beside desktop executable"
-    );
+    Ok(exe)
+}
+pub fn manage(install: bool) -> Result<()> {
+    ensure!(!install, "{}", crate::firewall::WATCH_ONLY_REASON);
+    let exe = cleanup_executable()?;
     run_elevated(
-        &helper,
+        &exe,
         &format!(
-            "{} --caller-pid {}",
-            if install { "--install" } else { "--uninstall" },
+            "--uninstall-legacy-service --caller-pid {}",
             std::process::id()
         ),
     )
@@ -666,13 +577,15 @@ fn invoking_user(args: &[String]) -> Result<Metadata> {
         "Unexpected invoking program"
     );
     validate_client_installation(&client)?;
-    let bundled = client
-        .parent()
-        .context("Missing desktop directory")?
-        .join("vanelock-service.exe");
+    let current = std::env::current_exe()?.canonicalize()?;
+    validate_client_installation(&current)?;
     ensure!(
-        same_path(&bundled, &std::env::current_exe()?)?,
-        "Installer is not the invoking desktop's bundled helper"
+        same_path(&client, &current)?,
+        "Cleanup must use the invoking desktop executable"
+    );
+    ensure!(
+        elevated_process(&process(unsafe { GetCurrentProcessId() })?)?,
+        "Cleanup requires administrator authorization"
     );
     let sid = process_sid(&p)?;
     ensure!(
@@ -698,357 +611,6 @@ fn assert_disarmed() -> Result<()> {
         "Residual firewall marker remains; use explicit rescue before uninstalling"
     );
     Ok(())
-}
-fn start(s: &Sc) -> Result<()> {
-    unsafe {
-        if StartServiceW(s.0, 0, null()) == 0 {
-            ensure!(
-                GetLastError() == ERROR_SERVICE_ALREADY_RUNNING,
-                "Start service failed: {}",
-                std::io::Error::last_os_error()
-            );
-        }
-    }
-    wait_state(s, SERVICE_RUNNING)
-}
-struct SecurityBackup {
-    path: PathBuf,
-    bytes: Vec<usize>,
-}
-impl SecurityBackup {
-    fn capture(path: &Path, directory: bool) -> Result<Option<Self>> {
-        if !path.try_exists()? {
-            return Ok(None);
-        }
-        secure_existing(path, directory)?;
-        let mut required = 0;
-        let flags =
-            OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
-        unsafe {
-            GetFileSecurityW(wide(path).as_ptr(), flags, null_mut(), 0, &mut required);
-        }
-        ensure!(
-            required > 0 && required < 65536,
-            "Invalid service security descriptor"
-        );
-        let mut bytes =
-            vec![0usize; (required as usize + size_of::<usize>() - 1) / size_of::<usize>()];
-        unsafe {
-            ok(GetFileSecurityW(
-                wide(path).as_ptr(),
-                flags,
-                bytes.as_mut_ptr().cast(),
-                required,
-                &mut required,
-            ))?;
-        }
-        Ok(Some(Self {
-            path: path.to_owned(),
-            bytes,
-        }))
-    }
-    fn restore(&self) -> Result<()> {
-        let mut control = 0;
-        let mut revision = 0;
-        unsafe {
-            ok(GetSecurityDescriptorControl(
-                self.bytes.as_ptr().cast_mut().cast(),
-                &mut control,
-                &mut revision,
-            ))?;
-            let protection = if control & SE_DACL_PROTECTED != 0 {
-                PROTECTED_DACL_SECURITY_INFORMATION
-            } else {
-                UNPROTECTED_DACL_SECURITY_INFORMATION
-            };
-            ok(SetFileSecurityW(
-                wide(&self.path).as_ptr(),
-                OWNER_SECURITY_INFORMATION
-                    | GROUP_SECURITY_INFORMATION
-                    | DACL_SECURITY_INFORMATION
-                    | protection,
-                self.bytes.as_ptr().cast_mut().cast(),
-            ))
-        }
-    }
-}
-struct ConfigBackup(Vec<usize>);
-impl ConfigBackup {
-    fn capture(service: &Sc) -> Result<Self> {
-        let mut required = 0;
-        unsafe {
-            QueryServiceConfigW(service.0, null_mut(), 0, &mut required);
-        }
-        ensure!(
-            required > 0 && required < 65536,
-            "Invalid service configuration"
-        );
-        let mut bytes =
-            vec![0usize; (required as usize + size_of::<usize>() - 1) / size_of::<usize>()];
-        unsafe {
-            ok(QueryServiceConfigW(
-                service.0,
-                bytes.as_mut_ptr().cast(),
-                required,
-                &mut required,
-            ))?;
-        }
-        let saved = Self(bytes);
-        // Password-bearing accounts cannot be faithfully restored without their
-        // secret. This service is always LocalSystem; reject foreign definitions.
-        let config = saved.config();
-        unsafe {
-            let mut n = 0;
-            while *config.lpServiceStartName.add(n) != 0 {
-                n += 1;
-            }
-            let account =
-                String::from_utf16(std::slice::from_raw_parts(config.lpServiceStartName, n))?;
-            ensure!(
-                account.eq_ignore_ascii_case("LocalSystem") && config.dwTagId == 0,
-                "Unexpected existing service account or load-order tag"
-            );
-        }
-        Ok(saved)
-    }
-    fn config(&self) -> &QUERY_SERVICE_CONFIGW {
-        unsafe { &*self.0.as_ptr().cast() }
-    }
-    fn restore(&self, service: &Sc) -> Result<()> {
-        let c = self.config();
-        unsafe {
-            ok(ChangeServiceConfigW(
-                service.0,
-                c.dwServiceType,
-                c.dwStartType,
-                c.dwErrorControl,
-                c.lpBinaryPathName,
-                c.lpLoadOrderGroup,
-                null_mut(),
-                c.lpDependencies,
-                c.lpServiceStartName,
-                null(),
-                c.lpDisplayName,
-            ))
-        }
-    }
-}
-fn install(m: Metadata) -> Result<()> {
-    let dirs = [data_dir()?, bin_dir()?];
-    let absent: Vec<_> = dirs.iter().filter(|p| !p.exists()).cloned().collect();
-    let result = install_transaction(m);
-    if result.is_err() {
-        for path in absent.iter().rev() {
-            if secure_existing(path, true).is_ok() {
-                let _ = std::fs::remove_dir(path);
-            }
-        }
-    }
-    result
-}
-fn install_transaction(m: Metadata) -> Result<()> {
-    validate_client_installation(&m.client)?;
-    let data = data_dir()?;
-    let bin = bin_dir()?;
-    // A pre-existing directory is validated without altering its permissions;
-    // acquire the management lock before reading the rollback snapshots.
-    if data.try_exists()? {
-        secure_existing(&data, true)?;
-    } else {
-        create_dir(&data, &m.sid)?;
-    }
-    let _lock = install_lock(&m.sid)?;
-    let meta_path = data.join("service.json");
-    let owner = if meta_path.try_exists()? {
-        Some(read_metadata()?.sid)
-    } else {
-        None
-    };
-    let tp = data.join("service.token");
-    let target = binary()?;
-    let files = [&target, &meta_path, &tp];
-    let mut security = Vec::new();
-    for (path, directory) in [
-        (&data, true),
-        (&bin, true),
-        (&target, false),
-        (&meta_path, false),
-        (&tp, false),
-    ] {
-        if let Some(saved) = SecurityBackup::capture(path, directory)? {
-            security.push(saved);
-        }
-    }
-    let mut previous = Vec::new();
-    for path in files {
-        let old = if path.try_exists()? {
-            let max = if path == &target {
-                256 * 1024 * 1024
-            } else {
-                65536
-            };
-            ensure!(
-                std::fs::metadata(path)?.len() <= max,
-                "Invalid installed service file size"
-            );
-            Some(std::fs::read(path)?)
-        } else {
-            None
-        };
-        previous.push(old);
-    }
-    let source = std::env::current_exe()?;
-    validate_client_installation(&source)?;
-    ensure!(
-        std::fs::metadata(&source)?.len() < 256 * 1024 * 1024,
-        "Invalid helper size"
-    );
-    let bytes = std::fs::read(source)?;
-    ensure!(!bytes.is_empty(), "Invalid helper size");
-    let existing = service_optional(
-        SERVICE_STOP
-            | SERVICE_START
-            | SERVICE_QUERY_STATUS
-            | SERVICE_CHANGE_CONFIG
-            | SERVICE_QUERY_CONFIG,
-    )?;
-    let credential = crate::service_protocol::windows_repair_token(
-        &m.sid,
-        owner.as_deref(),
-        existing.is_some() || tp.try_exists()? || target.try_exists()?,
-    )?;
-    let old_config = existing.as_ref().map(ConfigBackup::capture).transpose()?;
-    let was_running = existing
-        .as_ref()
-        .map(service_status)
-        .transpose()?
-        .is_some_and(|s| s.dwCurrentState != SERVICE_STOPPED);
-    let result = (|| -> Result<()> {
-        create_dir(&data, &m.sid)?;
-        create_dir(&bin, &m.sid)?;
-        if let Some(s) = &existing {
-            stop(s)?;
-        }
-        write_protected(&target, &bytes, &m.sid)?;
-        // Authorized repair always rotates the credential. Corrupt or all-zero
-        // contents cannot survive repair; original bytes and permissions rollback.
-        write_protected(&tp, &credential, &m.sid)?;
-        write_protected(&meta_path, &serde_json::to_vec(&m)?, &m.sid)?;
-        let command = wide(format!("\"{}\"", target.display()));
-        if let Some(s) = &existing {
-            unsafe {
-                ok(ChangeServiceConfigW(
-                    s.0,
-                    SERVICE_WIN32_OWN_PROCESS,
-                    SERVICE_AUTO_START,
-                    SERVICE_ERROR_NORMAL,
-                    command.as_ptr(),
-                    null(),
-                    null_mut(),
-                    null(),
-                    wide("LocalSystem").as_ptr(),
-                    null(),
-                    wide("VaneLock privileged firewall service").as_ptr(),
-                ))?;
-            }
-        } else {
-            let mgr = manager(SC_MANAGER_CREATE_SERVICE)?;
-            let _s = sc(unsafe {
-                CreateServiceW(
-                    mgr.0,
-                    wide(NAME).as_ptr(),
-                    wide("VaneLock privileged firewall service").as_ptr(),
-                    SERVICE_ALL_ACCESS,
-                    SERVICE_WIN32_OWN_PROCESS,
-                    SERVICE_AUTO_START,
-                    SERVICE_ERROR_NORMAL,
-                    command.as_ptr(),
-                    null(),
-                    null_mut(),
-                    null(),
-                    wide("LocalSystem").as_ptr(),
-                    null(),
-                )
-            })?;
-        }
-        start(&service(SERVICE_START | SERVICE_QUERY_STATUS)?)?;
-        wait_ready()
-    })();
-    if let Err(error) = result {
-        let rollback = (|| -> Result<()> {
-            if let Some(current) =
-                service_optional(SERVICE_STOP | SERVICE_START | SERVICE_QUERY_STATUS | DELETE)?
-            {
-                stop(&current)?;
-                if existing.is_none() {
-                    unsafe {
-                        ok(DeleteService(current.0))?;
-                    }
-                }
-            }
-            for (path, old) in files.into_iter().zip(previous) {
-                if let Some(bytes) = old {
-                    write_protected(path, &bytes, &m.sid)?;
-                } else if path.try_exists()? {
-                    secure_existing(path, false)?;
-                    std::fs::remove_file(path)?;
-                }
-                let pending = path.with_file_name(format!(
-                    "{}.pending",
-                    path.file_name().unwrap().to_string_lossy()
-                ));
-                if pending.try_exists()? {
-                    secure_existing(&pending, false)?;
-                    std::fs::remove_file(pending)?;
-                }
-            }
-            if let (Some(saved), Some(old)) = (&old_config, &existing) {
-                saved.restore(old)?;
-            }
-            for saved in security.iter().rev() {
-                saved.restore()?;
-            }
-            if was_running {
-                start(existing.as_ref().context("Missing previous service")?)?;
-            }
-            Ok(())
-        })();
-        if let Err(failure) = rollback {
-            return Err(error.context(format!("Service rollback failed: {failure}")));
-        }
-        return Err(error);
-    }
-    Ok(())
-}
-fn wait_ready() -> Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(12);
-    loop {
-        let mut child = std::process::Command::new(binary()?)
-            .arg("--check-service")
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()?;
-        loop {
-            if let Some(status) = child.try_wait()? {
-                if status.success() {
-                    return Ok(());
-                }
-                break;
-            }
-            if Instant::now() >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
-                bail!("Authenticated service readiness timed out");
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        ensure!(
-            Instant::now() < deadline,
-            "Service did not complete authenticated version and Status handshake"
-        );
-        std::thread::sleep(Duration::from_millis(100));
-    }
 }
 fn install_lock(sid: &str) -> Result<Handle> {
     let path = data_dir()?.join("service-install.lock");
@@ -1591,8 +1153,7 @@ pub fn run() -> Result<()> {
         Some("--check-service") if args.len() == 2 => crate::service_protocol::require_ready(
             exchange_as(&crate::service_protocol::Request::Status, true)?,
         ),
-        Some("--install") => install(invoking_user(&args)?),
-        Some("--uninstall") => uninstall(invoking_user(&args)?),
+        Some("--uninstall-legacy-service") => uninstall(invoking_user(&args)?),
         None => {
             let mut name = wide(NAME);
             let table = [
@@ -1679,6 +1240,12 @@ pub(crate) fn validate_mihomo(path: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn service_install_is_rejected_before_any_privileged_work() {
+        let error = super::manage(true).unwrap_err();
+        assert!(error.to_string().contains("仅监测"));
+    }
+
     use super::*;
     #[test]
     fn desktop_pipe_rights_cannot_create_a_pipe_instance() {

@@ -310,6 +310,7 @@ export interface ConnectivityDiagnosis {
   actionHint: string;
   comparisonMode: "separate_group" | "same_group_peer" | "single_node" | "skipped";
   targetNode: string | null;
+  readonly targetName?: string | null;
   referenceNode: string | null;
   segments: DiagnosisSegment[];
   checkedAt: string;

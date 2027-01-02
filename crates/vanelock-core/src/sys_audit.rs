@@ -1,6 +1,246 @@
 use crate::models::BrowserAuditInfo;
 use std::path::{Path, PathBuf};
 
+pub(crate) fn bounded_output(
+    command: &mut std::process::Command,
+    timeout: std::time::Duration,
+) -> std::io::Result<std::process::Output> {
+    use std::io::{self, Read};
+    use std::process::{Child, Stdio};
+    use std::time::{Duration, Instant};
+    const LIMIT: usize = 1024 * 1024;
+    struct Reap(Child, #[cfg(windows)] WindowsChildJob);
+    impl Drop for Reap {
+        fn drop(&mut self) {
+            #[cfg(unix)]
+            unsafe {
+                unsafe extern "C" {
+                    fn kill(pid: i32, signal: i32) -> i32;
+                }
+                kill(-(self.0.id() as i32), 9);
+            }
+            let _ = self.0.kill();
+            #[cfg(windows)]
+            self.1.close();
+            let _ = self.0.wait();
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let spawned = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    #[cfg(windows)]
+    let mut child = Reap(spawned, WindowsChildJob(std::ptr::null_mut()));
+    #[cfg(not(windows))]
+    let mut child = Reap(spawned);
+    #[cfg(windows)]
+    {
+        child.1 = WindowsChildJob::attach(&child.0)?;
+    }
+    let mut stdout = child.0.stdout.take().expect("piped stdout");
+    let mut stderr = child.0.stderr.take().expect("piped stderr");
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        unsafe extern "C" {
+            fn fcntl(fd: i32, command: i32, ...) -> i32;
+        }
+        let nonblocking = if cfg!(any(target_os = "linux", target_os = "android")) {
+            0x800
+        } else {
+            0x4
+        };
+        const F_GETFL: i32 = 3;
+        const F_SETFL: i32 = 4;
+        for fd in [stdout.as_raw_fd(), stderr.as_raw_fd()] {
+            let flags = unsafe { fcntl(fd, F_GETFL) };
+            if flags == -1 || unsafe { fcntl(fd, F_SETFL, flags | nonblocking) } == -1 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+    }
+    trait Ready: Read {
+        fn ready(&self) -> io::Result<bool>;
+    }
+    #[cfg(not(windows))]
+    impl<T: Read> Ready for T {
+        fn ready(&self) -> io::Result<bool> {
+            Ok(true)
+        }
+    }
+    #[cfg(windows)]
+    fn pipe_ready(pipe: &impl std::os::windows::io::AsRawHandle) -> io::Result<bool> {
+        let mut available = 0;
+        let ok = unsafe {
+            windows_sys::Win32::System::Pipes::PeekNamedPipe(
+                pipe.as_raw_handle(),
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                &mut available,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(109) {
+                return Ok(false);
+            }
+            return Err(error);
+        }
+        Ok(available > 0)
+    }
+    #[cfg(windows)]
+    impl Ready for std::process::ChildStdout {
+        fn ready(&self) -> io::Result<bool> {
+            pipe_ready(self)
+        }
+    }
+    #[cfg(windows)]
+    impl Ready for std::process::ChildStderr {
+        fn ready(&self) -> io::Result<bool> {
+            pipe_ready(self)
+        }
+    }
+    fn drain(reader: &mut impl Ready, bytes: &mut Vec<u8>) -> io::Result<()> {
+        let mut buf = [0u8; 8192];
+        for _ in 0..32 {
+            if !reader.ready()? {
+                break;
+            }
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(count) => {
+                    if bytes.len() + count > LIMIT {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "external command output exceeded 1 MiB",
+                        ));
+                    }
+                    bytes.extend_from_slice(&buf[..count]);
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+    let started = Instant::now();
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    loop {
+        drain(&mut stdout, &mut out)?;
+        drain(&mut stderr, &mut err)?;
+        if let Some(status) = child.0.try_wait()? {
+            drain(&mut stdout, &mut out)?;
+            drain(&mut stderr, &mut err)?;
+            return Ok(std::process::Output {
+                status,
+                stdout: out,
+                stderr: err,
+            });
+        }
+        if started.elapsed() >= timeout {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "external command deadline exceeded",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(windows)]
+struct WindowsChildJob(windows_sys::Win32::Foundation::HANDLE);
+#[cfg(windows)]
+impl WindowsChildJob {
+    fn attach(child: &std::process::Child) -> std::io::Result<Self> {
+        use std::os::windows::io::AsRawHandle;
+        type Handle = windows_sys::Win32::Foundation::HANDLE;
+        #[repr(C)]
+        #[derive(Default)]
+        struct BasicLimits {
+            process_time: i64,
+            job_time: i64,
+            flags: u32,
+            min_working_set: usize,
+            max_working_set: usize,
+            active_processes: u32,
+            affinity: usize,
+            priority: u32,
+            scheduling: u32,
+        }
+        #[repr(C)]
+        #[derive(Default)]
+        struct ExtendedLimits {
+            basic: BasicLimits,
+            io_counters: [u64; 6],
+            process_memory: usize,
+            job_memory: usize,
+            peak_process_memory: usize,
+            peak_job_memory: usize,
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CreateJobObjectW(attributes: *const std::ffi::c_void, name: *const u16) -> Handle;
+            fn SetInformationJobObject(
+                job: Handle,
+                class: i32,
+                info: *const std::ffi::c_void,
+                size: u32,
+            ) -> i32;
+            fn AssignProcessToJobObject(job: Handle, process: Handle) -> i32;
+        }
+        let mut job = Self(unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) });
+        if job.0.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut limits = ExtendedLimits::default();
+        const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
+        limits.basic.flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if unsafe {
+            SetInformationJobObject(
+                job.0,
+                9,
+                (&limits as *const ExtendedLimits).cast(),
+                std::mem::size_of_val(&limits) as u32,
+            )
+        } == 0
+            || unsafe { AssignProcessToJobObject(job.0, child.as_raw_handle()) } == 0
+        {
+            let error = std::io::Error::last_os_error();
+            job.close();
+            return Err(error);
+        }
+        Ok(job)
+    }
+    fn close(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(self.0);
+            }
+            self.0 = std::ptr::null_mut();
+        }
+    }
+}
+#[cfg(windows)]
+impl Drop for WindowsChildJob {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuditTriState {
     Pass,
@@ -590,7 +830,7 @@ fn explicit_firefox_profiles(command_lines: &[String]) -> FirefoxProfiles {
 fn audit_firefox_files(
     policy_paths: &[PathBuf],
     root: Option<&Path>,
-    command_lines: &[String],
+    command_lines: Option<&[String]>,
 ) -> BrowserReadAudit {
     let mut policies: Vec<_> = policy_paths
         .iter()
@@ -621,9 +861,13 @@ fn audit_firefox_files(
     };
     let mut profiles =
         discover_firefox_profiles(root, &read_policy_text, &list_profile_directories);
-    let explicit = explicit_firefox_profiles(command_lines);
-    profiles.paths.extend(explicit.paths);
-    profiles.failures.extend(explicit.failures);
+    if let Some(lines) = command_lines {
+        let explicit = explicit_firefox_profiles(lines);
+        profiles.paths.extend(explicit.paths);
+        profiles.failures.extend(explicit.failures);
+    } else {
+        profiles.failures.push(PolicyRead::Unknown);
+    }
     // A registered directory which cannot be read is unresolved, rather than an
     // existing profile with known default settings. Keep other profiles' evidence.
     profiles.paths.retain(|path| match std::fs::metadata(path) {
@@ -777,7 +1021,10 @@ fn audit_network_macos() -> NetworkAuditSnapshot {
     use std::process::Command;
 
     // 1. System Proxy check via scutil --proxy (check exit status strictly; Codex P1-13)
-    let (system_proxy, system_proxy_detail) = match Command::new("scutil").arg("--proxy").output() {
+    let (system_proxy, system_proxy_detail) = match bounded_output(
+        Command::new("scutil").arg("--proxy"),
+        std::time::Duration::from_secs(1),
+    ) {
         Ok(out) if out.status.success() => {
             let txt = String::from_utf8_lossy(&out.stdout);
             if !txt.contains("<dictionary>") {
@@ -819,10 +1066,10 @@ fn audit_network_macos() -> NetworkAuditSnapshot {
     // 2. Route to 1.1.1.1 (validates real TUN takeover)
     let mut route_1111_interface = None;
     let mut route_1111_gateway = None;
-    if let Ok(out) = Command::new("route")
-        .args(["-n", "get", "1.1.1.1"])
-        .output()
-    {
+    if let Ok(out) = bounded_output(
+        Command::new("route").args(["-n", "get", "1.1.1.1"]),
+        std::time::Duration::from_secs(1),
+    ) {
         if out.status.success() {
             let txt = String::from_utf8_lossy(&out.stdout);
             for line in txt.lines() {
@@ -838,10 +1085,10 @@ fn audit_network_macos() -> NetworkAuditSnapshot {
 
     // Inspect the active global routing table, including public more-specific prefixes,
     // while ignoring macOS RTF_IFSCOPE ('I') virtual utun link-local entries and reject/blackhole routes.
-    let (ipv6_public_route, ipv6_detail) = match Command::new("netstat")
-        .args(["-rn", "-f", "inet6"])
-        .output()
-    {
+    let (ipv6_public_route, ipv6_detail) = match bounded_output(
+        Command::new("netstat").args(["-rn", "-f", "inet6"]),
+        std::time::Duration::from_secs(1),
+    ) {
         Ok(out) if out.status.success() => {
             let text = String::from_utf8_lossy(&out.stdout);
             match macos_netstat_public_ipv6_routes(&text) {
@@ -871,12 +1118,13 @@ fn audit_network_macos() -> NetworkAuditSnapshot {
 
 #[cfg(target_os = "macos")]
 fn audit_browsers_macos() -> Vec<BrowserAuditInfo> {
-    let ps_text = std::process::Command::new("ps")
-        .args(["-ww", "-eo", "args"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).to_string());
+    let ps_text = bounded_output(
+        std::process::Command::new("ps").args(["-ww", "-eo", "args"]),
+        std::time::Duration::from_secs(2),
+    )
+    .ok()
+    .filter(|output| output.status.success())
+    .map(|output| String::from_utf8_lossy(&output.stdout).to_string());
     let running_unknown = ps_text.is_none();
     let ps_text = ps_text.unwrap_or_default();
 
@@ -1001,7 +1249,7 @@ fn audit_browsers_macos() -> Vec<BrowserAuditInfo> {
             })
             .map(str::to_owned)
             .collect();
-        let audit = audit_firefox_files(&pol_paths, profile_root.as_deref(), &commands);
+        let audit = audit_firefox_files(&pol_paths, profile_root.as_deref(), Some(&commands));
         out.push(BrowserAuditInfo {
             id: "firefox".to_string(),
             name: "Firefox".to_string(),
@@ -1052,10 +1300,10 @@ fn audit_browsers_macos() -> Vec<BrowserAuditInfo> {
 
 #[cfg(target_os = "macos")]
 fn read_macos_default(domain: &str, key: &str) -> PolicyRead {
-    match std::process::Command::new("defaults")
-        .args(["read", domain, key])
-        .output()
-    {
+    match bounded_output(
+        std::process::Command::new("defaults").args(["read", domain, key]),
+        std::time::Duration::from_secs(2),
+    ) {
         Ok(out) => parse_defaults_read(
             out.status.success(),
             &String::from_utf8_lossy(&out.stdout),
@@ -1087,10 +1335,7 @@ fn macos_netstat_public_ipv6_routes(text: &str) -> Option<Vec<String>> {
         let (dest, _gateway, flags, netif) = (cols[0], cols[1], cols[2], cols[3]);
         // Only count active unscoped routes: skip interface-scoped (I / RTF_IFSCOPE,
         // such as macOS default fe80::%utun0 UGcIg routes) and reject/blackhole routes.
-        if !flags.contains('U')
-            || flags.contains('I')
-            || flags.contains('R')
-            || flags.contains('B')
+        if !flags.contains('U') || flags.contains('I') || flags.contains('R') || flags.contains('B')
         {
             continue;
         }
@@ -1135,109 +1380,254 @@ fn ipv6_prefix_has_public_destination(prefix: &str) -> bool {
 
 #[cfg(windows)]
 pub(crate) fn powershell(script: &str) -> Option<String> {
-    use std::os::windows::process::CommandExt;
-    let out =
-        std::process::Command::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
-            .creation_flags(0x08000000)
-            .args(["-NoProfile", "-NonInteractive", "-Command", script])
-            .output()
-            .ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    let root = PathBuf::from(std::env::var_os("SystemRoot")?);
+    if !root.is_absolute() {
+        return None;
+    }
+    let script = format!(
+        "$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.Encoding]::UTF8; {script}"
+    );
+    let out = bounded_output(
+        std::process::Command::new(root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe"))
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script]),
+        std::time::Duration::from_secs(3),
+    )
+    .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8(out.stdout)
+        .ok()
+        .map(|s| s.trim_start_matches('\u{feff}').trim().to_owned())
+}
+
+#[cfg(any(windows, test))]
+fn windows_proxy_state(enabled: &PolicyRead, pac: &PolicyRead) -> AuditTriState {
+    if enabled.uncertain() || pac.uncertain() {
+        return AuditTriState::Unknown;
+    }
+    let enabled = match enabled {
+        PolicyRead::Missing => false,
+        PolicyRead::Value(v) if v == "0" => false,
+        PolicyRead::Value(v) if v == "1" => true,
+        _ => return AuditTriState::Unknown,
+    };
+    if enabled || pac.value().is_some_and(|v| !v.trim().is_empty()) {
+        AuditTriState::Fail
+    } else {
+        AuditTriState::Pass
+    }
+}
+
+#[cfg(windows)]
+fn read_windows_proxy_value(name: &str, dword: bool) -> PolicyRead {
+    use windows_sys::Win32::System::Registry::{
+        RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
+    };
+    let key: Vec<_> = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+    let name: Vec<_> = name.encode_utf16().chain(Some(0)).collect();
+    let mut data = vec![0u16; 32768];
+    let mut size = (data.len() * 2) as u32;
+    let result = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            key.as_ptr(),
+            name.as_ptr(),
+            if dword {
+                RRF_RT_REG_DWORD
+            } else {
+                RRF_RT_REG_SZ
+            },
+            std::ptr::null_mut(),
+            data.as_mut_ptr().cast(),
+            &mut size,
+        )
+    };
+    if result != 0 {
+        return registry_error_state(result);
+    }
+    if dword && size == 4 {
+        PolicyRead::Value(((data[0] as u32) | ((data[1] as u32) << 16)).to_string())
+    } else if !dword && size % 2 == 0 && size as usize <= data.len() * 2 {
+        String::from_utf16(&data[..size as usize / 2])
+            .map(|s| PolicyRead::Value(s.trim_end_matches('\0').to_owned()))
+            .unwrap_or(PolicyRead::Unknown)
+    } else {
+        PolicyRead::Unknown
+    }
+}
+
+#[cfg(windows)]
+struct WindowsRouteIdentity {
+    interface: String,
+    gateway: String,
+    luid: u64,
+}
+
+#[cfg(any(windows, test))]
+fn windows_is_tun(interface_type: u32, description: &str) -> bool {
+    matches!(interface_type, 53 | 131) && description.to_ascii_lowercase().contains("wintun")
+}
+
+#[cfg(windows)]
+fn windows_interface(
+    luid: windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH,
+) -> Option<(String, bool)> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        ConvertInterfaceLuidToAlias, GetIfEntry2, MIB_IF_ROW2,
+    };
+    let mut row = MIB_IF_ROW2::default();
+    row.InterfaceLuid = luid;
+    let mut alias = [0u16; 257];
+    if unsafe { GetIfEntry2(&mut row) } != 0
+        || unsafe { ConvertInterfaceLuidToAlias(&luid, alias.as_mut_ptr(), alias.len()) } != 0
+    {
+        return None;
+    }
+    let decode =
+        |v: &[u16]| String::from_utf16(v.split(|c| *c == 0).next().unwrap_or_default()).ok();
+    let alias = decode(&alias)?;
+    if alias.is_empty() {
+        return None;
+    }
+    let description = decode(&row.Description)?.to_ascii_lowercase();
+    // Do not exempt arbitrary tunnel interfaces: Teredo / 6to4 can also expose a public exit.
+    let is_tun = windows_is_tun(row.Type, &description);
+    Some((alias, is_tun))
+}
+
+#[cfg(windows)]
+fn windows_best_route() -> Option<WindowsRouteIdentity> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{GetBestRoute2, MIB_IPFORWARD_ROW2};
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, SOCKADDR_INET};
+    let mut destination = SOCKADDR_INET::default();
+    destination.Ipv4.sin_family = AF_INET;
+    destination.Ipv4.sin_addr.S_un.S_addr = u32::from_ne_bytes([1, 1, 1, 1]);
+    let mut row = MIB_IPFORWARD_ROW2::default();
+    let mut source = SOCKADDR_INET::default();
+    if unsafe {
+        GetBestRoute2(
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            &destination,
+            0,
+            &mut row,
+            &mut source,
+        )
+    } != 0
+    {
+        return None;
+    }
+    let (interface, _) = windows_interface(row.InterfaceLuid)?;
+    let luid = unsafe { row.InterfaceLuid.Value };
+    // A same-name adapter may have been recreated between the two queries.
+    if luid == 0 || crate::firewall::tun_identity(&interface) != Some(luid) {
+        return None;
+    }
+    if unsafe { row.NextHop.si_family } != AF_INET {
+        return None;
+    }
+    let gateway =
+        std::net::Ipv4Addr::from(unsafe { row.NextHop.Ipv4.sin_addr.S_un.S_addr }.to_ne_bytes())
+            .to_string();
+    Some(WindowsRouteIdentity {
+        interface,
+        gateway,
+        luid,
+    })
+}
+
+#[cfg(windows)]
+fn windows_ipv6_routes(route_luid: Option<u64>) -> Option<bool> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        FreeMibTable, GetIpForwardTable2, MIB_IPFORWARD_TABLE2,
+    };
+    use windows_sys::Win32::Networking::WinSock::AF_INET6;
+    struct Table(*mut MIB_IPFORWARD_TABLE2);
+    impl Drop for Table {
+        fn drop(&mut self) {
+            unsafe {
+                FreeMibTable(self.0.cast());
+            }
+        }
+    }
+    let mut raw = std::ptr::null_mut();
+    if unsafe { GetIpForwardTable2(AF_INET6, &mut raw) } != 0 || raw.is_null() {
+        return None;
+    }
+    let table = Table(raw);
+    let rows = unsafe {
+        std::slice::from_raw_parts((*table.0).Table.as_ptr(), (*table.0).NumEntries as usize)
+    };
+    let mut unknown = false;
+    for row in rows {
+        if row.Loopback || row.ValidLifetime == 0 {
+            continue;
+        }
+        if unsafe { row.DestinationPrefix.Prefix.si_family } != AF_INET6
+            || row.DestinationPrefix.PrefixLength > 128
+        {
+            unknown = true;
+            continue;
+        }
+        let address =
+            std::net::Ipv6Addr::from(unsafe { row.DestinationPrefix.Prefix.Ipv6.sin6_addr.u.Byte });
+        if !ipv6_prefix_has_public_destination(&format!(
+            "{address}/{}",
+            row.DestinationPrefix.PrefixLength
+        )) {
+            continue;
+        }
+        match windows_interface(row.InterfaceLuid) {
+            // Do not exempt an unrelated VPN's Wintun adapter.
+            Some((_, true)) if route_luid == Some(unsafe { row.InterfaceLuid.Value }) => {}
+            Some((_, true)) if route_luid.is_none() => unknown = true,
+            Some(_) => return Some(true),
+            None => unknown = true,
+        }
+    }
+    if unknown {
+        None
+    } else {
+        Some(false)
+    }
 }
 
 #[cfg(windows)]
 fn audit_network_windows() -> NetworkAuditSnapshot {
-    let raw = powershell(
-        r#"
-        $ErrorActionPreference='Stop'
-        [Console]::OutputEncoding=[Text.Encoding]::UTF8
-        $p=Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings'
-        $r=Find-NetRoute -RemoteIPAddress 1.1.1.1 | Where-Object { $_.DestinationPrefix } | Select-Object -First 1
-        $v6=@(Get-NetRoute -AddressFamily IPv6 -PolicyStore ActiveStore -ErrorAction Stop | ForEach-Object { $_.DestinationPrefix })
-        @{enabled=$p.ProxyEnable;server=$p.ProxyServer;pac=$p.AutoConfigURL;iface=$r.InterfaceAlias;gateway=$r.NextHop;ipv6Prefixes=$v6} | ConvertTo-Json -Compress
-    "#,
+    let system_proxy = windows_proxy_state(
+        &read_windows_proxy_value("ProxyEnable", true),
+        &read_windows_proxy_value("AutoConfigURL", false),
     );
-    parse_windows_network(raw.as_deref().unwrap_or_default())
-}
-
-#[cfg(any(windows, test))]
-fn parse_windows_network(raw: &str) -> NetworkAuditSnapshot {
-    let v: serde_json::Value = serde_json::from_str(raw).unwrap_or_default();
-    let field = |key: &str| {
-        v[key]
-            .as_str()
-            .filter(|s| !s.trim().is_empty())
-            .map(str::to_owned)
-    };
-    let (system_proxy, system_proxy_detail) = match v["enabled"].as_u64() {
-        Some(0) if field("pac").is_none() => (AuditTriState::Pass, "Windows 系统代理已关闭".into()),
-        Some(0 | 1) => (
-            AuditTriState::Fail,
-            format!(
-                "Windows 系统代理已开启 · {}",
-                field("server").as_deref().unwrap_or("PAC 或未指定地址")
-            ),
-        ),
-        _ => (
-            AuditTriState::Unknown,
-            "无法确认 Windows 系统代理状态".into(),
-        ),
-    };
-    let ipv6_routes = v["ipv6Prefixes"]
-        .as_array()
-        .map(|routes| {
-            routes
-                .iter()
-                .filter_map(|v| v.as_str())
-                .filter(|p| ipv6_prefix_has_public_destination(p))
-                .count() as u64
-        })
-        .or_else(|| v["ipv6"].as_u64());
-    let (ipv6_public_route, ipv6_detail) = match ipv6_routes {
-        Some(0) => (AuditTriState::Pass, "无 IPv6 公网路由（含特定前缀）"),
-        Some(_) => (AuditTriState::Fail, "存在 IPv6 公网路由（含特定前缀）"),
-        None => (AuditTriState::Unknown, "无法确认 IPv6 公网路由"),
+    let route = windows_best_route();
+    let ipv6_public_route = match windows_ipv6_routes(route.as_ref().map(|r| r.luid)) {
+        Some(false) => AuditTriState::Pass,
+        Some(true) => AuditTriState::Fail,
+        None => AuditTriState::Unknown,
     };
     NetworkAuditSnapshot {
         system_proxy,
-        system_proxy_detail,
-        route_1111_interface: field("iface"),
-        route_1111_gateway: field("gateway"),
+        system_proxy_detail: match system_proxy {
+            AuditTriState::Pass => "Windows 系统代理已关闭",
+            AuditTriState::Fail => "Windows 系统代理或 PAC 已开启",
+            _ => "无法确认 Windows 系统代理状态",
+        }
+        .into(),
+        route_1111_interface: route.as_ref().map(|r| r.interface.clone()),
+        route_1111_gateway: route.map(|r| r.gateway),
         ipv6_public_route,
-        ipv6_detail: ipv6_detail.into(),
+        ipv6_detail: match ipv6_public_route {
+            AuditTriState::Pass => "无非 TUN IPv6 公网路由（含特定前缀）",
+            AuditTriState::Fail => "存在非 TUN IPv6 公网路由（含特定前缀）",
+            _ => "无法确认 IPv6 公网路由",
+        }
+        .into(),
     }
 }
-
-#[test]
-fn windows_route_proxy_and_ipv6() {
-    let n = parse_windows_network(
-        r#"{"enabled":1,"server":"127.0.0.1:7890","iface":"Mihomo","gateway":"198.18.0.1","ipv6":1}"#,
-    );
-    assert_eq!(n.system_proxy, AuditTriState::Fail);
-    assert!(n.system_proxy_detail.contains("7890"));
-    assert_eq!(n.route_1111_interface.as_deref(), Some("Mihomo"));
-    assert_eq!(n.route_1111_gateway.as_deref(), Some("198.18.0.1"));
-    assert_eq!(n.ipv6_public_route, AuditTriState::Fail);
-}
-#[test]
-fn windows_missing_data_never_passes() {
-    assert_eq!(
-        parse_windows_network("").ipv6_public_route,
-        AuditTriState::Unknown
-    );
-    assert_eq!(
-        parse_windows_network("{}").system_proxy,
-        AuditTriState::Unknown
-    );
-    let n = parse_windows_network(r#"{"enabled":0,"ipv6":0}"#);
-    assert_eq!(
-        (n.system_proxy, n.ipv6_public_route),
-        (AuditTriState::Pass, AuditTriState::Pass)
-    );
-}
-
 #[cfg(target_os = "windows")]
 fn read_windows_reg_policy(subkey: &str, value_name: &str) -> PolicyRead {
     use windows_sys::Win32::System::Registry::{
@@ -1312,24 +1702,13 @@ fn read_windows_reg_policy(subkey: &str, value_name: &str) -> PolicyRead {
 
 #[cfg(target_os = "windows")]
 fn audit_browsers_windows() -> Vec<BrowserAuditInfo> {
-    let mut running_exes = std::collections::HashSet::new();
-    let mut running_unknown = true;
-    if let Ok(out) = std::process::Command::new("tasklist")
-        .args(["/FO", "CSV", "/NH"])
-        .output()
-    {
-        if out.status.success() {
-            running_unknown = false;
-            for line in String::from_utf8_lossy(&out.stdout).lines() {
-                if let Some(first) = line.split(',').next() {
-                    let exe = first.trim().trim_matches('"').to_ascii_lowercase();
-                    if !exe.is_empty() {
-                        running_exes.insert(exe);
-                    }
-                }
-            }
-        }
-    }
+    let processes = crate::process::windows_processes();
+    let running_unknown = processes.is_err();
+    let running_exes: std::collections::HashSet<_> = processes
+        .unwrap_or_default()
+        .into_iter()
+        .map(|p| p.name.to_ascii_lowercase())
+        .collect();
 
     let pf = std::env::var_os("ProgramFiles").map(PathBuf::from);
     let pf86 = std::env::var_os("ProgramFiles(x86)").map(PathBuf::from);
@@ -1426,13 +1805,14 @@ fn audit_browsers_windows() -> Vec<BrowserAuditInfo> {
             })
             .collect();
         let root = appdata.as_ref().map(|a| a.join("Mozilla\\Firefox"));
-        let commands: Vec<String> = if ff_running {
+        let commands: Option<Vec<String>> = if ff_running {
             powershell(r#"$commands=@(Get-CimInstance Win32_Process -Filter "Name='firefox.exe'" | Where-Object { $_.CommandLine -and $_.CommandLine -notmatch '-contentproc' } | ForEach-Object { $_.CommandLine }); ConvertTo-Json -InputObject $commands -Compress"#)
-                .and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default()
+                .and_then(|text| serde_json::from_str::<Vec<String>>(&text).ok())
+                .filter(|lines| !lines.is_empty())
         } else {
-            vec![]
+            Some(vec![])
         };
-        let audit = audit_firefox_files(&pol_paths, root.as_deref(), &commands);
+        let audit = audit_firefox_files(&pol_paths, root.as_deref(), commands.as_deref());
         out.push(BrowserAuditInfo {
             id: "firefox".to_string(),
             name: "Firefox".to_string(),
@@ -1540,6 +1920,73 @@ fn audit_chrome_local_state_readonly() -> (Vec<String>, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn bounded_commands_windows_timeout_reaps_job_without_reader_threads() {
+        let started = std::time::Instant::now();
+        let error = bounded_output(
+            std::process::Command::new("cmd.exe").args(["/D", "/C", "ping -n 30 127.0.0.1 >nul"]),
+            std::time::Duration::from_millis(100),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_commands_capture_both_streams_and_keep_exit_status() {
+        let out = bounded_output(
+            std::process::Command::new("/bin/sh")
+                .args(["-c", "printf stdout; printf stderr >&2; exit 7"]),
+            std::time::Duration::from_secs(1),
+        )
+        .unwrap();
+        assert_eq!(out.status.code(), Some(7));
+        assert_eq!(out.stdout, b"stdout");
+        assert_eq!(out.stderr, b"stderr");
+        let error = bounded_output(
+            std::process::Command::new("/bin/sh").args(["-c", "yes stderr >&2"]),
+            std::time::Duration::from_secs(2),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_commands_reap_timeout_and_do_not_wait_for_inherited_pipes() {
+        use std::time::{Duration, Instant};
+        let started = Instant::now();
+        let error = bounded_output(
+            std::process::Command::new("/bin/sh").args(["-c", "sleep 30"]),
+            Duration::from_millis(80),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let started = Instant::now();
+        let out = bounded_output(
+            std::process::Command::new("/bin/sh").args(["-c", "sleep 30 & printf ready"]),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        assert!(out.status.success());
+        assert_eq!(out.stdout, b"ready");
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_commands_reject_excessive_output_without_deadlock() {
+        let error = bounded_output(
+            std::process::Command::new("/bin/sh").args(["-c", "yes output"]),
+            std::time::Duration::from_secs(2),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    }
 
     #[test]
     fn chromium_policy_evaluator_handles_macos_and_windows_formats() {
@@ -1847,5 +2294,51 @@ mod policy_read_state_tests {
             });
         assert_eq!(audit.state, "unknown");
         assert!(!audit.readable && !audit.hardened && audit.missing.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod native_windows_audit_tests {
+    use super::*;
+    #[test]
+    fn generic_transition_tunnels_are_not_exempt_from_public_ipv6_audit() {
+        assert!(windows_is_tun(53, "Wintun Userspace Tunnel"));
+        assert!(!windows_is_tun(131, "Teredo Tunneling Pseudo-Interface"));
+        assert!(!windows_is_tun(131, "Microsoft 6to4 Adapter"));
+        assert!(!windows_is_tun(6, "Wintun label on a physical interface"));
+        assert!(!windows_is_tun(53, "Unknown Virtual Adapter"));
+    }
+
+    #[test]
+    fn missing_proxy_enable_is_disabled_but_errors_and_invalid_data_are_unknown() {
+        assert_eq!(
+            windows_proxy_state(&PolicyRead::Missing, &PolicyRead::Missing),
+            AuditTriState::Pass
+        );
+        assert_eq!(
+            windows_proxy_state(&PolicyRead::Value("0".into()), &PolicyRead::Missing),
+            AuditTriState::Pass
+        );
+        for read in [
+            PolicyRead::Unknown,
+            PolicyRead::PermissionDenied,
+            PolicyRead::Value("bad".into()),
+        ] {
+            assert_eq!(
+                windows_proxy_state(&read, &PolicyRead::Missing),
+                AuditTriState::Unknown
+            );
+        }
+        assert_eq!(
+            windows_proxy_state(&PolicyRead::Missing, &PolicyRead::Unknown),
+            AuditTriState::Unknown
+        );
+        assert_eq!(
+            windows_proxy_state(
+                &PolicyRead::Missing,
+                &PolicyRead::Value("https://example.invalid/proxy.pac".into())
+            ),
+            AuditTriState::Fail
+        );
     }
 }

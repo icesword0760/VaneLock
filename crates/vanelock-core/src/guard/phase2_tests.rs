@@ -1310,6 +1310,9 @@ fn paused_arming_driver_defaults_to_standard_migrates_prefs_and_keeps_cleanup() 
     assert!(eng.arm_firewall_preview().is_err());
     assert!(eng.emergency_hard_block().is_err());
     assert!(eng.manage_service(true).is_err());
+    assert!(eng.rebind_firewall().is_err());
+    assert_eq!(inner.arm_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(inner.hard_block_calls.load(Ordering::Relaxed), 0);
 
     // Standard lock works cleanly without touching PF, and disarm/cleanup stays available.
     eng.set_target_policy("claude", TargetPolicy::RouteOnly)
@@ -1319,6 +1322,9 @@ fn paused_arming_driver_defaults_to_standard_migrates_prefs_and_keeps_cleanup() 
     assert_eq!(eng.session_state(), SessionState::LockedGreen);
     eng.unlock().unwrap();
     assert_eq!(eng.session_state(), SessionState::Unlocked);
+    assert_eq!(inner.arm_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(inner.hard_block_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(inner.disarm_calls.load(Ordering::Relaxed), 0);
 
     // Stale legacy PF records on disk MUST block locking until explicitly cleared!
     let mut stale_obs = eng.driver.observe();
@@ -1381,6 +1387,147 @@ fn watch_engine() -> GuardEngine {
     only_claude(&mut eng);
     scan(&mut eng, "A");
     eng
+}
+
+#[test]
+fn watch_review_is_not_a_network_reconnection() {
+    let mut eng = watch_engine();
+    eng.lock(false, None).unwrap();
+    let mut replacement = controller();
+    replacement.mihomo_pid = Some(12345);
+    eng.observe_connections(&replacement, &[]);
+    assert_eq!(eng.network_state, NetworkState::Healthy);
+    assert!(eng.watch_recheck_requested());
+}
+
+#[test]
+fn watch_transient_connection_reads_keep_green_but_three_failures_turn_yellow() {
+    let mut eng = watch_engine();
+    eng.lock(false, None).unwrap();
+    let epoch = eng.observation_epoch().unwrap();
+    assert!(!eng.connection_read_failed(&epoch));
+    assert!(!eng.connection_read_failed(&epoch));
+    assert_eq!(eng.snapshot().watch_status, "normal");
+    assert_eq!(eng.session_state, SessionState::LockedGreen);
+    assert!(eng.connection_read_failed(&epoch));
+    assert_eq!(eng.snapshot().watch_status, "unavailable");
+    assert_eq!(
+        eng.snapshot().watch_message.as_deref(),
+        Some("实时连接列表暂不可读，正在重试")
+    );
+}
+
+#[test]
+fn watch_direct_evidence_during_transient_read_failure_is_immediate() {
+    let mut eng = watch_engine();
+    eng.lock(false, None).unwrap();
+    let epoch = eng.observation_epoch().unwrap();
+    eng.connection_read_failed(&epoch);
+    eng.observe_connections(
+        &controller(),
+        &[connection("confirmed", "Claude", "DIRECT")],
+    );
+    assert_eq!(eng.snapshot().watch_status, "direct");
+}
+
+#[test]
+fn watch_old_generation_success_cannot_clear_new_generation_outage() {
+    let mut eng = watch_engine();
+    eng.lock(false, None).unwrap();
+    eng.bump_network_generation();
+    eng.history.unavailable(crate::history::now());
+    assert!(eng.history.failed());
+    eng.observe_connections(
+        &controller(),
+        &[connection("confirmed", "Claude", "DIRECT")],
+    );
+    assert_eq!(eng.snapshot().watch_status, "direct");
+    assert!(eng.history.failed());
+}
+
+#[test]
+fn watch_historical_accepted_warnings_do_not_pin_the_current_light() {
+    let mut eng = watch_engine();
+    eng.lock(false, None).unwrap();
+    eng.session.as_mut().unwrap().force_warn_count = 7;
+    eng.sync_watch_state();
+    assert_eq!(eng.session_state, SessionState::LockedGreen);
+    assert_eq!(eng.session.as_ref().unwrap().force_warn_count, 7);
+}
+
+#[test]
+fn watch_old_network_report_cannot_mint_a_new_observation_epoch() {
+    let mut eng = watch_engine();
+    eng.lock(false, None).unwrap();
+    let previous = eng.watch_poll_token().unwrap();
+    eng.bump_network_generation();
+    assert_ne!(previous, eng.watch_poll_token().unwrap());
+    assert!(eng.observation_epoch().is_none());
+}
+
+#[test]
+fn watch_tun_identity_loss_revokes_green_without_claiming_reconnect() {
+    for (live, network) in [
+        (None, NetworkState::Healthy),
+        (Some(43), NetworkState::Reconnecting),
+    ] {
+        let mut eng = watch_engine();
+        eng.lock(false, None).unwrap();
+        let old = eng.watch_poll_token().unwrap();
+        assert!(!eng.check_report_tun(|_| Some(42)));
+        eng.begin_scan();
+        assert!(eng.check_report_tun(|_| live));
+        assert_eq!(eng.network_state, network);
+        assert_eq!(eng.session_state, SessionState::EvidenceInsufficient);
+        assert!(eng.active_probe.is_none());
+        assert!(eng.observation_epoch().is_none());
+        assert_ne!(eng.watch_poll_token().unwrap(), old);
+        assert!(!eng.check_report_tun(|_| panic!("stale evidence must not be polled")));
+    }
+}
+
+#[test]
+fn watch_monitor_gap_rechecks_without_claiming_network_reconnection() {
+    let mut eng = watch_engine();
+    eng.lock(false, None).unwrap();
+    let old = eng.observation_epoch().unwrap();
+    let scan = eng.begin_scan();
+    assert_eq!(eng.report_tun_identity(), Some(42));
+    eng.resume_after_monitor_gap();
+    assert_eq!(eng.network_state, NetworkState::Healthy);
+    assert_eq!(eng.network_generation, old.network_generation + 1);
+    assert!(eng.report_stale);
+    assert!(eng.report_tun_identity().is_none());
+    assert!(eng.observation_epoch().is_none());
+    assert!(eng.active_probe.is_none());
+    assert!(!eng.connection_read_failed(&old));
+    assert_eq!(scan.network_generation, old.network_generation);
+}
+
+#[test]
+fn watch_regular_recheck_does_not_request_process_rediscovery() {
+    let mut eng = watch_engine();
+    eng.lock(false, None).unwrap();
+    let mut fp = watch_topology("Group", "A");
+    fp.tun_device = None;
+    eng.observe_watch_topology(Some(&fp));
+    assert!(eng.watch_recheck_requested());
+    assert!(!eng.watch_rediscovery_requested());
+    assert_eq!(eng.network_state, NetworkState::Healthy);
+}
+
+#[test]
+fn watch_readable_replacement_does_not_clear_original_outage() {
+    let mut eng = watch_engine();
+    eng.lock(false, None).unwrap();
+    for _ in 0..3 {
+        eng.connection_read_failed(&eng.observation_epoch().unwrap());
+    }
+    assert!(eng.history.failed());
+    let mut replacement = controller();
+    replacement.mihomo_pid = Some(12345);
+    eng.observe_connections(&replacement, &[]);
+    assert!(eng.history.failed());
 }
 
 #[test]
@@ -2044,7 +2191,9 @@ fn watch_failed_live_read_does_not_swallow_scan_direct_evidence() {
     let mut eng = watch_engine();
     eng.lock(false, None).unwrap();
     let ep = eng.begin_scan();
-    eng.connection_read_failed(&eng.observation_epoch().unwrap());
+    for _ in 0..3 {
+        eng.connection_read_failed(&eng.observation_epoch().unwrap());
+    }
     eng.apply_scan_report(
         make_report(
             ep,

@@ -179,7 +179,7 @@ function WatchPreferences({ snap, acceptSnapshot, showToast }: SnapshotActions &
           <strong>异常通知</strong>
           <p className="trow-sub">
             系统权限 {status ? notificationLabels[status.authorization] : "查询中…"}
-            {authorized && (status.banners ? " · 横幅已开启" : " · 横幅关闭")}
+            {authorized && snap.os !== "windows" && (status.banners ? " · 横幅已开启" : " · 横幅关闭")}
           </p>
         </div>
         <button className={snap.notificationsEnabled ? "sw on" : "sw"} role="switch"
@@ -189,7 +189,7 @@ function WatchPreferences({ snap, acceptSnapshot, showToast }: SnapshotActions &
       <div className="watch-notifications">
         <p className="trow-sub">
           {!snap.notificationsEnabled || !authorized
-            ? "关闭通知或未获授权时，菜单栏和本地记录仍会提示异常。"
+            ? `关闭通知或未获授权时，${snap.os === "windows" ? "托盘" : "菜单栏"}和本地记录仍会提示异常。`
             : "专注模式和锁屏设置可能影响通知显示。"}
         </p>
         <div className="drill-actions">
@@ -198,9 +198,12 @@ function WatchPreferences({ snap, acceptSnapshot, showToast }: SnapshotActions &
           )}
           <button className="btn" disabled={working} onClick={() => void perform(async () => {
             if (status?.authorization === "not_determined") await refresh(true);
-            await invoke("test_notification");
-            showToast("已提交测试通知，请检查横幅或通知中心");
-            await refresh();
+            try {
+              await invoke("test_notification");
+              showToast("已提交测试通知，请检查横幅或通知中心");
+            } finally {
+              await refresh();
+            }
           })}>发送测试通知</button>
           <button className="btn" disabled={working} onClick={() => void perform(() => invoke<void>("open_notification_settings"))}>
             打开系统通知设置
@@ -557,8 +560,35 @@ export default function App() {
     }
   }, []);
 
-  const [firewallInfo, setFirewallInfo] = useState<FirewallInfo>();
+  const [firewallInfo, setFirewallInfo] = useState<FirewallInfo & { uninstallIssue?: string | null }>();
   const [updateSnap, setUpdateSnap] = useState<UpdateSnapshot | null>(null);
+  // The Rust gate also knows whether WFP could be queried. Both entry points
+  // stay disabled until it returns an answer for this protection state.
+  const gateKey = updateSnap?.phase === "downloaded" && snap ? JSON.stringify([
+    snap.os, snap.session?.level, snap.firewallArmingSupported, snap.firewallState,
+    snap.firewallSeverity, snap.firewallLabel, snap.staleRecords, snap.serviceMode.state,
+  ]) : null;
+  const [installGate, setInstallGate] = useState<{ key: string; reason: string | null } | null>(null);
+  useEffect(() => {
+    if (!gateKey) {
+      setInstallGate(null);
+      return;
+    }
+    let disposed = false;
+    const read = () => {
+      void invoke<string | null>("update_block_reason").then(reason => {
+        if (!disposed) setInstallGate({ key: gateKey, reason });
+      }).catch(() => {
+        if (!disposed) setInstallGate({ key: gateKey, reason: "无法核验安装条件，请重新打开窗口再试。" });
+      });
+    };
+    read();
+    window.addEventListener("focus", read);
+    return () => {
+      disposed = true;
+      window.removeEventListener("focus", read);
+    };
+  }, [gateKey]);
   const [busy, setBusy] = useState("");
   const [results, setResults] = useState<Record<string, DrillResult>>({});
   const [diagnosis, setDiagnosis] = useState<ConnectivityDiagnosis | null>(null);
@@ -1100,7 +1130,7 @@ export default function App() {
       acceptSnapshot(updated);
       showToast(install
         ? updated.serviceMode.state === "running" ? "服务模式已就绪" : updated.serviceMode.detail ?? "服务模式尚未就绪，请查看状态"
-        : "已卸载服务模式，恢复按需授权（默认）");
+        : watchOnly ? "已卸载旧版后台服务" : "已卸载服务模式，恢复按需授权（默认）");
     } catch (e) {
       showToast(`服务模式操作失败：${String(e)}`);
     } finally {
@@ -1473,9 +1503,10 @@ export default function App() {
   const service = snap.serviceMode;
   const serviceRunning = service.state === "running";
   const serviceInstalled = service.state !== "not_installed";
+  const uninstallIssue = serviceInstalled && snap.os === "windows" ? firewallInfo?.uninstallIssue : null;
   const serviceUnavailable = serviceInstalled && !serviceRunning;
   const rescueNotice = serviceUnavailable
-    ? "服务当前不可用。本次撤防会单独请求管理员授权，成功后可在设置中修复或卸载服务。"
+    ? "旧版服务当前不可用。本次清理会单独请求管理员授权，成功后可在设置中卸载旧版服务。"
     : null;
   const serviceTone: LampTone = !snap.firewallArmingSupported
     ? serviceInstalled
@@ -1489,15 +1520,15 @@ export default function App() {
   const serviceLabel = !snap.firewallArmingSupported
     ? serviceInstalled
       ? "旧版服务待卸载"
-      : "已暂停（仅监测）"
+      : "仅监测不断网"
     : serviceRunning
       ? `服务模式运行中${service.serviceVersion ? ` · v${service.serviceVersion.replace(/^v/, "")}` : ""}`
       : service.state === "version_mismatch" ? "服务需更新"
       : service.state === "offline" ? "服务未运行" : "按需授权（默认）";
   const authorizationDetail = !snap.firewallArmingSupported
     ? serviceInstalled
-      ? "检测到旧版后台服务；macOS 已暂停 PF 防裸连，无需更新服务，清除残留记录后直接卸载即可。"
-      : "macOS 仅记录提醒，不断开连接，无需后台服务。"
+      ? "当前仅监测不断网。检测到旧版后台服务，请先核验并清理残留规则，再卸载服务。"
+      : "仅监测不断网，只记录和提醒，无需后台服务。"
     : serviceRunning
       ? "服务模式 · 每 15 秒实时核验内核"
       : serviceInstalled
@@ -1507,7 +1538,9 @@ export default function App() {
           : "按需授权：锁定与解锁时请求管理员授权；后台持续监测 TUN 网卡身份，不重复读取内核规则。";
   const serviceCardDetail = !snap.firewallArmingSupported
     ? serviceInstalled
-      ? "检测到旧版后台服务。macOS 已暂停 PF 防裸连，无需更新服务；清除残留记录后直接卸载即可。"
+      ? snap.os === "windows"
+        ? "请用下方按钮清理、卸载旧版服务。如果清理失败，请在安装目录用管理员 PowerShell 运行 .\\VaneLock.exe --clear-firewall，再回来卸载。"
+        : "当前仅监测不断网。检测到旧版后台服务，请先核验并清理残留规则，再卸载服务。"
       : null
     : service.detail;
   const openServiceSettings = () => {
@@ -1655,13 +1688,20 @@ export default function App() {
   const reportOutdated = snap.reportStale || snap.reportExpired;
 
   const primaryTargetNode = (() => {
-    if (!report) return null;
-    for (const t of activeTargets) {
-      const obs = report.observations[t.id];
-      const leaf = obs?.proxyChain[obs.proxyChain.length - 1];
+    const targetPriority = (target: WatchTarget) => {
+      const obs = report?.observations[target.id];
+      return driftIds.has(target.id) || snap.degradedTargets.includes(target.id) || snap.degradedTargets.includes(target.name)
+        || snap.confirmingTargets.includes(target.id)
+        || obs?.reachable === false || obs?.directDetected || obs?.probeChainMismatch
+        || report?.perTargetChecks[target.id]?.some(check => check.status === "fail") ? 0 : 1;
+    };
+    for (const target of [...activeTargets].sort((left, right) => targetPriority(left) - targetPriority(right))) {
+      const obs = report?.observations[target.id];
+      const leaf = obs?.proxyChain[0];
       if (leaf) return leaf;
-      const baseLeaf = snap.session?.baselines[t.id]?.proxyChain.slice(-1)[0];
+      const baseLeaf = snap.session?.baselines[target.id]?.proxyChain[0];
       if (baseLeaf) return baseLeaf;
+      if (targetPriority(target) === 0) return null;
     }
     return null;
   })();
@@ -1676,7 +1716,7 @@ export default function App() {
     });
 
   const showBlameCard =
-    !isScanning &&
+    diagnosis || diagnosing || (!isScanning &&
     (hardBlocked ||
       snap.rebindRequired ||
       serviceUnavailable ||
@@ -1686,14 +1726,24 @@ export default function App() {
         snap.networkState !== "reconnecting" &&
         (!report || !report.clashUp || !report.tunVerified || allTargetsUnreachable)) ||
       (!!report && !report.clashUp) ||
-      (isLocked && allTargetsUnreachable && snap.sessionState !== "locked_green" && snap.sessionState !== "locked_with_warnings"));
+      (isLocked && allTargetsUnreachable && snap.sessionState !== "locked_green" && snap.sessionState !== "locked_with_warnings")));
 
   const quickBlame = (() => {
+    if (diagnosing && !diagnosis) {
+      return {
+        isFault: false,
+        badgeText: "排查中",
+        headline: "正在检查 4 段链路",
+        subline: "仅检查本机状态和 Clash 代理链路，不会更改网络设置。",
+        hint: "",
+        strips: [],
+      };
+    }
     if (diagnosis) {
       const segFw = diagnosis.segments.find((s) => s.id === "firewall");
       const segClash = diagnosis.segments.find((s) => s.id === "clash");
       const segTarget = diagnosis.segments.find((s) => s.id === "target");
-      const verdict = diagnosis.firewallVerdict ?? (diagnosis.firewallBlocking ? "blocking" : "clear");
+      const verdict = diagnosis.firewallVerdict ?? "unknown";
       const isFault = verdict !== "clear";
       return {
         isFault,
@@ -1707,9 +1757,9 @@ export default function App() {
         subline: diagnosis.subline,
         hint: diagnosis.actionHint,
         strips: [
-          { shortTitle: segFw?.shortTitle ?? "防火墙", badge: segFw?.badge ?? "已核验", tone: segFw?.tone ?? "ok", detail: segFw?.detail ?? "" },
-          { shortTitle: segClash?.shortTitle ?? "Clash 网卡", badge: segClash?.badge ?? "正常", tone: segClash?.tone ?? "ok", detail: segClash?.detail ?? "" },
-          { shortTitle: segTarget?.shortTitle ?? "目标节点", badge: segTarget?.badge ?? "异常", tone: segTarget?.tone ?? "err", detail: segTarget?.detail ?? "" },
+          { shortTitle: segFw?.shortTitle ?? "防火墙", badge: segFw?.badge ?? "未能确认", tone: segFw?.tone ?? "warn", detail: segFw?.detail ?? "" },
+          { shortTitle: segClash?.shortTitle ?? "Clash 网卡", badge: segClash?.badge ?? "未能确认", tone: segClash?.tone ?? "warn", detail: segClash?.detail ?? "" },
+          { shortTitle: segTarget?.shortTitle ?? "目标节点", badge: segTarget?.badge ?? "未能确认", tone: segTarget?.tone ?? "warn", detail: segTarget?.detail ?? "" },
         ],
       };
     }
@@ -1812,7 +1862,7 @@ export default function App() {
         snap.firewallState === "disabled" || snap.firewallState === "read_only_preview"
           ? "系统防裸连防火墙未开启，当前无法访问通常是因为代理节点超时或宽带波动。"
           : "底层防火墙已核验正常放行 Clash 虚拟网卡（仅拦绕过 Clash 的裸连），但经由代理节点探测未拿到响应。",
-      hint: "无需急着卸载 VaneLock；点下方「4 段断网排查」可 2 秒确认是不是单节点挂了。",
+      hint: "点击「4 段断网排查」，检查是当前节点还是整条代理链路出了问题。",
       strips: [
         { shortTitle: "防火墙", badge: snap.firewallState === "disabled" || snap.firewallState === "read_only_preview" ? "未开启" : fwOk ? "未拦截 Clash" : "待核验", tone: fwOk ? "ok" : "warn", detail: snap.firewallDetail },
         { shortTitle: "Clash 网卡", badge: report?.tunDevice ? `${report.tunDevice} 正常` : "正常", tone: "ok", detail: "Clash 在线且 TUN 已接管" },
@@ -1832,14 +1882,11 @@ export default function App() {
     updateSnap && updateSnap.totalBytes > 0
       ? Math.min(100, Math.round((updateSnap.downloadedBytes / updateSnap.totalBytes) * 100))
       : 0;
-  const updateNeedsCleanup = (watchOnly ? hasResidualFirewall : snap.firewallState !== "disabled") || !!snap.staleRecords;
-  const updateBlockedByFirewallOnly = !isLocked && updateNeedsCleanup;
-  const updateBlockedByLock = (!watchOnly && isLocked) || updateNeedsCleanup || !!busy;
-  const updateBlockReason = !watchOnly && isLocked
-    ? "当前正处于锁定中，请先点右上角「解锁」后再安装重启。"
-    : updateNeedsCleanup
-      ? watchOnly && isLocked ? "请先停止监测，清除旧版残留规则后再安装更新。" : "请先关闭防火墙并清除残留规则，再安装更新。"
-      : watchOnly && isLocked ? "更新期间会短暂暂停监测，重启后继续使用当前基准。" : null;
+  const installError = installGate?.key === gateKey ? installGate.reason : "正在核验安装条件…";
+  const updateBlockedByFirewallOnly = !isLocked && (hasResidualFirewall || !!snap.staleRecords);
+  const updateBlockedByLock = installError !== null || !!busy;
+  const updateBlockReason = installError ?? (watchOnly && isLocked
+    ? "更新期间会短暂暂停监测，重启后继续使用当前基准。" : null);
 
   return (
     <div
@@ -1870,7 +1917,7 @@ export default function App() {
                 className={`update-chip ${
                   updateSnap.phase === "error"
                     ? "is-error"
-                    : updateSnap.phase === "downloaded"
+                    : updateSnap.phase === "downloaded" && !installError
                       ? "is-ready"
                       : ""
                 }`}
@@ -1889,7 +1936,7 @@ export default function App() {
                   {updateSnap.phase === "downloading"
                     ? `${updatePct}%`
                     : updateSnap.phase === "downloaded"
-                      ? "可安装"
+                      ? installError ? "已下载" : "可安装"
                       : updateSnap.phase === "installing"
                         ? "安装中"
                         : updateSnap.phase === "error"
@@ -1985,7 +2032,7 @@ export default function App() {
                           setModal({ type: "clear", drill: false });
                         }}
                       >
-                        关闭防火墙
+                        {watchOnly ? "清理旧版规则" : "关闭防火墙"}
                       </button>
                     )}
                     {updateSnap.phase === "downloaded" && (
@@ -2257,6 +2304,11 @@ export default function App() {
 
                 <div className="blame-title">{quickBlame.headline}</div>
                 <div className="blame-sub">{quickBlame.subline}</div>
+                {diagnosis && (
+                  <div className="blame-sub">
+                    本次排查目标：{diagnosis.targetName ?? "Clash 默认出口"} · 实际出口节点：{diagnosis.targetNode ?? "未能确认"}
+                  </div>
+                )}
 
                 <div className="blame-strip">
                   {quickBlame.strips.map((seg, i) => (
@@ -2305,7 +2357,7 @@ export default function App() {
                 {diagOpen && (
                   <div className="blame-diag-panel">
                     <div className="blame-diag-head">
-                      <span>4 段链路实测（仅走本地与 Clash 内部测速，0 直连泄露）</span>
+                      <span>4 段链路排查（仅检查本机状态与 Clash 代理链路）</span>
                       <button className="blame-diag-toggle" onClick={() => setDiagOpen(false)}>
                         收起
                       </button>
@@ -2436,6 +2488,10 @@ export default function App() {
                 <Icon name="clipboard" size={13} />
                 <span>查看检测明细{totalIssues > 0 ? ` (${totalIssues})` : ""}</span>
                 <Icon name="arrowRight" size={12} />
+              </button>
+              <button className="btn-link" disabled={diagnosing} onClick={() => void handleDiagnoseConnectivity()}>
+                <Icon name="search" size={13} />
+                <span>{diagnosing ? "排查 4 段链路中…" : "4 段断网排查"}</span>
               </button>
             </div>
           </div>
@@ -2837,7 +2893,7 @@ export default function App() {
                   <div>
                     <strong>旧版防裸连残留待清理</strong>
                     <div className="trow-sub" style={{ marginTop: 2 }}>
-                      检测到旧版 PF 保护记录或旧版后台服务，清理并卸载后本提示会自动消失。
+                      检测到旧版防火墙记录或后台服务，清理并卸载后本提示会自动消失。
                     </div>
                   </div>
                   <span className={`phase-pill sp-${fwTone}`}><Lamp tone={fwTone} size={8} /> {fwLabel}</span>
@@ -3121,10 +3177,10 @@ export default function App() {
                     </>
                   ) : (
                     <p className="trow-sub">
-                      macOS 持续监测仅记录提醒，不会断开连接，无需 PF 防火墙或后台服务。清完旧版残留后，本节会自动隐藏。
+                      持续监测仅记录和提醒，不会断开连接，无需防火墙规则或后台服务。清完旧版残留后，本节会自动隐藏。
                     </p>
                   )}
-                  {serviceCardDetail && <p className={`service-mode-detail sp-${serviceTone}`}>{serviceCardDetail}</p>}
+                  {serviceCardDetail && <p className={`service-mode-detail sp-${serviceTone}`}>{uninstallIssue ?? serviceCardDetail}</p>}
                   <div className="drill-actions">
                     {snap.firewallArmingSupported && service.state !== "running" && <button className="btn" disabled={!!busy || isLocked} onClick={() => void handleManageService(true)}>
                       {busy === "install_service" ? "正在处理…" : service.state === "version_mismatch" ? "更新服务模式" : service.state === "offline" ? "修复 / 重装服务" : "安装服务模式"}
@@ -3135,10 +3191,10 @@ export default function App() {
                         disabled={!!busy || isLocked}
                         onClick={() => setModal({ type: "clear", drill: false })}
                       >
-                        {serviceInstalled ? "第 1 步：清除旧版残留记录" : "清除旧版残留记录"}
+                        {serviceInstalled && !uninstallIssue ? "第 1 步：清除旧版残留记录" : "清除旧版残留记录"}
                       </button>
                     )}
-                    {serviceInstalled && (
+                    {serviceInstalled && !uninstallIssue && (
                       <button
                         className="btn"
                         disabled={!!busy || isLocked || hasResidualFirewall || !!snap.staleRecords}
@@ -3154,7 +3210,7 @@ export default function App() {
                   </div>
                   {isLocked ? (
                     <p className="trow-sub">{watchOnly ? "清理旧版残留前，请先停止监测。" : "锁定期间不可变更服务模式，请先解锁。"}{effectiveLevel === "hardcore" && rescueNotice}</p>
-                  ) : serviceInstalled && (hasResidualFirewall || !!snap.staleRecords) ? (
+                  ) : uninstallIssue ? null : serviceInstalled && (hasResidualFirewall || !!snap.staleRecords) ? (
                     <p className="trow-sub">
                       {snap.firewallArmingSupported
                         ? "仍有防裸连保护或残留规则，请先关闭保护并清除规则，再卸载服务模式。可先更新或修复服务。"
@@ -3362,7 +3418,7 @@ export default function App() {
                     disabled={!!busy}
                     onClick={() => setModal({ type: "clear", drill: false })}
                   >
-                    关闭防火墙
+                    {watchOnly ? "清理旧版规则" : "关闭防火墙"}
                   </button>
                 )}
 
@@ -3643,7 +3699,7 @@ export default function App() {
                 <div className="modal-title modal-title-red">清除旧版防火墙残留？</div>
                 <div className="modal-body">
                   {rescueNotice && <p>{rescueNotice}</p>}
-                  清理旧版 PF 规则和保护记录可能需要管理员授权。不会改动 Clash 配置或删除监测记录。清理后请复核网络连接。
+                  清理旧版防火墙规则和保护记录可能需要管理员授权。不会改动 Clash 配置或删除监测记录。清理后请复核网络连接。
                   {isLocked && <p>请先停止监测，再清理旧版残留。</p>}
                 </div>
                 <div className="modal-actions">
@@ -3680,7 +3736,7 @@ export default function App() {
                   <span>本地排查与恢复步骤（无需联网）</span>
                 </div>
                 <div className="modal-body">
-                  1. <strong>恢复原出口监控</strong>：打开 Clash Verge，确认虚拟网卡（TUN）已开启且策略组切回原节点，再回到 VaneLock 重检。若提示网卡变化，请先重新绑定。
+                  1. <strong>恢复原出口监测</strong>　打开 Clash Verge，确认虚拟网卡（TUN）已开启且策略组切回原节点，再回到 VaneLock 重检。
                   <br />
                   2. <strong>恢复联网</strong>　如果应用内撤防失败，请使用离线命令。
                   {rescue}

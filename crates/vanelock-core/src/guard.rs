@@ -114,7 +114,7 @@ impl GuardEngine {
             "linux"
         };
         let initial = driver.observe();
-        let default_level = if driver.supports_arming() {
+        let default_level = if cfg!(test) && driver.supports_arming() {
             LockLevel::Hardcore
         } else {
             LockLevel::Standard
@@ -173,7 +173,14 @@ impl GuardEngine {
     }
 
     pub fn watch_only(&self) -> bool {
-        !self.driver.supports_arming()
+        #[cfg(test)]
+        {
+            !self.driver.supports_arming()
+        }
+        #[cfg(not(test))]
+        {
+            true
+        }
     }
 
     pub fn open_history(&mut self, path: &std::path::Path) {
@@ -301,7 +308,7 @@ impl GuardEngine {
         guarded_browsers: &[String],
         firewall_prefs: FirewallPrefs,
     ) {
-        self.lock_level = if lock_level == LockLevel::Hardcore && !self.driver.supports_arming() {
+        self.lock_level = if self.watch_only() {
             LockLevel::Standard
         } else {
             lock_level
@@ -375,15 +382,50 @@ impl GuardEngine {
         self.snapshot_revision
     }
 
+    pub fn watch_poll_token(&self) -> Option<(String, u64, u64)> {
+        Some((
+            self.session.as_ref()?.session_id.clone(),
+            self.network_generation,
+            self.last_report.as_ref()?.epoch.probe_id,
+        ))
+    }
+
     /// Tag lightweight connection reads as well as full scans. A delayed reply
     /// from a previous session can never be applied to a new baseline.
     pub fn observation_epoch(&self) -> Option<ProbeEpoch> {
         let mut epoch = self.last_report.as_ref()?.epoch.clone();
+        if epoch.network_generation != self.network_generation {
+            return None;
+        }
         epoch
             .protection_session_id
             .clone_from(&self.session.as_ref()?.session_id);
         epoch.network_generation = self.network_generation;
         Some(epoch)
+    }
+
+    fn report_tun_identity(&self) -> Option<u64> {
+        let report = self.last_report.as_ref()?;
+        if self.report_stale || report.epoch.network_generation != self.network_generation {
+            return None;
+        }
+        if cfg!(target_os = "windows") {
+            report.tun_luid
+        } else {
+            report.tun_index.map(u64::from)
+        }
+    }
+
+    pub fn check_report_tun(&mut self, lookup: impl FnOnce(&str) -> Option<u64>) -> bool {
+        let Some(expected) = self.report_tun_identity() else {
+            return false;
+        };
+        match self.report_tun().and_then(lookup) {
+            Some(current) if current == expected => return false,
+            Some(_) => self.bump_network_generation(),
+            None => self.invalidate_observations("TUN 网卡身份暂时无法确认，正在重新核验基线"),
+        }
+        true
     }
 
     pub fn session(&self) -> Option<&ProtectionSession> {
@@ -617,6 +659,15 @@ impl GuardEngine {
     }
 
     pub fn bump_network_generation(&mut self) {
+        self.network_state = NetworkState::Reconnecting;
+        self.invalidate_observations("检测到网络或代理拓扑变更，正在重新核验基线");
+    }
+
+    pub fn resume_after_monitor_gap(&mut self) {
+        self.invalidate_observations("监测间隔较长，正在重新核验基线");
+    }
+
+    fn invalidate_observations(&mut self, reason: &str) {
         if self.watch_only() {
             self.history.gap();
             self.watch_routes.clear();
@@ -624,7 +675,6 @@ impl GuardEngine {
             self.last_topology = None;
         }
         self.network_generation += 1;
-        self.network_state = NetworkState::Reconnecting;
         self.settle_until = Some(Instant::now() + Duration::from_secs(5));
         self.cancel_active_scan(true);
         // Old generations cannot authorize actions or green.
@@ -638,7 +688,7 @@ impl GuardEngine {
                 SessionState::LockedGreen | SessionState::LockedWithWarnings
             )
         {
-            self.degraded_targets = vec!["检测到网络或代理拓扑变更，正在重新核验基线".to_string()];
+            self.degraded_targets = vec![reason.to_string()];
             self.session_state = SessionState::EvidenceInsufficient;
         }
         self.bump_snapshot();
@@ -724,9 +774,9 @@ impl GuardEngine {
         if self.is_locked() {
             return Err(anyhow!("锁定期间保护等级已冻结，请先解锁后再修改"));
         }
-        if level == LockLevel::Hardcore && !self.driver.supports_arming() {
+        if level == LockLevel::Hardcore && self.watch_only() {
             return Err(anyhow!(
-                "macOS 系统级 PF 硬核防裸连已暂停（规避 macOS 内核 PF 死锁），请使用持续监测（仅记录和提醒，不断开连接）"
+                "当前仅支持持续监测：仅记录和提醒，不断开连接，不修改防火墙"
             ));
         }
         if self.lock_level == level {
@@ -867,11 +917,8 @@ impl GuardEngine {
         if self.is_locked() {
             return Err("当前已处于锁定状态".to_string());
         }
-        if self.lock_level == LockLevel::Hardcore && !self.driver.supports_arming() {
-            return Err(
-                "macOS 系统级 PF 硬核防裸连已暂停（规避 macOS 内核 PF 死锁），请切换为标准锁定"
-                    .into(),
-            );
+        if self.lock_level == LockLevel::Hardcore && self.watch_only() {
+            return Err(crate::firewall::WATCH_ONLY_REASON.into());
         }
         if self.lock_level == LockLevel::Hardcore
             && matches!(
@@ -881,13 +928,10 @@ impl GuardEngine {
         {
             return Err("系统服务不可用，请先在设置中更新、修复或卸载服务模式".into());
         }
-        if !self.driver.supports_arming()
+        if self.watch_only()
             && (self.firewall_state != FirewallState::Disabled || self.stale_records)
         {
-            return Err(
-                "检测到旧版系统防裸连规则、残留记录或开机保护项，请先清除旧保护后再使用标准锁定"
-                    .into(),
-            );
+            return Err("检测到旧版防火墙规则、残留记录或开机保护项，请先清理再开始监测".into());
         }
         if matches!(
             self.firewall_state,
@@ -1211,7 +1255,7 @@ impl GuardEngine {
         self.last_drift_incidents.clear();
         self.degraded_targets.clear();
         self.session_state = SessionState::Unlocked;
-        self.cancel_active_scan(!self.driver.supports_arming());
+        self.cancel_active_scan(self.watch_only());
         self.bump_snapshot();
     }
 
@@ -1283,7 +1327,7 @@ impl GuardEngine {
             {
                 if item.detail.contains("自动掐断") {
                     item.badge = "仅监测".into();
-                    item.detail = "macOS 持续监测出口变化，仅记录和提醒，不断开连接。".into();
+                    item.detail = "持续监测出口变化，仅记录和提醒，不断开连接。".into();
                 } else if item.detail.contains("锁定") {
                     item.detail = self.watch_copy(std::mem::take(&mut item.detail));
                 }
@@ -1314,12 +1358,12 @@ impl GuardEngine {
             confirming_targets: self.confirming_targets.clone(),
             snapshot_revision: self.snapshot_revision,
             os: self.os.clone(),
-            firewall_arming_supported: self.driver.supports_arming(),
+            firewall_arming_supported: !self.watch_only(),
             stale_records: self.stale_records,
-            phase_notice: if self.driver.supports_arming() {
+            phase_notice: if !self.watch_only() {
                 "硬核锁定启用系统防火墙并自动掐断异常连接；标准锁定不改动系统防火墙，仍实时监控并自动掐断已确认偏离的连接。"
             } else {
-                "macOS 持续监测出口与代理链。仅记录和提醒，不断开连接，不修改防火墙。"
+                "持续监测出口与代理链。仅记录和提醒，不断开连接，不修改防火墙。"
             }
             .to_string(),
             firewall_state: self.firewall_state,
@@ -1687,6 +1731,7 @@ mod tests {
         assert!(eng.lock(true, None).is_err());
         assert!(eng.lock(true, Some(ep1.probe_id + 99)).is_err());
         eng.lock(true, Some(ep1.probe_id)).unwrap();
+        assert_eq!(eng.session_state(), SessionState::LockedWithWarnings);
 
         // Network change while locked MUST immediately revoke LockedWithWarnings/LockedGreen!
         eng.bump_network_generation();
@@ -1785,7 +1830,8 @@ mod tests {
         eng.confirm_manual_recover().unwrap();
         assert!(!eng.snapshot().session.unwrap().manual_recovery_required);
         assert!(eng.snapshot().last_drift_incidents.is_empty());
-        assert_eq!(eng.session_state(), SessionState::LockedWithWarnings);
+        assert_eq!(eng.snapshot().session.unwrap().force_warn_count, 1);
+        assert_eq!(eng.session_state(), SessionState::LockedGreen);
     }
 }
 

@@ -8,11 +8,11 @@ use std::{
     path::Path,
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
+        mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError},
         Arc, Mutex,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// A missing meta value leaves the session unchanged. A missing row value deletes that ID.
@@ -58,8 +58,15 @@ impl Batch {
 
 #[derive(Default)]
 struct Pending {
-    batch: Mutex<Batch>,
+    state: Mutex<PendingState>,
     failed: AtomicBool,
+    completed: Mutex<Option<std::result::Result<(), String>>>,
+}
+
+#[derive(Default)]
+struct PendingState {
+    batch: Batch,
+    stopping: bool,
 }
 
 enum Signal {
@@ -71,7 +78,7 @@ enum Signal {
 pub struct Store {
     pending: Arc<Pending>,
     signal: SyncSender<Signal>,
-    worker: Arc<thread::JoinHandle<()>>,
+    worker: Arc<Mutex<Option<thread::JoinHandle<()>>>>,
 }
 
 impl Store {
@@ -87,7 +94,7 @@ impl Store {
             Self {
                 pending,
                 signal,
-                worker: Arc::new(worker),
+                worker: Arc::new(Mutex::new(Some(worker))),
             },
             initial,
         ))
@@ -95,23 +102,89 @@ impl Store {
 
     /// The only lock here protects the in-memory changes, never a database operation.
     pub fn submit(&self, batch: Batch) {
-        self.pending.batch.lock().unwrap().merge(batch);
+        let mut state = self.pending.state.lock().unwrap();
+        if state.stopping {
+            return;
+        }
+        state.batch.merge(batch);
         // A full channel means a wakeup is already queued to drain these changes.
         let _ = self.signal.try_send(Signal::Write);
     }
 
     pub fn failed(&self) -> bool {
-        self.worker.is_finished() || self.pending.failed.load(Ordering::Acquire)
+        self.pending.failed.load(Ordering::Acquire)
+            || (self
+                .worker
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|worker| worker.is_finished())
+                && self.pending.completed.lock().unwrap().is_none())
     }
 
     /// Wait for all preceding submissions to commit. Call outside the guard lock.
     pub fn flush(&self) -> Result<()> {
+        self.flush_timeout(Duration::from_secs(5))
+    }
+
+    fn flush_timeout(&self, timeout: Duration) -> Result<()> {
+        let deadline = Instant::now() + timeout;
+        if self.pending.state.lock().unwrap().stopping {
+            return self.wait_for_shutdown(deadline);
+        }
         let (reply, answer) = mpsc::channel();
-        self.signal
-            .send(Signal::Flush(reply))
-            .map_err(|_| anyhow!("监测记录写入线程已退出"))?;
-        ensure!(answer.recv().unwrap_or(false), "本地监测记录保存失败");
+        let mut signal = Signal::Flush(reply);
+        loop {
+            match self.signal.try_send(signal) {
+                Ok(()) => break,
+                Err(TrySendError::Full(value)) => signal = value,
+                Err(TrySendError::Disconnected(_)) => {
+                    return Err(anyhow!("监测记录写入线程已退出"));
+                }
+            }
+            ensure!(Instant::now() < deadline, "本地监测记录保存超时");
+            thread::sleep(Duration::from_millis(1));
+        }
+        ensure!(
+            answer
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap_or(false),
+            "本地监测记录保存失败或超时"
+        );
         Ok(())
+    }
+
+    pub fn shutdown(&self, timeout: Duration) -> Result<()> {
+        let deadline = Instant::now() + timeout;
+        self.pending.state.lock().unwrap().stopping = true;
+        let _ = self.signal.try_send(Signal::Write);
+        self.wait_for_shutdown(deadline)
+    }
+
+    fn wait_for_shutdown(&self, deadline: Instant) -> Result<()> {
+        loop {
+            let mut worker = self.worker.lock().unwrap();
+            if worker.as_ref().is_none_or(|worker| worker.is_finished()) {
+                if let Some(worker) = worker.take() {
+                    if worker.join().is_err() {
+                        self.pending.failed.store(true, Ordering::Release);
+                        *self.pending.completed.lock().unwrap() =
+                            Some(Err("监测记录写入线程异常退出".into()));
+                    }
+                }
+                return self
+                    .pending
+                    .completed
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .unwrap_or_else(|| Err("监测记录写入线程未完成保存".into()))
+                    .map_err(|message| anyhow!(message));
+            }
+            drop(worker);
+            ensure!(Instant::now() < deadline, "本地监测记录关闭超时");
+            thread::sleep(Duration::from_millis(1));
+        }
     }
 }
 
@@ -128,7 +201,10 @@ fn write_loop(mut db: Connection, rx: Receiver<Signal>, pending: Arc<Pending>) {
         } else {
             rx.recv().ok()
         };
-        let changes = std::mem::take(&mut *pending.batch.lock().unwrap());
+        let (changes, stopping) = {
+            let mut state = pending.state.lock().unwrap();
+            (std::mem::take(&mut state.batch), state.stopping)
+        };
         // Failed writes are older than every pending operation, including deletions.
         dirty.merge(changes);
         retry = dirty.write(&mut db).is_err();
@@ -136,12 +212,22 @@ fn write_loop(mut db: Connection, rx: Receiver<Signal>, pending: Arc<Pending>) {
         if !retry {
             dirty = Batch::default();
         }
+        let disconnected = signal.is_none();
         match signal {
             Some(Signal::Flush(reply)) => {
                 let _ = reply.send(!retry);
             }
             Some(Signal::Write) => {}
-            None => break,
+            None => {}
+        }
+        if stopping || disconnected {
+            drop(db);
+            *pending.completed.lock().unwrap() = Some(if retry {
+                Err("本地监测记录保存失败".into())
+            } else {
+                Ok(())
+            });
+            break;
         }
     }
 }
@@ -233,7 +319,9 @@ mod tests {
 
     impl Drop for Db {
         fn drop(&mut self) {
-            let _ = fs::remove_dir_all(self.0.parent().unwrap());
+            if let Some(directory) = self.0.parent() {
+                let _ = fs::remove_dir_all(directory);
+            }
         }
     }
 
@@ -245,6 +333,113 @@ mod tests {
                 .map(|(id, v)| (id.to_string(), v.map(|n| vec![n])))
                 .collect(),
         }
+    }
+
+    #[test]
+    fn shutdown_drains_closes_and_rejects_later_submissions() {
+        let db = Db::new();
+        let (writer, _) = Store::open(&db.0).unwrap();
+        writer.submit(changes(Some(7), &[("saved", Some(7))]));
+        writer.shutdown(Duration::from_secs(2)).unwrap();
+        writer.submit(changes(Some(8), &[("late", Some(8))]));
+        writer.shutdown(Duration::from_secs(2)).unwrap();
+        assert!(writer.worker.lock().unwrap().is_none());
+        let (reader, state) = Store::open(&db.0).unwrap();
+        assert_eq!(state.meta, Some(vec![7]));
+        assert_eq!(state.rows, changes(None, &[("saved", Some(7))]).rows);
+        reader.shutdown(Duration::from_secs(2)).unwrap();
+    }
+
+    #[test]
+    fn shutdown_timeout_is_bounded_and_can_be_retried() {
+        let db = Db::new();
+        let (writer, _) = Store::open(&db.0).unwrap();
+        let control = Connection::open(&db.0).unwrap();
+        control.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        writer.submit(changes(Some(1), &[]));
+        let start = std::time::Instant::now();
+        assert!(writer.shutdown(Duration::from_millis(20)).is_err());
+        assert!(start.elapsed() < Duration::from_millis(250));
+        control.execute_batch("ROLLBACK").unwrap();
+        writer.shutdown(Duration::from_secs(2)).unwrap();
+    }
+
+    #[test]
+    fn concurrent_shutdown_callers_join_once_and_keep_saved_data() {
+        let db = Db::new();
+        let (writer, _) = Store::open(&db.0).unwrap();
+        writer.submit(changes(Some(3), &[]));
+        let tasks: Vec<_> = (0..8)
+            .map(|_| {
+                let writer = writer.clone();
+                thread::spawn(move || writer.shutdown(Duration::from_secs(2)))
+            })
+            .collect();
+        for task in tasks {
+            task.join().unwrap().unwrap();
+        }
+        assert!(writer.worker.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn flush_has_one_deadline_even_when_sqlite_is_busy() {
+        let db = Db::new();
+        let (writer, _) = Store::open(&db.0).unwrap();
+        let control = Connection::open(&db.0).unwrap();
+        control.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        writer.submit(changes(Some(4), &[]));
+        let start = Instant::now();
+        assert!(writer.flush_timeout(Duration::from_millis(20)).is_err());
+        assert!(start.elapsed() < Duration::from_millis(250));
+        control.execute_batch("ROLLBACK").unwrap();
+        writer.shutdown(Duration::from_secs(2)).unwrap();
+    }
+
+    #[test]
+    fn flush_deadline_includes_waiting_for_a_full_signal_queue() {
+        let (signal, receiver) = mpsc::sync_channel(1);
+        assert!(signal.try_send(Signal::Write).is_ok());
+        let (release, gate) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let _ = gate.recv();
+            drop(receiver);
+        });
+        let writer = Store {
+            pending: Arc::new(Pending::default()),
+            signal,
+            worker: Arc::new(Mutex::new(Some(worker))),
+        };
+        let start = Instant::now();
+        assert!(writer.flush_timeout(Duration::from_millis(20)).is_err());
+        assert!(start.elapsed() < Duration::from_millis(250));
+        release.send(()).unwrap();
+        writer
+            .worker
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn shutdown_reports_save_failure_and_still_closes_and_joins() {
+        let db = Db::new();
+        let (writer, _) = Store::open(&db.0).unwrap();
+        let control = Connection::open(&db.0).unwrap();
+        control
+            .execute_batch(
+                "CREATE TRIGGER reject BEFORE INSERT ON events
+             BEGIN SELECT RAISE(ABORT, 'test'); END;",
+            )
+            .unwrap();
+        writer.submit(changes(Some(6), &[("rejected", Some(6))]));
+        assert!(writer.shutdown(Duration::from_secs(2)).is_err());
+        assert!(writer.failed());
+        assert!(writer.worker.lock().unwrap().is_none());
+        assert!(writer.shutdown(Duration::from_secs(2)).is_err());
+        assert!(writer.flush().is_err());
     }
 
     #[test]

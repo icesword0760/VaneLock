@@ -2,6 +2,9 @@ use crate::models::{FirewallPrefs, FirewallState};
 use anyhow::{ensure, Result};
 use std::{net::Ipv4Addr, sync::Arc};
 
+pub(crate) const WATCH_ONLY_REASON: &str =
+    "VaneLock 当前仅监测，不安装防火墙规则、不重新绑定、不主动断网；旧版残留仍可主动清除";
+
 #[cfg(target_os = "macos")]
 mod mac;
 #[cfg(test)]
@@ -60,14 +63,14 @@ fn decode_windows_policy_metadata(bytes: &[u8]) -> Result<(FirewallArmConfig, bo
         Stored::Legacy(tuple) => Ok(tuple),
     }
 }
-#[cfg(any(windows, test))]
+#[cfg(test)]
 struct FirewallUpdateFailure {
     committed: bool,
     error: anyhow::Error,
 }
 /// Verify the replacement while the transaction can still abort. A later read failure
 /// leaves the committed policy installed and must never trigger a cleanup transaction.
-#[cfg(any(windows, test))]
+#[cfg(test)]
 fn execute_firewall_update(
     begin: impl FnOnce() -> Result<()>,
     replace: impl FnOnce() -> Result<()>,
@@ -104,11 +107,8 @@ pub struct FirewallObservation {
 }
 
 pub trait FirewallDriver: Send + Sync {
-    /// Whether this platform driver currently supports arming OS-level firewall rules.
-    /// When false (e.g. macOS PF arming paused to avoid XNU kernel deadlocks), disarm
-    /// and residual cleanup remain fully available while new arming is rejected.
     fn supports_arming(&self) -> bool {
-        true
+        cfg!(test)
     }
     fn has_protection_records(&self) -> bool {
         false
@@ -205,7 +205,7 @@ pub fn platform_driver() -> Arc<dyn FirewallDriver> {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) use mac::{service_can_uninstall as macos_service_can_uninstall, write_rescue_file};
+pub(crate) use mac::service_can_uninstall as macos_service_can_uninstall;
 
 #[cfg(windows)]
 pub(crate) use win::cleanup_stale_records as cleanup_stale_windows_records;
@@ -429,6 +429,42 @@ impl FirewallDriver for Unsupported {
 }
 #[cfg(test)]
 pub(crate) mod mock;
+
+#[cfg(test)]
+mod watch_only_boundaries {
+    #[test]
+    fn windows_driver_has_no_arming_entry_points() {
+        let source = include_str!("firewall/win.rs").replace("\r\n", "\n");
+        for write in [
+            "FwpmFilterAdd0(",
+            "FwpmProviderAdd0(",
+            "FwpmSubLayerAdd0(",
+            "fn apply(",
+            "fn write_marker(",
+        ] {
+            assert!(
+                !source.contains(write),
+                "unexpected WFP write entry: {write}"
+            );
+        }
+        let driver = source
+            .split("impl FirewallDriver for WinWfpFirewallDriver {")
+            .nth(1)
+            .unwrap();
+        assert!(driver.contains("fn supports_arming(&self) -> bool {\n        false\n    }"));
+        for method in ["arm", "hard_block"] {
+            let body = driver
+                .split(&format!("fn {method}("))
+                .nth(1)
+                .unwrap()
+                .split("\n    }")
+                .next()
+                .unwrap();
+            assert!(body.contains("WATCH_ONLY_REASON"));
+            assert!(!body.contains("self.apply("));
+        }
+    }
+}
 
 /// Resolve the current OS identity without creating or modifying an interface.
 pub fn tun_identity(name: &str) -> Option<u64> {

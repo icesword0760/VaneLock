@@ -40,6 +40,10 @@ pub struct UpdateManifest {
     pub release_page_url: Option<String>,
     #[serde(default)]
     pub targets: BTreeMap<String, UpdateTargetAsset>,
+    // Optional sibling keeps the three legacy target keys intact. An MSI
+    // installation never silently migrates to an NSIS install or vice versa.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windows_msi: Option<UpdateTargetAsset>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -113,6 +117,18 @@ impl UpdateSnapshot {
     }
 }
 
+const WINDOWS_MSI: &str = "windows-x86_64-msi";
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+static MSI_INSTALLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Set once from the marker embedded in the installed executable, before
+/// constructing update state. The UI and feed cannot override this choice.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub fn set_windows_installer_format(msi: bool) {
+    let _ = MSI_INSTALLED.set(msi);
+}
+
 pub fn current_target_key() -> &'static str {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {
@@ -124,7 +140,11 @@ pub fn current_target_key() -> &'static str {
     }
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
     {
-        "windows-x86_64"
+        if MSI_INSTALLED.get() == Some(&true) {
+            WINDOWS_MSI
+        } else {
+            "windows-x86_64"
+        }
     }
     #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
     {
@@ -193,6 +213,8 @@ pub fn validate_safe_filename(name: &str, target_key: &str) -> Result<String> {
     let lower = trimmed.to_ascii_lowercase();
     let expected_ext = if target_key.starts_with("macos-") {
         ".dmg"
+    } else if target_key == WINDOWS_MSI {
+        ".msi"
     } else if target_key.starts_with("windows-") {
         ".exe"
     } else {
@@ -233,7 +255,12 @@ pub fn resolve_release_from_manifest(
     if !is_newer_version(current_version, &manifest.version)? {
         return Ok(None);
     }
-    let asset = manifest.targets.get(target_key).ok_or_else(|| {
+    let asset = if target_key == WINDOWS_MSI {
+        manifest.windows_msi.as_ref()
+    } else {
+        manifest.targets.get(target_key)
+    }
+    .ok_or_else(|| {
         anyhow!(
             "最新版本 {} 暂未包含当前平台（{target_key}）的安装包",
             manifest.version
@@ -501,6 +528,7 @@ fn validate_release_package_name(name: &str, version: &str, target: &str) -> Res
         "macos-aarch64" => "aarch64.dmg",
         "macos-x86_64" => "x64.dmg",
         "windows-x86_64" => "x64-setup.exe",
+        WINDOWS_MSI => "x64_en-US.msi",
         _ => bail!("当前平台暂不支持自动安装更新"),
     };
     if name != format!("VaneLock_{version}_{suffix}") {
@@ -522,6 +550,16 @@ where
         bail!("找不到已下载的安装包，请重新下载");
     }
     let expected = validate_sha256_hex(expected_sha256)?;
+    // Deny write/delete sharing until the shell has opened the verified file.
+    #[cfg(windows)]
+    let _installer_guard = {
+        use std::os::windows::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .read(true)
+            .share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ)
+            .open(installer_path)
+            .context("无法锁定安装包以进行最终校验")?
+    };
     let actual = compute_file_sha256(installer_path)?;
     if actual != expected {
         bail!("安装前二次 SHA-256 复核失败，已中止安装");
@@ -535,12 +573,46 @@ where
     {
         let _ = expected_version;
         revalidate()?;
-        install_windows_exe(installer_path)
+        install_windows_package(installer_path)
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = (revalidate, expected_version);
         bail!("当前系统暂不支持自动安装更新")
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn update_command(command: &mut std::process::Command) -> std::io::Result<std::process::Output> {
+    crate::sys_audit::bounded_output(command, Duration::from_secs(60))
+}
+
+#[cfg(target_os = "macos")]
+struct MacInstallPreparation {
+    mount: PathBuf,
+    stage: PathBuf,
+    metadata: Option<PathBuf>,
+    detach_needed: bool,
+    handed_off: bool,
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for MacInstallPreparation {
+    fn drop(&mut self) {
+        if self.detach_needed {
+            let _ = update_command(
+                std::process::Command::new("/usr/bin/hdiutil")
+                    .args(["detach", "-force"])
+                    .arg(&self.mount),
+            );
+        }
+        let _ = fs::remove_dir(&self.mount);
+        if !self.handed_off {
+            let _ = fs::remove_dir_all(&self.stage);
+            if let Some(metadata) = &self.metadata {
+                let _ = fs::remove_file(metadata);
+            }
+        }
     }
 }
 
@@ -575,10 +647,11 @@ fn install_macos_dmg(
 
     if !can_replace_in_place {
         revalidate()?;
-        Command::new("/usr/bin/open")
-            .arg(dmg_path)
-            .spawn()
+        let opened = update_command(Command::new("/usr/bin/open").arg(dmg_path))
             .context("无法打开已校验的 DMG 安装镜像")?;
+        if !opened.status.success() {
+            bail!("无法打开已校验的 DMG 安装镜像");
+        }
         return Ok(InstallHandoffOutcome::OpenedInstaller(
             "已为你打开校验通过的新版 DMG 镜像，将 VaneLock 拖入「应用程序」即可完成更新。"
                 .to_string(),
@@ -594,15 +667,22 @@ fn install_macos_dmg(
     let mount_dir = parent_dir.join(format!("mnt-{}", uuid::Uuid::new_v4()));
     let stage_app = parent_dir.join(format!("VaneLock-staged-{}.app", uuid::Uuid::new_v4()));
     fs::create_dir_all(&mount_dir).context("创建 DMG 临时挂载点失败")?;
+    let mut preparation = MacInstallPreparation {
+        mount: mount_dir.clone(),
+        stage: stage_app.clone(),
+        metadata: None,
+        detach_needed: true,
+        handed_off: false,
+    };
 
-    let attach = Command::new("/usr/bin/hdiutil")
-        .args(["attach", "-nobrowse", "-readonly", "-mountpoint"])
-        .arg(&mount_dir)
-        .arg(dmg_path)
-        .output()
-        .context("挂载 DMG 镜像失败")?;
+    let attach = update_command(
+        Command::new("/usr/bin/hdiutil")
+            .args(["attach", "-nobrowse", "-readonly", "-mountpoint"])
+            .arg(&mount_dir)
+            .arg(dmg_path),
+    )
+    .context("挂载 DMG 镜像失败")?;
     if !attach.status.success() {
-        let _ = fs::remove_dir_all(&mount_dir);
         bail!(
             "挂载 DMG 镜像失败: {}",
             String::from_utf8_lossy(&attach.stderr).trim()
@@ -614,11 +694,12 @@ fn install_macos_dmg(
         if !mounted_app.join("Contents/MacOS/vanelock").exists() {
             bail!("DMG 镜像内未找到有效的 VaneLock.app");
         }
-        let cp = Command::new("/usr/bin/ditto")
-            .arg(&mounted_app)
-            .arg(&stage_app)
-            .output()
-            .context("提取新版 VaneLock.app 失败")?;
+        let cp = update_command(
+            Command::new("/usr/bin/ditto")
+                .arg(&mounted_app)
+                .arg(&stage_app),
+        )
+        .context("提取新版 VaneLock.app 失败")?;
         if !cp.status.success() {
             bail!(
                 "提取新版 VaneLock.app 失败: {}",
@@ -629,24 +710,28 @@ fn install_macos_dmg(
         Ok(())
     })();
 
-    let _ = Command::new("/usr/bin/hdiutil")
-        .args(["detach", "-force"])
-        .arg(&mount_dir)
-        .output();
-    let _ = fs::remove_dir_all(&mount_dir);
-
-    if let Err(e) = copy_result {
-        let _ = fs::remove_dir_all(&stage_app);
-        return Err(e);
+    let detach = update_command(
+        Command::new("/usr/bin/hdiutil")
+            .args(["detach", "-force"])
+            .arg(&mount_dir),
+    )
+    .context("卸载更新镜像失败")?;
+    if !detach.status.success() {
+        bail!("卸载更新镜像失败，已保留挂载点以便清理");
     }
+    preparation.detach_needed = false;
+    let _ = fs::remove_dir(&mount_dir);
+
+    copy_result?;
 
     let pid = std::process::id();
     let challenge = uuid::Uuid::new_v4().to_string();
     let receipt = parent_dir.join(format!("startup-{challenge}"));
-    let version_output = Command::new("/usr/libexec/PlistBuddy")
-        .args(["-c", "Print :CFBundleShortVersionString"])
-        .arg(stage_app.join("Contents/Info.plist"))
-        .output()?;
+    let version_output = update_command(
+        Command::new("/usr/libexec/PlistBuddy")
+            .args(["-c", "Print :CFBundleShortVersionString"])
+            .arg(stage_app.join("Contents/Info.plist")),
+    )?;
     if !version_output.status.success() {
         bail!("无法读取新版应用版本");
     }
@@ -654,18 +739,14 @@ fn install_macos_dmg(
     if expected_version.is_some_and(|expected| expected != version)
         || !is_newer_version(env!("CARGO_PKG_VERSION"), &version)?
     {
-        let _ = fs::remove_dir_all(&stage_app);
         bail!("安装包内应用版本与所选更新不匹配或不是更新版本");
     }
     let metadata = serde_json::json!({"challenge": challenge, "version": version,
         "receipt": receipt, "target": target_app});
     let metadata_path = parent_dir.join(format!("startup-{challenge}.json"));
+    preparation.metadata = Some(metadata_path.clone());
     fs::write(&metadata_path, serde_json::to_vec(&metadata)?)?;
-    if let Err(error) = revalidate() {
-        let _ = fs::remove_dir_all(&stage_app);
-        let _ = fs::remove_file(&metadata_path);
-        return Err(error);
-    }
+    revalidate()?;
     Command::new("/bin/sh")
         .args([
             "-c",
@@ -678,8 +759,12 @@ fn install_macos_dmg(
         .arg(&receipt)
         .arg(&challenge)
         .arg(&metadata_path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .spawn()
         .context("拉起后台自动替换脚本失败")?;
+    preparation.handed_off = true;
 
     Ok(InstallHandoffOutcome::RestartingForInstall)
 }
@@ -744,96 +829,115 @@ fn acknowledge_update_receipt(
     Ok(())
 }
 
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn macos_bundle_executables(staged: &Path) -> Result<Vec<PathBuf>> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut paths = Vec::new();
+    for name in ["vanelock", "vanelock-service"] {
+        let path = staged.join("Contents/MacOS").join(name);
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error)
+                if name == "vanelock-service" && error.kind() == std::io::ErrorKind::NotFound =>
+            {
+                continue
+            }
+            Err(error) => return Err(error).context("新版缺少主程序或无法检查配套服务"),
+        };
+        if !metadata.is_file() || metadata.permissions().mode() & 0o111 == 0 {
+            bail!("新版主程序或配套服务不是普通可执行文件");
+        }
+        paths.push(path);
+    }
+    Ok(paths)
+}
+
 #[cfg(target_os = "macos")]
 fn validate_staged_macos_app(staged: &Path, current: &Path) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
     use std::process::Command;
     for (key, expected) in [
         ("CFBundleIdentifier", "io.vanelock.desktop"),
         ("CFBundleExecutable", "vanelock"),
     ] {
-        let output = Command::new("/usr/libexec/PlistBuddy")
-            .args(["-c", &format!("Print :{key}")])
-            .arg(staged.join("Contents/Info.plist"))
-            .output()?;
+        let output = update_command(
+            Command::new("/usr/libexec/PlistBuddy")
+                .args(["-c", &format!("Print :{key}")])
+                .arg(staged.join("Contents/Info.plist")),
+        )?;
         if !output.status.success() || String::from_utf8_lossy(&output.stdout).trim() != expected {
             bail!("新版应用包标识或主程序名称不匹配");
         }
     }
-    for name in ["vanelock", "vanelock-service"] {
-        let path = staged.join("Contents/MacOS").join(name);
-        let metadata = fs::symlink_metadata(&path).context("新版缺少主程序或配套服务")?;
-        if !metadata.is_file() || metadata.permissions().mode() & 0o111 == 0 {
-            bail!("新版主程序或配套服务不是普通可执行文件");
-        }
-        let result = Command::new("/usr/bin/lipo")
-            .arg(&path)
-            .args([
-                "-verify_arch",
-                if cfg!(target_arch = "aarch64") {
-                    "arm64"
-                } else {
-                    "x86_64"
-                },
-            ])
-            .output()?;
+    let executables = macos_bundle_executables(staged)?;
+    for path in &executables {
+        let result = update_command(Command::new("/usr/bin/lipo").arg(&path).args([
+            "-verify_arch",
+            if cfg!(target_arch = "aarch64") {
+                "arm64"
+            } else {
+                "x86_64"
+            },
+        ]))?;
         if !result.status.success() {
             bail!("新版可执行文件架构与当前应用不匹配");
         }
     }
     fn signature(path: &Path) -> Result<String> {
-        let output = Command::new("/usr/bin/codesign")
-            .args(["-dvvv"])
-            .arg(path)
-            .output()?;
+        let output = update_command(Command::new("/usr/bin/codesign").args(["-dvvv"]).arg(path))?;
+        if !output.status.success() {
+            bail!("无法读取应用签名元数据");
+        }
         Ok(String::from_utf8_lossy(&output.stderr).to_string())
     }
     let current_signature = signature(current)?;
-    let staged_signature = signature(staged)?;
     let current_team = current_signature
         .lines()
         .find_map(|s| s.strip_prefix("TeamIdentifier="))
         .filter(|s| *s != "not set");
-    let require_signed = current_team.is_some();
-    let expected_team = current_team.or_else(|| {
-        staged_signature
-            .lines()
-            .find_map(|s| s.strip_prefix("TeamIdentifier="))
-            .filter(|s| *s != "not set")
-    });
-    if require_signed || staged_signature.contains("Authority=") {
-        for path in [
-            staged.to_path_buf(),
-            staged.join("Contents/MacOS/vanelock"),
-            staged.join("Contents/MacOS/vanelock-service"),
-        ] {
-            let result = Command::new("/usr/bin/codesign")
-                .args(["--verify", "--strict", "--deep"])
-                .arg(&path)
-                .output()?;
+    let expected_team =
+        current_team.ok_or_else(|| anyhow!("当前应用缺少可信发布者 Team ID，不能自动替换"))?;
+    {
+        for path in std::iter::once(staged.to_path_buf()).chain(executables) {
+            let result = update_command(
+                Command::new("/usr/bin/codesign")
+                    .args(["--verify", "--strict", "--deep"])
+                    .arg(&path),
+            )?;
             let details = signature(&path)?;
-            let team = details
-                .lines()
-                .find_map(|s| s.strip_prefix("TeamIdentifier="));
-            if !result.status.success()
-                || !details.contains("Authority=Developer ID Application:")
-                || !details.contains("runtime")
-                || !details.contains("Timestamp=")
-                || expected_team.is_none()
-                || team != expected_team
-            {
+            if !result.status.success() || !valid_release_signature(&details, expected_team) {
                 bail!("新版应用或配套服务的发布者签名验证失败");
             }
         }
-        let output = Command::new("/usr/sbin/spctl")
-            .args(["--assess", "--type", "execute"])
-            .arg(staged)
-            .output()?;
+        let output = update_command(
+            Command::new("/usr/sbin/spctl")
+                .args(["--assess", "--type", "execute"])
+                .arg(staged),
+        )?;
         if !output.status.success() {
             bail!("新版应用未通过 Gatekeeper 公证检查");
         }
     }
     Ok(())
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn valid_release_signature(details: &str, expected_team: &str) -> bool {
+    !expected_team.is_empty()
+        && expected_team != "not set"
+        && details
+            .lines()
+            .any(|line| line.starts_with("Authority=Developer ID Application:"))
+        && details
+            .lines()
+            .any(|line| line.starts_with("CodeDirectory ") && line.contains("(runtime)"))
+        && details.lines().any(|line| {
+            line.strip_prefix("Timestamp=")
+                .is_some_and(|value| !value.is_empty() && value != "none")
+        })
+        && details
+            .lines()
+            .find_map(|line| line.strip_prefix("TeamIdentifier="))
+            == Some(expected_team)
 }
 
 #[cfg(any(target_os = "macos", all(test, unix)))]
@@ -846,48 +950,367 @@ CHALLENGE="$5"
 METADATA="$6"
 BACKUP_APP="${TARGET_APP}.vanelock-backup"
 FAILED_APP="${STAGE_APP}.failed"
+STATUS="${METADATA}.status"
+fail() {
+  printf '%s\n' "$1" > "$STATUS"
+  exit 1
+}
+run_bounded() {
+  "$@" &
+  command_pid=$!
+  ticks=0
+  while kill -0 "$command_pid" 2>/dev/null && [ "$ticks" -lt 100 ]; do
+    sleep 0.1
+    ticks=$((ticks + 1))
+  done
+  if kill -0 "$command_pid" 2>/dev/null; then
+    kill -KILL "$command_pid" 2>/dev/null
+    wait "$command_pid" 2>/dev/null
+    return 124
+  fi
+  wait "$command_pid"
+}
 i=0
-while kill -0 "$PID" 2>/dev/null && [ "$i" -lt 80 ]; do
+while kill -0 "$PID" 2>/dev/null && [ "$i" -lt 400 ]; do
   sleep 0.15
   i=$((i + 1))
 done
 # Never replace a running application or overwrite an unresolved rollback.
-kill -0 "$PID" 2>/dev/null && exit 1
-[ ! -e "$BACKUP_APP" ] || exit 1
-mv "$TARGET_APP" "$BACKUP_APP" || exit 1
+kill -0 "$PID" 2>/dev/null && fail old-process-still-running
+[ ! -e "$BACKUP_APP" ] || fail unresolved-backup
+mv "$TARGET_APP" "$BACKUP_APP" || fail backup-move
+PHASE=stage-move
 if mv "$STAGE_APP" "$TARGET_APP"; then
-  /usr/bin/open -n -a "$TARGET_APP" --args "--vanelock-update-receipt=$METADATA"
-  i=0
-  while [ "$i" -lt 120 ]; do
-    if [ -f "$RECEIPT" ] && [ "$(cat "$RECEIPT")" = "$CHALLENGE" ]; then
-      rm -rf "$BACKUP_APP"
-      rm -f "$RECEIPT" "$METADATA"
-      exit 0
-    fi
-    sleep 1
-    i=$((i + 1))
-  done
+  PHASE=new-app-launch
+  if run_bounded /usr/bin/open -n -a "$TARGET_APP" --args "--vanelock-update-receipt=$METADATA"; then
+    PHASE=startup-receipt-timeout
+    i=0
+    while [ "$i" -lt 120 ]; do
+      if [ -f "$RECEIPT" ] && [ "$(cat "$RECEIPT")" = "$CHALLENGE" ]; then
+        rm -rf "$BACKUP_APP" || fail backup-cleanup
+        rm -f "$RECEIPT" "$METADATA" "$STATUS" || fail receipt-cleanup
+        exit 0
+      fi
+      sleep 1
+      i=$((i + 1))
+    done
+  fi
+  run_bounded /usr/bin/pgrep -f "^${TARGET_APP}/Contents/MacOS/vanelock( |$)" >/dev/null 2>&1
+  running=$?
+  [ "$running" -ne 0 ] || fail receipt-timeout-app-running
+  [ "$running" -eq 1 ] || fail receipt-timeout-process-check-failed
   # Preserve both builds for recovery; never delete the only working bundle.
-  mv "$TARGET_APP" "$FAILED_APP" || exit 1
+  mv "$TARGET_APP" "$FAILED_APP" || fail failed-app-move
 fi
-mv "$BACKUP_APP" "$TARGET_APP" || exit 1
-/usr/bin/open -a "$TARGET_APP"
-exit 1
+mv "$BACKUP_APP" "$TARGET_APP" || fail rollback-move
+run_bounded /usr/bin/open -a "$TARGET_APP" || fail rollback-launch
+fail "${PHASE}-rolled-back"
 "#;
 
-#[cfg(target_os = "windows")]
-fn install_windows_exe(exe_path: &Path) -> Result<InstallHandoffOutcome> {
-    use std::process::Command;
+// The installer runs outside the desktop process. Shell accepted the launch
+// only means a handoff. Check the actual version and restored ledger on return.
+#[cfg(any(windows, test))]
+#[derive(Serialize, Deserialize)]
+struct WindowsHandoff {
+    version: String,
+    session: Option<String>,
+}
 
-    Command::new(exe_path)
-        .spawn()
-        .with_context(|| format!("无法启动新版安装程序: {}", exe_path.display()))?;
+#[cfg(any(windows, test))]
+const WINDOWS_HANDOFF: &str = "pending-windows-update.json";
+
+#[cfg(any(windows, test))]
+pub fn mark_windows_handoff(dir: &Path, version: &str, session: Option<&str>) -> Result<()> {
+    let info = WindowsHandoff {
+        version: version.to_owned(),
+        session: session.map(str::to_owned),
+    };
+    let mut file =
+        File::create_new(dir.join(WINDOWS_HANDOFF)).context("无法保存 Windows 更新交接记录")?;
+    let result = serde_json::to_writer(&mut file, &info)
+        .map_err(anyhow::Error::from)
+        .and_then(|_| file.sync_all().map_err(Into::into));
+    drop(file);
+    if result.is_err() {
+        cancel_windows_handoff(dir);
+    }
+    result
+}
+
+#[cfg(any(windows, test))]
+pub fn cancel_windows_handoff(dir: &Path) {
+    let _ = fs::remove_file(dir.join(WINDOWS_HANDOFF));
+}
+
+#[cfg(any(windows, test))]
+pub fn check_windows_startup(
+    dir: &Path,
+    version: &str,
+    session: Option<&str>,
+    history_ready: bool,
+) -> Result<()> {
+    let path = dir.join(WINDOWS_HANDOFF);
+    let meta = match path.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        other => other.context("无法读取上次更新的交接记录")?,
+    };
+    anyhow::ensure!(meta.is_file() && meta.len() <= 4096, "更新交接记录异常");
+    let info = fs::read(&path).context("无法读取上次更新的交接记录")?;
+    fs::remove_file(path).context("无法清除已读取的更新交接记录")?;
+    let info: WindowsHandoff = serde_json::from_slice(&info).context("无法核实上次更新结果")?;
+    anyhow::ensure!(
+        info.version == version,
+        "上次更新未完成，当前仍运行 v{version}。请检查安装授权后重试。"
+    );
+    anyhow::ensure!(
+        history_ready && info.session.as_deref() == session,
+        "新版已启动，但未能确认原监测记录和基准已恢复。请查看记录并复核监测状态。"
+    );
+    Ok(())
+}
+
+#[cfg(windows)]
+fn install_windows_package(exe_path: &Path) -> Result<InstallHandoffOutcome> {
+    use std::os::windows::{
+        ffi::OsStrExt,
+        io::{FromRawHandle, OwnedHandle},
+    };
+    use windows_sys::Win32::{
+        Foundation::{ERROR_CANCELLED, WAIT_TIMEOUT},
+        System::Threading::WaitForSingleObject,
+        UI::{
+            Shell::{
+                ShellExecuteExW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
+            },
+            WindowsAndMessaging::SW_SHOWNORMAL,
+        },
+    };
+    let msi = current_target_key() == WINDOWS_MSI;
+    let extension = if msi { "msi" } else { "exe" };
+    anyhow::ensure!(
+        exe_path.is_absolute()
+            && exe_path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case(extension)),
+        "更新程序与当前安装方式不匹配"
+    );
+    let (program, parameters) = if msi {
+        use std::os::windows::ffi::OsStringExt;
+        use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+        let mut system = [0u16; 32768];
+        // SAFETY: size is in WCHARs. Never search PATH for the installer.
+        let len = unsafe { GetSystemDirectoryW(system.as_mut_ptr(), system.len() as u32) } as usize;
+        anyhow::ensure!(len > 0 && len < system.len(), "无法定位 Windows Installer");
+        let system = PathBuf::from(std::ffi::OsString::from_wide(&system[..len]));
+        let mut args = std::ffi::OsString::from("/i \"");
+        args.push(exe_path);
+        args.push("\" /passive /norestart AUTOLAUNCHAPP=True");
+        (system.join("msiexec.exe"), args)
+    } else {
+        (
+            exe_path.to_owned(),
+            std::ffi::OsString::from("/UPDATE /P /R"),
+        )
+    };
+    let file: Vec<_> = program.as_os_str().encode_wide().chain(Some(0)).collect();
+    let args: Vec<_> = parameters.encode_wide().chain(Some(0)).collect();
+    let mut info = SHELLEXECUTEINFOW::default();
+    info.cbSize = std::mem::size_of_val(&info) as u32;
+    info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
+    info.lpVerb = windows_sys::core::w!("open");
+    info.lpFile = file.as_ptr();
+    info.lpParameters = args.as_ptr();
+    info.nShow = SW_SHOWNORMAL;
+    // SAFETY: all strings are terminated and live until ShellExecuteExW returns.
+    if unsafe { ShellExecuteExW(&mut info) } == 0 {
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() == Some(ERROR_CANCELLED as i32) {
+            bail!("已取消安装授权，当前版本将继续运行。");
+        }
+        return Err(error).context("无法启动新版安装程序");
+    }
+    let process = info.hProcess;
+    anyhow::ensure!(
+        !process.is_null(),
+        "系统未返回安装进程，当前版本将继续运行。"
+    );
+    let _handle = unsafe { OwnedHandle::from_raw_handle(process) };
+    anyhow::ensure!(
+        unsafe { WaitForSingleObject(process, 0) } == WAIT_TIMEOUT,
+        "安装程序提前退出，当前版本将继续运行。"
+    );
     Ok(InstallHandoffOutcome::RestartingForInstall)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_msi_installations_never_fall_back_to_the_nsis_asset() {
+        let mut manifest: UpdateManifest = serde_json::from_value(serde_json::json!({
+            "version":"1.2.3",
+            "targets": {"windows-x86_64":{
+                "fileName":"VaneLock_1.2.3_x64-setup.exe","size":1,"sha256":"a".repeat(64),
+                "url":"https://github.com/example/project/releases/download/v1.2.3/VaneLock_1.2.3_x64-setup.exe"
+            }},
+            "windowsMsi":{
+                "fileName":"VaneLock_1.2.3_x64_en-US.msi","size":2,"sha256":"b".repeat(64),
+                "url":"https://github.com/example/project/releases/download/v1.2.3/VaneLock_1.2.3_x64_en-US.msi"
+            }
+        })).unwrap();
+        let resolve = |m: &UpdateManifest, key| {
+            resolve_release_from_manifest(m, "1.2.2", key, DEFAULT_UPDATE_BASE_URL)
+        };
+        let msi = resolve(&manifest, "windows-x86_64-msi").unwrap().unwrap();
+        assert!(msi.file_name.ends_with(".msi"));
+        assert_eq!(msi.sha256, "b".repeat(64));
+        assert!(
+            validate_release_package_name(&msi.file_name, "1.2.3", "windows-x86_64-msi").is_ok()
+        );
+        assert!(validate_release_package_name(&msi.file_name, "1.2.3", "windows-x86_64").is_err());
+        let mut json = serde_json::to_value(&manifest).unwrap();
+        json.as_object_mut().unwrap().remove("windowsMsi");
+        manifest = serde_json::from_value(json).unwrap();
+        assert!(resolve(&manifest, "windows-x86_64-msi").is_err());
+        assert!(resolve(&manifest, "windows-x86_64")
+            .unwrap()
+            .unwrap()
+            .file_name
+            .ends_with(".exe"));
+    }
+
+    #[test]
+    fn windows_handoff_requires_startup_and_the_same_monitoring_session() {
+        let dir = std::env::temp_dir().join(format!("vanelock-handoff-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        assert!(check_windows_startup(&dir, "1.0.0", None, true).is_ok());
+        for (version, session, ready, success) in [
+            ("1.0.0", Some("watch"), true, false),
+            ("1.1.0", None, true, false),
+            ("1.1.0", Some("other"), true, false),
+            ("1.1.0", Some("watch"), false, false),
+            ("1.1.0", Some("watch"), true, true),
+        ] {
+            mark_windows_handoff(&dir, "1.1.0", Some("watch")).unwrap();
+            assert_eq!(
+                check_windows_startup(&dir, version, session, ready).is_ok(),
+                success
+            );
+            assert!(check_windows_startup(&dir, version, session, ready).is_ok());
+        }
+        mark_windows_handoff(&dir, "1.1.0", None).unwrap();
+        assert!(check_windows_startup(&dir, "1.1.0", None, true).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn release_signature_requires_publisher_runtime_timestamp_and_matching_team() {
+        let details = "Authority=Developer ID Application: Publisher (TEAM)\nCodeDirectory v=20500 flags=0x10000(runtime)\nTimestamp=Jan 1 2027\nTeamIdentifier=TEAM\n";
+        assert!(valid_release_signature(details, "TEAM"));
+        for prefix in [
+            "Authority=",
+            "CodeDirectory ",
+            "Timestamp=",
+            "TeamIdentifier=",
+        ] {
+            let missing = details
+                .lines()
+                .filter(|line| !line.starts_with(prefix))
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(!valid_release_signature(&missing, "TEAM"));
+        }
+        assert!(!valid_release_signature(details, "OTHER"));
+        assert!(!valid_release_signature(
+            &details.replace("Timestamp=Jan 1 2027", "Timestamp=none"),
+            "TEAM"
+        ));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn preparation_cleans_failed_staging_and_preserves_handed_off_staging() {
+        for handed_off in [false, true] {
+            let dir =
+                std::env::temp_dir().join(format!("vanelock-preparation-{}", uuid::Uuid::new_v4()));
+            let mount = dir.join("mount");
+            let stage = dir.join("stage.app");
+            let metadata = dir.join("metadata");
+            fs::create_dir_all(&mount).unwrap();
+            fs::create_dir_all(&stage).unwrap();
+            fs::write(&metadata, b"receipt").unwrap();
+            drop(MacInstallPreparation {
+                mount: mount.clone(),
+                stage: stage.clone(),
+                metadata: Some(metadata.clone()),
+                detach_needed: false,
+                handed_off,
+            });
+            assert!(!mount.exists());
+            assert_eq!(stage.exists(), handed_off);
+            assert_eq!(metadata.exists(), handed_off);
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn macos_package_allows_cleaned_service_and_checks_present_service() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("vanelock-binaries-{}", uuid::Uuid::new_v4()));
+        let binaries = dir.join("Contents/MacOS");
+        fs::create_dir_all(&binaries).unwrap();
+        fs::write(binaries.join("vanelock"), b"main").unwrap();
+        fs::set_permissions(binaries.join("vanelock"), fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(macos_bundle_executables(&dir).unwrap().len(), 1);
+        fs::write(binaries.join("vanelock-service"), b"service").unwrap();
+        assert!(macos_bundle_executables(&dir).is_err());
+        fs::set_permissions(
+            binaries.join("vanelock-service"),
+            fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        assert_eq!(macos_bundle_executables(&dir).unwrap().len(), 2);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replacement_preserves_running_new_app_and_records_failure_stage() {
+        let dir =
+            std::env::temp_dir().join(format!("vanelock-live-update-{}", uuid::Uuid::new_v4()));
+        let target = dir.join("target.app");
+        let stage = dir.join("stage.app");
+        fs::create_dir_all(&target).unwrap();
+        fs::create_dir_all(&stage).unwrap();
+        fs::write(target.join("version"), "old").unwrap();
+        fs::write(stage.join("version"), "new").unwrap();
+        let metadata = dir.join("metadata");
+        let script = MACOS_REPLACE_SCRIPT
+            .replace("/usr/bin/open", "true")
+            .replace("sleep 1", "true")
+            .replace("/usr/bin/pgrep -f", "true");
+        let output = std::process::Command::new("/bin/sh")
+            .args(["-c", &script, "test", "2147483647"])
+            .arg(&stage)
+            .arg(&target)
+            .arg(dir.join("receipt"))
+            .arg("challenge")
+            .arg(&metadata)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert_eq!(fs::read_to_string(target.join("version")).unwrap(), "new");
+        assert_eq!(
+            fs::read_to_string(dir.join("target.app.vanelock-backup/version")).unwrap(),
+            "old"
+        );
+        assert!(fs::read_to_string(dir.join("metadata.status"))
+            .unwrap()
+            .contains("receipt-timeout-app-running"));
+        let _ = fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn semver_comparison_handles_v_prefix_and_ordering() {
@@ -965,6 +1388,7 @@ mod tests {
                 "https://github.com/icesword0760/VaneLock/releases/tag/v0.2.0".to_string(),
             ),
             targets,
+            windows_msi: None,
         };
 
         let rel = resolve_release_from_manifest(
@@ -1055,7 +1479,7 @@ mod tests {
         assert_eq!(fs::read_to_string(&receipt).unwrap(), challenge);
         // An existing file (including a symlink) is never overwritten.
         assert!(acknowledge_update_receipt(&metadata, main, "0.5.0").is_err());
-        fs::remove_dir_all(dir).unwrap();
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[cfg(unix)]
@@ -1109,7 +1533,7 @@ mod tests {
                     "new"
                 );
             }
-            fs::remove_dir_all(dir).unwrap();
+            let _ = fs::remove_dir_all(dir);
         }
     }
 
@@ -1153,7 +1577,17 @@ mod tests {
                 "previous"
             );
             assert!(stage.exists());
-            fs::remove_dir_all(dir).unwrap();
+            assert_eq!(
+                fs::read_to_string(dir.join("metadata.status"))
+                    .unwrap()
+                    .trim(),
+                if running {
+                    "old-process-still-running"
+                } else {
+                    "unresolved-backup"
+                }
+            );
+            let _ = fs::remove_dir_all(dir);
         }
     }
 

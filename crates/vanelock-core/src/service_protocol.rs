@@ -1,8 +1,10 @@
-//! One bounded request per authenticated OS connection. Only the direct driver
-//! in the helper may turn a structured request into platform firewall rules.
+//! One bounded recovery request per authenticated OS connection. Production
+//! helpers inspect and remove existing rules; write requests are always refused.
 use crate::firewall::{FirewallArmConfig, FirewallDriver};
 use crate::models::{FirewallPrefs, FirewallState};
-use anyhow::{ensure, Context, Result};
+#[cfg(any(test, target_os = "macos"))]
+use anyhow::Context;
+use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 use std::time::{Duration, Instant};
@@ -109,7 +111,7 @@ impl Reply {
 
 /// Repair never uses a damaged token for authentication. The protected
 /// installer metadata must establish ownership before issuing a new token.
-#[cfg(any(windows, test))]
+#[cfg(test)]
 pub(crate) fn windows_repair_token(
     requester: &str,
     owner: Option<&str>,
@@ -126,6 +128,7 @@ pub(crate) fn windows_repair_token(
     new_token()
 }
 
+#[cfg(test)]
 pub(crate) fn new_token() -> Result<[u8; 32]> {
     let mut bytes = [0; 32];
     getrandom::fill(&mut bytes).map_err(|_| anyhow::anyhow!("无法生成服务凭据"))?;
@@ -183,19 +186,40 @@ fn decode_reply(bytes: &[u8]) -> Result<Reply> {
         return Ok(Reply {
             service_version: header.service_version,
             protocol_version: header.protocol_version,
-            result: Err("服务版本与应用不一致，请更新服务模式".into()),
+            result: Err("旧版服务与应用版本不一致，请使用清理和卸载功能".into()),
         });
     }
     Ok(serde_json::from_slice(bytes)?)
 }
 
 #[cfg(test)]
+// Explicit historical protocol fixture; production always uses dispatch_before.
 pub(crate) fn serve_one(
     io: impl Read + Write,
     token: &[u8; 32],
     driver: &dyn FirewallDriver,
 ) -> Result<()> {
-    serve_authorized(io, token, driver, true)
+    serve_with_dispatch(
+        io,
+        token,
+        driver,
+        true,
+        Instant::now() + OPERATION_TIMEOUT,
+        |lock, deadline, wire, driver| {
+            let _guard = transaction_before(lock, deadline)?;
+            let result =
+                if wire.client_version == VERSION && wire.protocol_version == PROTOCOL_VERSION {
+                    execute(&wire.request, driver).map_err(|e| e.to_string())
+                } else {
+                    Err("legacy version mismatch".into())
+                };
+            Ok(Reply {
+                service_version: VERSION.into(),
+                protocol_version: PROTOCOL_VERSION,
+                result,
+            })
+        },
+    )
 }
 
 #[cfg(test)]
@@ -215,11 +239,27 @@ pub(crate) fn serve_authorized(
 }
 
 pub(crate) fn serve_authorized_before(
+    io: impl Read + Write,
+    token: &[u8; 32],
+    driver: &dyn FirewallDriver,
+    desktop: bool,
+    deadline: Instant,
+) -> Result<()> {
+    serve_with_dispatch(io, token, driver, desktop, deadline, dispatch_before)
+}
+
+fn serve_with_dispatch(
     mut io: impl Read + Write,
     token: &[u8; 32],
     driver: &dyn FirewallDriver,
     desktop: bool,
     deadline: Instant,
+    dispatch: impl FnOnce(
+        &std::sync::Mutex<()>,
+        Instant,
+        WireRequest,
+        &dyn FirewallDriver,
+    ) -> Result<Reply>,
 ) -> Result<()> {
     ensure!(Instant::now() < deadline, "服务请求身份核验已超时");
     let body = read_frame(&mut io)?;
@@ -233,7 +273,7 @@ pub(crate) fn serve_authorized_before(
         "安装核验仅允许读取服务状态"
     );
     static TRANSACTION: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let reply = dispatch_before(&TRANSACTION, deadline, wire, driver)?;
+    let reply = dispatch(&TRANSACTION, deadline, wire, driver)?;
     write_frame(&mut io, &serde_json::to_vec(&reply)?)
 }
 
@@ -252,9 +292,9 @@ fn dispatch_before(
 fn dispatch(wire: WireRequest, driver: &dyn FirewallDriver) -> Reply {
     let compatible = wire.client_version == VERSION && wire.protocol_version == PROTOCOL_VERSION;
     let result = if compatible {
-        execute(&wire.request, driver).map_err(|e| e.to_string())
+        execute_recovery(&wire.request, driver).map_err(|e| e.to_string())
     } else {
-        Err("服务版本与应用不一致，请更新服务模式".into())
+        Err("旧版服务与应用版本不一致，请使用清理和卸载功能".into())
     };
     Reply {
         service_version: VERSION.into(),
@@ -263,7 +303,7 @@ fn dispatch(wire: WireRequest, driver: &dyn FirewallDriver) -> Reply {
     }
 }
 
-#[cfg(any(windows, test))]
+#[cfg(test)]
 fn validate_windows(c: &FirewallArmConfig) -> Result<()> {
     crate::firewall::build_windows_wfp_plan(c, false)?;
     let path = c.mihomo_exe_path.as_deref().context("缺少 Mihomo 路径")?;
@@ -285,6 +325,7 @@ fn validate_windows(c: &FirewallArmConfig) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 fn validate_arm(c: &FirewallArmConfig) -> Result<()> {
     #[cfg(windows)]
     {
@@ -300,6 +341,8 @@ fn validate_arm(c: &FirewallArmConfig) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+// Historical write fixture for unchanged compatibility tests, absent from binaries.
 fn execute(request: &Request, driver: &dyn FirewallDriver) -> Result<Status> {
     use FirewallState::*;
     let expected = match request {
@@ -338,6 +381,33 @@ fn execute(request: &Request, driver: &dyn FirewallDriver) -> Result<Status> {
             Some(Disabled)
         }
     };
+    execute_status(request, driver, expected)
+}
+
+fn execute_recovery(request: &Request, driver: &dyn FirewallDriver) -> Result<Status> {
+    let expected = match request {
+        Request::Clear => {
+            crate::firewall::ensure_command_deadline()?;
+            ensure!(
+                driver.disarm()? == FirewallState::Disabled,
+                "撤防未通过核验"
+            );
+            Some(FirewallState::Disabled)
+        }
+        Request::Status | Request::Verify | Request::VerifyOffline => None,
+        Request::Arm(_) | Request::HardBlock(_) => {
+            anyhow::bail!("{}", crate::firewall::WATCH_ONLY_REASON)
+        }
+    };
+    execute_status(request, driver, expected)
+}
+
+fn execute_status(
+    request: &Request,
+    driver: &dyn FirewallDriver,
+    expected: Option<FirewallState>,
+) -> Result<Status> {
+    use FirewallState::*;
     let (observation, live_summary) = if matches!(request, Request::VerifyOffline) {
         (driver.observe(), None)
     } else {
@@ -390,6 +460,17 @@ fn execute(request: &Request, driver: &dyn FirewallDriver) -> Result<Status> {
     })
 }
 
+/// The protected legacy service can only be removed by an administrator-approved
+/// desktop installation. Keep the same preflight for the UI and the UAC action.
+pub fn legacy_uninstall_issue() -> Option<&'static str> {
+    #[cfg(windows)]
+    if crate::service_windows::cleanup_executable().is_err() {
+        return Some("请使用安装在 Program Files 下的所有用户版 VaneLock 卸载旧服务。当前安装位置未通过系统权限核验，仍可用主程序 --clear-firewall 清理旧规则。");
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
 /// Resolve the desktop sibling or a Cargo test artifact. Never search PATH,
 /// user preferences or the working directory for a privileged executable.
 pub fn helper_path() -> Result<std::path::PathBuf> {
@@ -405,7 +486,7 @@ pub fn helper_path() -> Result<std::path::PathBuf> {
             dir = dir.ancestors().nth(4).context("无法定位测试构建目录")?;
         }
     }
-    let path = dir.join(format!("vanelock-service{}", std::env::consts::EXE_SUFFIX));
+    let path = dir.join("vanelock-service");
     let meta = path
         .symlink_metadata()
         .context("找不到配套服务，请重新安装完整应用")?;
@@ -579,5 +660,80 @@ mod credential_repair_tests {
         let repaired = windows_repair_token("original", Some("original"), true).unwrap();
         assert_ne!(initial, repaired);
         assert_ne!(repaired, [0; 32]);
+    }
+}
+
+#[cfg(test)]
+mod watch_only_tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn authenticated_current_and_legacy_clients_cannot_arm_or_block() {
+        let driver = crate::firewall::mock::MockDriver::default();
+        for version in [VERSION, "0.6.4", "legacy"] {
+            for request in [
+                Request::Arm(FirewallArmConfig::emergency(&FirewallPrefs::default())),
+                Request::HardBlock(FirewallPrefs::default()),
+            ] {
+                let reply = dispatch(
+                    WireRequest {
+                        client_version: version.into(),
+                        protocol_version: PROTOCOL_VERSION,
+                        request,
+                    },
+                    &driver,
+                );
+                assert!(reply.result.is_err());
+            }
+        }
+        assert_eq!(driver.arm_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(driver.hard_block_calls.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn production_recovery_still_reads_and_clears_existing_rules() {
+        let driver = crate::firewall::mock::MockDriver::default();
+        *driver.state.lock().unwrap() = FirewallState::HardBlocked;
+        assert_eq!(
+            execute_recovery(&Request::Status, &driver)
+                .unwrap()
+                .firewall_state,
+            FirewallState::HardBlocked
+        );
+        assert_eq!(
+            execute_recovery(&Request::Clear, &driver)
+                .unwrap()
+                .firewall_state,
+            FirewallState::Disabled
+        );
+        assert_eq!(driver.disarm_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(driver.arm_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(driver.hard_block_calls.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn authenticated_production_transport_never_dispatches_legacy_writes() {
+        let token = new_token().unwrap();
+        let driver = crate::firewall::mock::MockDriver::default();
+        for request in [
+            Request::Arm(FirewallArmConfig::emergency(&FirewallPrefs::default())),
+            Request::HardBlock(FirewallPrefs::default()),
+        ] {
+            let wire = WireRequest {
+                client_version: VERSION.into(),
+                protocol_version: PROTOCOL_VERSION,
+                request,
+            };
+            let mut body = token.to_vec();
+            serde_json::to_writer(&mut body, &wire).unwrap();
+            let mut frame = vec![];
+            write_frame(&mut frame, &body).unwrap();
+            // The request is authenticated and answered with a refusal.
+            serve_authorized(std::io::Cursor::new(frame), &token, &driver, true).unwrap();
+        }
+        assert_eq!(driver.arm_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(driver.hard_block_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(driver.disarm_calls.load(Ordering::Relaxed), 0);
     }
 }

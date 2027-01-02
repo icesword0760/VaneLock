@@ -30,16 +30,17 @@ impl GuardEngine {
             verification_unavailable,
             service,
         } = observation;
-        let identity_changed = self.last_report.as_ref().is_some_and(|r| {
-            let expected = if cfg!(target_os = "windows") {
-                r.tun_luid
-            } else {
-                r.tun_index.map(u64::from)
-            };
-            r.tun_device.as_ref().is_some_and(|name| {
-                expected.is_some() && self.driver.current_tun_identity(name) != expected
-            })
-        });
+        let identity_changed = !self.watch_only()
+            && self.last_report.as_ref().is_some_and(|report| {
+                let expected = if cfg!(target_os = "windows") {
+                    report.tun_luid
+                } else {
+                    report.tun_index.map(u64::from)
+                };
+                report.tun_device.as_ref().is_some_and(|name| {
+                    expected.is_some() && self.driver.current_tun_identity(name) != expected
+                })
+            });
         if identity_changed && !self.report_stale {
             self.bump_network_generation();
         }
@@ -169,10 +170,8 @@ impl GuardEngine {
 
     pub fn manage_service(&mut self, install: bool) -> Result<()> {
         ensure!(!self.is_locked(), "锁定期间不可变更服务模式，请先解锁");
-        if install && !self.driver.supports_arming() {
-            anyhow::bail!(
-                "macOS 系统级 PF 防裸连已暂停，无需再安装后台服务；如已安装旧服务可直接卸载"
-            );
+        if install && self.watch_only() {
+            anyhow::bail!("当前仅监测，无需安装后台服务；如已安装旧服务可直接卸载");
         }
         self.refresh_firewall();
         if !install {
@@ -229,6 +228,7 @@ impl GuardEngine {
     }
 
     pub(super) fn arm_current(&mut self) -> Result<()> {
+        ensure!(!self.watch_only(), "{}", crate::firewall::WATCH_ONLY_REASON);
         let config = self.config()?;
         ensure!(
             config.expected_tun_identity.is_some(),
@@ -264,10 +264,7 @@ impl GuardEngine {
     }
 
     pub fn arm_firewall_preview(&mut self) -> Result<()> {
-        ensure!(
-            self.driver.supports_arming(),
-            "macOS 系统级 PF 防裸连已暂停（规避 macOS 内核 PF 死锁），请使用标准锁定"
-        );
+        ensure!(!self.watch_only(), "当前仅监测，不安装防火墙规则");
         ensure!(!self.is_locked(), "请先解锁再独立武装");
         ensure!(self.firewall_state == Disabled, "请先核验现有规则");
         self.arm_current()
@@ -275,8 +272,8 @@ impl GuardEngine {
 
     pub fn rebind_firewall(&mut self) -> Result<()> {
         ensure!(
-            self.driver.supports_arming(),
-            "macOS 系统级 PF 防裸连已暂停（规避 macOS 内核 PF 死锁），请清除残留防火墙后改用标准锁定"
+            !self.watch_only(),
+            "当前仅监测，不重新绑定防火墙；请主动清除旧版残留"
         );
         ensure!(self.rebind_required(), "当前无需重新绑定或尚未确认新网卡");
         self.arm_current()
@@ -284,10 +281,7 @@ impl GuardEngine {
 
     /// This is the sole hard-block entry point. It is never called by a scan or watcher.
     pub fn emergency_hard_block(&mut self) -> Result<()> {
-        ensure!(
-            self.driver.supports_arming(),
-            "macOS 系统级 PF 断流已暂停（规避 macOS 内核 PF 死锁）"
-        );
+        ensure!(!self.watch_only(), "当前仅监测，不主动断网");
         ensure!(
             self.is_locked() && self.lock_level == LockLevel::Hardcore,
             "紧急断流仅适用于已锁定的硬核模式"
@@ -357,10 +351,10 @@ impl GuardEngine {
             ServiceState::Offline | ServiceState::VersionMismatch
         ) && !matches!(self.firewall_state, ResidualHardBlocked | HardBlocked)
         {
-            if !self.driver.supports_arming() {
+            if self.watch_only() {
                 return (
                     "旧版服务待卸载".into(),
-                    "检测到旧版后台服务（macOS 已暂停 PF 防裸连，无需更新服务）。请在设置中清除残留记录后直接卸载旧版服务。".into(),
+                    "检测到旧版后台服务。当前仅监测，无需更新服务；请在设置中清除残留记录后卸载旧版服务。".into(),
                     if protecting { "danger" } else { "warning" }.into(),
                 );
             }
@@ -433,9 +427,9 @@ impl GuardEngine {
                     "无权限核验旧版防火墙规则。如曾启用保护，请以管理员身份核验。",
                     "neutral",
                 ),
-                Disabled if !self.driver.supports_arming() => (
-                    "监控与自动断连",
-                    "macOS 系统级 PF 防裸连已暂停（规避内核死锁）；锁定期间仍实时监控出口并自动掐断偏离连接。",
+                Disabled if self.watch_only() => (
+                    "仅监测",
+                    "持续监测出口变化并记录异常，不安装防火墙规则，不主动断网。",
                     "neutral",
                 ),
                 Disabled => (

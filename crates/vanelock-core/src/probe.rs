@@ -1057,6 +1057,34 @@ fn pure_ip_check(
     }
 }
 
+fn monitor_instance_check(snap: &ClashRuntimeSnapshot) -> CheckItem {
+    let multiple = snap.discovery.multiple_instances_detected;
+    CheckItem {
+        number: 2,
+        title: "监测实例".into(),
+        status: if multiple {
+            CheckStatus::Warn
+        } else {
+            CheckStatus::Pass
+        },
+        blocking: false,
+        badge: if multiple {
+            "多实例待确认"
+        } else {
+            "仅监测"
+        }
+        .into(),
+        detail: if multiple {
+            "检测到多个运行中的 Mihomo 实例，请确认正在使用的实例，避免监测对象混淆。".into()
+        } else {
+            format!(
+                "Mihomo {} 运行中；当前仅监测并记录出口变化，不安装防火墙规则，不主动断网。",
+                snap.version.version
+            )
+        },
+    }
+}
+
 async fn build_shared_checks(
     snap: &ClashRuntimeSnapshot,
     targets: &[WatchTarget],
@@ -1065,7 +1093,7 @@ async fn build_shared_checks(
     tun_dev: &Option<String>,
     tun_verified: bool,
     allow_external_probes: bool,
-    firewall_armed: bool,
+    _firewall_armed: bool,
     sanitized_issues: &mut Vec<SanitizedIssue>,
 ) -> Vec<CheckItem> {
     let platform_unsupported = sys.system_proxy == AuditTriState::Unsupported;
@@ -1141,67 +1169,7 @@ async fn build_shared_checks(
         ),
     };
 
-    let macos_pf_paused = cfg!(target_os = "macos");
-    let ready = if cfg!(windows) {
-        snap.discovery.mihomo_exe_path.is_some()
-    } else if macos_pf_paused {
-        true
-    } else {
-        snap.discovery.service_mode_root
-    };
-    let c2_ok = ready && !snap.discovery.multiple_instances_detected;
-    if !ready && !cfg!(windows) && !macos_pf_paused {
-        sanitized_issues.push(SanitizedIssue {
-            check_number: 2,
-            target_alias: None,
-            reason: DiagnosticReason::ServiceModeNotRoot,
-            evidence: None,
-            blocking: false,
-        });
-    }
-    let c2 = CheckItem {
-        number: 2,
-        title: "底层防裸连前提".to_string(),
-        status: if c2_ok {
-            CheckStatus::Pass
-        } else {
-            CheckStatus::Warn
-        },
-        blocking: false,
-        badge: if firewall_armed {
-            "以当前核验为准"
-        } else if snap.discovery.multiple_instances_detected {
-            "多实例待确认"
-        } else if macos_pf_paused {
-            "macOS 标准模式"
-        } else if ready {
-            "前提就绪"
-        } else if cfg!(windows) {
-            "未确认程序路径"
-        } else {
-            "需开 Service Mode"
-        }
-        .to_string(),
-        detail: if cfg!(windows) {
-            "Windows WFP 需要绑定实际运行的 Mihomo 程序和 TUN 接口。".into()
-        } else if snap.discovery.multiple_instances_detected {
-            "检测到多个运行中的 Mihomo 实例，已优先选择 root 实例，建议关闭冗余实例避免混淆。"
-                .to_string()
-        } else if macos_pf_paused {
-            format!(
-                "Mihomo {} 运行中；macOS 系统级 PF 防裸连已暂停（规避内核死锁），当前由标准锁定负责实时监控与自动掐断异常连接。",
-                snap.version.version
-            )
-        } else if snap.discovery.service_mode_root {
-            format!(
-                "Mihomo {} 以 root (Service Mode) 运行。",
-                snap.version.version
-            )
-        } else {
-            "当前 Mihomo 非 root Service Mode 运行；后续开启系统级防裸连前需启用服务模式。"
-                .to_string()
-        },
-    };
+    let c2 = monitor_instance_check(snap);
 
     let mode_ok = snap.configs.mode.eq_ignore_ascii_case("rule")
         || (snap.configs.mode.eq_ignore_ascii_case("global") && global_proxy_confirmed(snap));
@@ -3574,6 +3542,20 @@ mod tests {
     };
     use crate::models::default_targets;
     use std::collections::HashMap;
+
+    #[test]
+    fn watch_only_instance_check_needs_no_root_or_wfp_executable_and_preserves_ambiguity() {
+        let mut snap = dummy_snap(vec![]);
+        snap.discovery.service_mode_root = false;
+        snap.discovery.mihomo_exe_path = None;
+        snap.discovery.multiple_instances_detected = false;
+        let item = monitor_instance_check(&snap);
+        assert_eq!(item.status, CheckStatus::Pass);
+        assert_eq!(item.badge, "仅监测");
+        assert!(item.detail.contains("不主动断网"));
+        snap.discovery.multiple_instances_detected = true;
+        assert_eq!(monitor_instance_check(&snap).status, CheckStatus::Warn);
+    }
 
     fn dummy_snap(rules: Vec<MihomoRuleEntry>) -> ClashRuntimeSnapshot {
         let mut proxies = HashMap::new();
